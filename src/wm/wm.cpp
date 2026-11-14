@@ -18,6 +18,7 @@
 #include <X11/Xutil.h>
 #include <X11/cursorfont.h>
 #include <X11/extensions/shape.h>
+#include <X11/extensions/Xfixes.h>
 #include "ember.h"
 #include "text.h"
 
@@ -123,6 +124,7 @@ struct Frame {
     int barShift = 0;  // px que a barra visível empurrou a janela; desfeito ao esconder
     bool bare = false;  // a aplicação desenha a sua própria barra de título
     int desktop = 0;    // área de trabalho (_NET_WM_DESKTOP)
+    bool fullscreen = false;  // _NET_WM_STATE_FULLSCREEN: ocupa o ecrã inteiro, sem moldura
 };
 
 // Áreas de trabalho: começa com uma; cresce por pedido (vista geral, Super+→ na
@@ -159,8 +161,8 @@ int gBorderWidth = 2, gTitlebarH = 22;
 // window_manager.titlebar_height é o mínimo pedido pelo utilizador; a altura
 // efetiva cresce quando a letra configurada não cabe (applyTitlebarMetrics).
 int gTitlebarConfigured = 22;
-int bwOf(const Frame& f) { return f.bare ? 0 : gBorderWidth; }
-int tbhOf(const Frame& f) { return f.bare ? 0 : gTitlebarH; }
+int bwOf(const Frame& f) { return f.bare || f.fullscreen ? 0 : gBorderWidth; }
+int tbhOf(const Frame& f) { return f.bare || f.fullscreen ? 0 : gTitlebarH; }
 // Cores das molduras: tokens (appearance.h). gAccent/gInactive são as bordas
 // que o utilizador pode escolher em window_manager.*_border_color.
 std::string gAccent, gInactive;
@@ -276,9 +278,34 @@ bool readBarVisibility() {
     return v != 0;
 }
 
+void updateConfinement();
+void setFullscreen(Frame& f, bool on);
+// Átomos _NIGOR_BAR_HIDDEN_<x>_<y> (barras dos ecrãs secundários), com cache.
+std::map<Atom, bool> gBarAtomCache;
+bool isSecondaryBarAtom(Atom a) {
+    const auto hit = gBarAtomCache.find(a);
+    if (hit != gBarAtomCache.end()) return hit->second;
+    char* name = XGetAtomName(dpy, a);
+    const bool yes = name && std::strncmp(name, "_NIGOR_BAR_HIDDEN_", 18) == 0;
+    if (name) XFree(name);
+    return gBarAtomCache[a] = yes;
+}
+// Barra de um ecrã secundário visível? (sem barra lá, a propriedade não existe)
+bool secondaryBarVisible(nigor_display::Rect monitor) {
+    const Atom a = XInternAtom(dpy, nigor_display::barHiddenName(monitor).c_str(), True);
+    if (a == None) return false;
+    Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+    bool visible = false;
+    if (XGetWindowProperty(dpy, root, a, 0, 1, False, XA_CARDINAL, &got, &fmt, &n, &after, &p) ==
+            Success && p && n)
+        visible = *(long*)p == 0;
+    if (p) XFree(p);
+    return visible;
+}
 nigor_display::Rect workArea(nigor_display::Rect window) {
     auto area=nigor_display::containing(dpy,window);
-    if(nigor_display::same(area,nigor_display::primary(dpy)) && !readBarVisibility()) {
+    const bool isPrimary=nigor_display::same(area,nigor_display::primary(dpy));
+    if((isPrimary && !readBarVisibility()) || (!isPrimary && secondaryBarVisible(area))) {
         const int reserved=std::min(gBarH,area.h-1);
         if(gBarTop) area.y+=reserved;
         area.h-=reserved;
@@ -342,10 +369,14 @@ bool wantsOwnTitlebar(Window c) {
 
 // As aplicações com barra própria leem isto para trocar o botão maximizar/
 // restaurar e esconder as sombras quando ocupam o ecrã.
-void setNetMaximized(const Frame& f) {
-    Atom states[2] = {aMaxV, aMaxH};
+Atom aFullscreen = None;
+void setNetMaximized(const Frame& f) {   // publica todo o _NET_WM_STATE que o WM gere
+    Atom states[3];
+    int n = 0;
+    if (f.maximized) { states[n++] = aMaxV; states[n++] = aMaxH; }
+    if (f.fullscreen) states[n++] = aFullscreen;
     XChangeProperty(dpy, f.client, aNetWMState, XA_ATOM, 32, PropModeReplace,
-                    (unsigned char*)states, f.maximized ? 2 : 0);
+                    (unsigned char*)states, n);
 }
 
 void setWMState(Window c, int state) {
@@ -360,7 +391,7 @@ void setWMState(Window c, int state) {
 // borda do ecrã está ao alcance), quase sem roubar cliques ao conteúdo.
 void syncGrip(const Frame& f) {
     if (!f.grip) return;
-    if (f.minimized || f.desktop != gDesktop) { XUnmapWindow(dpy, f.grip); return; }
+    if (f.minimized || f.desktop != gDesktop || f.fullscreen) { XUnmapWindow(dpy, f.grip); return; }
     XMoveResizeWindow(dpy, f.grip, f.x - GRAB, f.y - GRAB, f.w + 2 * GRAB,
                       f.h + 2 * GRAB);
     XRectangle outer{0, 0, (unsigned short)(f.w + 2 * GRAB), (unsigned short)(f.h + 2 * GRAB)};
@@ -399,7 +430,7 @@ void layoutDecorations(Frame& f) {
 }
 
 void drawFrameTitle(const Frame& f) {
-    if (f.bare) return;
+    if (f.bare || f.fullscreen) return;
     int bw = bwOf(f), tbh = tbhOf(f);
     const ember::Metrics tm = nigor_text::metrics(font);
     // Texto, ícone e reserva à direita derivam da letra: texto maior trunca
@@ -543,6 +574,7 @@ void minimizeWindow(Window c) {
     setWMState(c, 3 /*IconicState*/);
     minimized.push_back(c);
     focusNextVisible(c);
+    updateConfinement();
     XFlush(dpy);
 }
 
@@ -603,6 +635,7 @@ void setActiveWindow(Window c) {
     XRaiseWindow(dpy, it->second.frame);
     XRaiseWindow(dpy, it->second.grip);  // anel recortado, logo acima do frame
     raiseDocks();
+    if (it->second.fullscreen) XRaiseWindow(dpy, it->second.frame);   // ecrã inteiro tapa a barra
     XSetInputFocus(dpy, c, RevertToPointerRoot, CurrentTime);
     long data[1] = {(long)c};
     XChangeProperty(dpy, root, aActive, XA_WINDOW, 32, PropModeReplace,
@@ -619,6 +652,7 @@ void setActiveWindow(Window c) {
         }
         drawFrameTitle(f);
     }
+    updateConfinement();
     XFlush(dpy);
 }
 
@@ -634,6 +668,7 @@ void focusNextVisible(Window skip) {
                         (unsigned char*)&none, 1);
         XSetInputFocus(dpy, PointerRoot, RevertToPointerRoot, CurrentTime);
         for (auto& [k, f] : frames) { (void)k; drawFrameTitle(f); }
+        updateConfinement();
         return;
     }
     auto nxt = std::find(vis.begin(), vis.end(), activeClient);
@@ -750,6 +785,17 @@ void frameWindow(Window c) {
     layoutDecorations(frames[c]);
     drawFrameTitle(frames[c]);
     setActiveWindow(c);
+    {
+        Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+        bool wantsFull = false;
+        if (XGetWindowProperty(dpy, c, aNetWMState, 0, 16, False, XA_ATOM, &got, &fmt, &n, &after, &p) ==
+                Success && p) {
+            const Atom* states = (Atom*)p;
+            wantsFull = std::find(states, states + n, aFullscreen) != states + n;
+            XFree(p);
+        }
+        if (wantsFull) setFullscreen(frames[c], true);
+    }
     dbg("framed 0x%lx %dx%d", c, f.w, f.h);
 }
 
@@ -777,6 +823,7 @@ void unframeWindow(Window c, bool destroyed = false) {
         activeClient = 0;
         focusNextVisible(c);
     }
+    updateConfinement();
     XFlush(dpy);
 }
 
@@ -882,12 +929,14 @@ void onScreenResize() {
     // REFLOW nativo: maximizados seguem o ecrã; janelas normais são clampadas
     for (auto& [c, f] : frames) {
         (void)c;
+        if (f.fullscreen) continue;   // o ecrã inteiro mantém-se onde está
         if (f.maximized) applyMaximized(f);
         else {
             const auto fitted=nigor_display::fit({f.x,f.y,f.w,f.h},workArea({f.x,f.y,f.w,f.h}));
             applyFrameGeometry(f,fitted.x,fitted.y,fitted.w,fitted.h,true,true);
         }
     }
+    updateConfinement();   // os ecrãs mudaram: as barreiras também
     XFlush(dpy);
 }
 
@@ -897,6 +946,7 @@ void onBarVisibility() {
     const bool shown = !readBarVisibility();
     for (auto& [c, f] : frames) {
         (void)c;
+        if (f.fullscreen) continue;   // a barra não empurra um jogo em ecrã inteiro
         if (f.maximized) { applyMaximized(f); continue; }
         const int y = f.y + f.barShift;  // onde a janela está sem a barra
         const auto area = workArea({f.x, y, f.w, f.h});
@@ -905,6 +955,56 @@ void onBarVisibility() {
         if (clear != f.y) applyFrameGeometry(f, f.x, clear, f.w, f.h, true, false);
     }
     XFlush(dpy);
+}
+
+// ---------- ecrã inteiro e rato preso ao ecrã do jogo ----------
+void setFullscreen(Frame& f, bool on) {
+    if (on == f.fullscreen) return;
+    if (on) {
+        if (!f.maximized) saveRestoreGeometry(f);
+        const auto m = nigor_display::containing(dpy, {f.x, f.y, f.w, f.h});
+        f.fullscreen = true;
+        f.x = m.x; f.y = m.y; f.w = m.w; f.h = m.h;
+        XMoveResizeWindow(dpy, f.frame, f.x, f.y, (unsigned)f.w, (unsigned)f.h);
+        XRaiseWindow(dpy, f.frame);
+    } else {
+        f.fullscreen = false;
+        if (f.maximized) applyMaximized(f);
+        else applyFrameGeometry(f, f.rx - bwOf(f), f.ry - tbhOf(f) - bwOf(f),
+                                f.rw + 2 * bwOf(f), f.rh + tbhOf(f) + 2 * bwOf(f), true, true);
+    }
+    syncGrip(f);
+    setNetMaximized(f);
+    layoutDecorations(f);
+    drawFrameTitle(f);
+    updateConfinement();
+    XFlush(dpy);
+}
+
+// Enquanto a janela ativa é um jogo em ecrã inteiro (ou uma janela sem moldura que
+// cobre o ecrã todo), o rato não sai desse ecrã. Barreiras XFixes: não roubam o rato
+// à aplicação. Minimizar, mudar de janela ou de área solta-o.
+bool gHasBarriers = false;
+std::vector<PointerBarrier> gBarriers;
+bool coversMonitor(const Frame& f) {
+    const auto m = nigor_display::containing(dpy, {f.x, f.y, f.w, f.h});
+    return f.x <= m.x && f.y <= m.y && f.x + f.w >= m.x + m.w && f.y + f.h >= m.y + m.h;
+}
+void updateConfinement() {
+    if (!gHasBarriers) return;
+    for (const PointerBarrier b : gBarriers) XFixesDestroyPointerBarrier(dpy, b);
+    gBarriers.clear();
+    const auto it = frames.find(activeClient);
+    if (it == frames.end()) return;
+    const Frame& f = it->second;
+    if (f.minimized || f.desktop != gDesktop || !(f.fullscreen || (f.bare && coversMonitor(f)))) return;
+    if (nigor_display::monitors(dpy).size() < 2) return;
+    const auto m = nigor_display::containing(dpy, {f.x, f.y, f.w, f.h});
+    const int x2 = m.x + m.w, y2 = m.y + m.h;
+    gBarriers.push_back(XFixesCreatePointerBarrier(dpy, root, m.x, m.y, m.x, y2, 0, 0, nullptr));
+    gBarriers.push_back(XFixesCreatePointerBarrier(dpy, root, x2, m.y, x2, y2, 0, 0, nullptr));
+    gBarriers.push_back(XFixesCreatePointerBarrier(dpy, root, m.x, m.y, x2, m.y, 0, 0, nullptr));
+    gBarriers.push_back(XFixesCreatePointerBarrier(dpy, root, m.x, y2, x2, y2, 0, 0, nullptr));
 }
 
 Atom aNumDesktops, aCurDesktop, aWmDesktop, aShowingDesktop;
@@ -957,6 +1057,7 @@ void switchDesktop(int d) {
     for (auto& [c, f] : frames) { (void)c; used.push_back(f.desktop); }
     gDesktopCount = trimDesktopCount(used, gDesktopCount, gDesktop);
     publishDesktops();
+    updateConfinement();
     const auto last = gLastActive.find(d);
     if (last != gLastActive.end() && frames.count(last->second) && !frames[last->second].minimized &&
         frames[last->second].desktop == d)
@@ -1024,6 +1125,11 @@ void handleClientMessage(XClientMessageEvent& ev) {
         Atom s1 = (Atom)ev.data.l[1], s2 = (Atom)ev.data.l[2];
         auto it = frames.find(ev.window);
         if (it == frames.end()) return;
+        if (s1 == aFullscreen || s2 == aFullscreen) {
+            const bool on = s == 1 || (s == 2 && !it->second.fullscreen);
+            setFullscreen(it->second, on);
+            return;
+        }
         if (s1 == aMaxV || s1 == aMaxH || s2 == aMaxV || s2 == aMaxH) {
             bool isMax = it->second.maximized;
             if (s == 1 && !isMax) toggleMaximize(ev.window);
@@ -1199,6 +1305,12 @@ int main(int argc, char** argv) {
     aCurDesktop = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
     aWmDesktop = XInternAtom(dpy, "_NET_WM_DESKTOP", False);
     aShowingDesktop = XInternAtom(dpy, "_NET_SHOWING_DESKTOP", False);
+    aFullscreen = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
+    {
+        int event = 0, error = 0, major = 5, minor = 0;
+        gHasBarriers = XFixesQueryExtension(dpy, &event, &error) &&
+                       XFixesQueryVersion(dpy, &major, &minor) && major >= 5;
+    }
 
     XSetErrorHandler(xErrorHandler);
     XSelectInput(dpy, root,
@@ -1228,7 +1340,7 @@ int main(int argc, char** argv) {
     // a barra de título delas fica sem efeito.
     Atom supported[] = {aSupporting, aClientList, aActive, aClose, aNetWMState,
                         aMaxV, aMaxH, aMoveResize, aGtkExtents, aNumDesktops,
-                        aCurDesktop, aWmDesktop, aShowingDesktop};
+                        aCurDesktop, aWmDesktop, aShowingDesktop, aFullscreen};
     XChangeProperty(dpy, root, XInternAtom(dpy, "_NET_SUPPORTED", False), XA_ATOM,
                     32, PropModeReplace, (unsigned char*)supported,
                     sizeof supported / sizeof supported[0]);
@@ -1255,7 +1367,7 @@ int main(int argc, char** argv) {
         if(ev.type==PropertyNotify && ev.xproperty.window==root &&
            ev.xproperty.atom==XInternAtom(dpy,"_NIGOR_BAR_AUTO_HIDE",False)) onScreenResize();
         if(ev.type==PropertyNotify && ev.xproperty.window==root &&
-           ev.xproperty.atom==aHidden) onBarVisibility();
+           (ev.xproperty.atom==aHidden || isSecondaryBarAtom(ev.xproperty.atom))) onBarVisibility();
         switch (ev.type) {
             case MapRequest: {
                 Window c = ev.xmaprequest.window;
@@ -1283,6 +1395,7 @@ int main(int argc, char** argv) {
                     break;
                 }
                 Frame& f = frames[c];
+                if (f.fullscreen) { sendConfigureNotify(f); break; }
                 unsigned m = ev.xconfigurerequest.value_mask;
                 int nw = (m & CWWidth) ? ev.xconfigurerequest.width : f.w - 2 * bwOf(f);
                 int nh = (m & CWHeight) ? ev.xconfigurerequest.height : f.h - tbhOf(f) - 2 * bwOf(f);

@@ -1735,8 +1735,24 @@ void updateAutoHide() {
     }
 }
 
+// Ecrã desta barra. Sem --monitor é o principal; com --monitor X,Y é o ecrã
+// secundário com essa origem. Uma barra secundária termina quando o ecrã dela
+// desaparece ou passa a ser o principal (o nigor-display volta a lançá-la se preciso).
+bool gSecondary = false;
+int gMonX = 0, gMonY = 0;
+nigor_display::Rect barMonitor() {
+    const auto main = nigor_display::primary(dpy);
+    if (!gSecondary) return main;
+    for (const auto& m : nigor_display::monitors(dpy))
+        if (m.x == gMonX && m.y == gMonY && !nigor_display::same(m, main)) return m;
+    // O ecrã já não existe: a barra sai e deixa de reservar espaço.
+    XDeleteProperty(dpy, RootWindow(dpy, scr), aHidden);
+    XCloseDisplay(dpy);
+    _exit(0);
+}
+
 void updateBarGeometry() {
-    const auto monitor = nigor_display::primary(dpy);
+    const auto monitor = barMonitor();
     barX=monitor.x; barY=monitor.y; screenW=monitor.w; screenH=monitor.h;
     rootH=nigor_display::rootRect(dpy).h;
     int y = barY + ((barPos == "top") ? 0 : screenH - barH);
@@ -2160,6 +2176,13 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--icondebug")) iconDebug = true;
         if (!strcmp(argv[i], "--selftest")) return runSelfTest();
         if (!strcmp(argv[i], "--dump") && i + 1 < argc) return dumpIcon(argv[i + 1]);
+        if (!strcmp(argv[i], "--monitor") && i + 1 < argc) {
+            if (std::sscanf(argv[++i], "%d,%d", &gMonX, &gMonY) != 2) {
+                fprintf(stderr, "nigor-bar: --monitor X,Y\n");
+                return 2;
+            }
+            gSecondary = true;
+        }
     }
     // Os testes privados podem compilar sem contactar NetworkManager.
 #ifndef NIGOR_BAR_TEST_NO_NETWORK
@@ -2172,7 +2195,17 @@ int main(int argc, char** argv) {
     }
     previousErrorHandler = XSetErrorHandler(handleXError);
     scr = DefaultScreen(dpy);
-    const auto initial = nigor_display::primary(dpy);
+    // Barra secundária: o estado oculto e a posse são deste ecrã; uma por ecrã.
+    if (gSecondary) {
+        const nigor_display::Rect at{gMonX, gMonY, 1, 1};
+        const Atom owner = XInternAtom(dpy, nigor_display::barOwnerName(at).c_str(), False);
+        if (XGetSelectionOwner(dpy, owner) != None) return 0;
+        XSetSelectionOwner(dpy, owner, XCreateSimpleWindow(dpy, RootWindow(dpy, scr), -1, -1, 1, 1, 0, 0, 0),
+                           CurrentTime);
+    }
+    aHidden = XInternAtom(dpy, gSecondary ? nigor_display::barHiddenName({gMonX, gMonY, 1, 1}).c_str()
+                                          : "_NIGOR_BAR_HIDDEN", False);
+    const auto initial = barMonitor();
     screenW=initial.w; screenH=initial.h; barX=initial.x; barY=initial.y;
     randrBase=nigor_display::subscribe(dpy);
     initVisualFormat();
@@ -2182,7 +2215,6 @@ int main(int argc, char** argv) {
     aTypeDock = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
     aStrut = XInternAtom(dpy, "_NET_WM_STRUT", False);
     aStrutPartial = XInternAtom(dpy, "_NET_WM_STRUT_PARTIAL", False);
-    aHidden = XInternAtom(dpy, "_NIGOR_BAR_HIDDEN", False);
     aClientList = XInternAtom(dpy, "_NET_CLIENT_LIST", False);
     aActive = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
     aWmName = XA_WM_NAME;

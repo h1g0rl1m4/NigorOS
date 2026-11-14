@@ -360,6 +360,30 @@ int menu(Display* d) {
     }
 }
 
+// Uma barra em cada ecrã secundário ativo (o nigor-bar sai sozinho quando o ecrã dele
+// desaparece). Lançada desligada deste processo (duplo fork, sem shell).
+void ensureBars(Display* d) {
+    const char* local = std::getenv("NIGOR_LOCAL");
+    const std::string bar = std::string(local && *local ? local : "/nigor") + "/bin/nigor-bar";
+    const auto main = nigor_display::primary(d);
+    for (const auto& m : nigor_display::monitors(d)) {
+        if (nigor_display::same(m, main) || (m.x == main.x && m.y == main.y)) continue;   // duplicar
+        const Atom owner = XInternAtom(d, nigor_display::barOwnerName(m).c_str(), False);
+        if (XGetSelectionOwner(d, owner) != None) continue;
+        const std::string where = std::to_string(m.x) + "," + std::to_string(m.y);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            setsid();
+            if (fork() == 0) {
+                execl(bar.c_str(), "nigor-bar", "--monitor", where.c_str(), static_cast<char*>(nullptr));
+                _exit(127);
+            }
+            _exit(0);
+        }
+        if (pid > 0) waitpid(pid, nullptr, 0);
+    }
+}
+
 std::string connectedKey(const std::vector<Output>& outs) {
     std::string k;
     for (const auto& o : outs) if (o.connected) k += o.name + ";";
@@ -401,26 +425,28 @@ int main(int argc, char** argv) {
         toast(ok ? label(mode) : "Não foi possível mudar o modo do ecrã");
         return ok ? 0 : 1;
     }
-    // watch: aplica agora e sempre que muda o conjunto de ecrãs ligados.
-    int event = 0, error = 0;
-    if (!XRRQueryExtension(d, &event, &error)) return 1;
-    XRRSelectInput(d, DefaultRootWindow(d), RROutputChangeNotifyMask);
-    signal(SIGCHLD, SIG_IGN);   // os avisos lançados não ficam zombies
+    // watch: aplica o modo quando muda o conjunto de ecrãs ligados, e mantém uma
+    // barra em cada ecrã secundário (também depois de uma mudança de modo).
+    const int base = nigor_display::subscribe(d);
+    if (base < 0) return 1;
     std::string last = connectedKey(outputs(d));
     // No arranque só há algo a fazer com um segundo ecrã ligado.
     int connected = 0;
     for (const auto& o : outputs(d)) connected += o.connected;
     if (connected > 1) run(plan(savedMode(), outputs(d)));
+    ensureBars(d);
     for (;;) {
         XEvent e;
         XNextEvent(d, &e);
-        if (e.type != event + RRNotify) continue;
+        if (!nigor_display::changed(d, e, base)) continue;
         usleep(800000);   // o cabo assenta: vários eventos chegam juntos
-        while (XPending(d)) XNextEvent(d, &e);
+        while (XPending(d)) { XNextEvent(d, &e); nigor_display::changed(d, e, base); }
         const auto outs = outputs(d);
         const std::string now = connectedKey(outs);
-        if (now == last) continue;   // mudança feita por nós (modo, resolução): ignorar
-        last = now;
-        run(plan(savedMode(), outs));
+        if (now != last) {   // cabo ligado ou desligado (não uma mudança de modo nossa)
+            last = now;
+            run(plan(savedMode(), outs));
+        }
+        ensureBars(d);
     }
 }

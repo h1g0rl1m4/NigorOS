@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <vector>
 #include <limits>
+#include <string>
 
 namespace nigor_display {
 struct Rect { int x=0, y=0, w=1, h=1; };
@@ -29,6 +30,14 @@ inline std::vector<Rect> monitors(Display* d) {
     return result;
 }
 inline Rect primary(Display* d) { return monitors(d).front(); }
+// Barras dos ecrãs secundários: cada uma publica o seu estado oculto (0 = visível)
+// em _NIGOR_BAR_HIDDEN_<x>_<y> e é dona da seleção _NIGOR_BAR_AT_<x>_<y>. A barra do
+// ecrã principal mantém o nome antigo _NIGOR_BAR_HIDDEN.
+inline std::string barAtom(const char* prefix, Rect m) {
+    return std::string(prefix) + std::to_string(m.x) + "_" + std::to_string(m.y);
+}
+inline std::string barHiddenName(Rect m) { return barAtom("_NIGOR_BAR_HIDDEN_", m); }
+inline std::string barOwnerName(Rect m) { return barAtom("_NIGOR_BAR_AT_", m); }
 inline Rect containing(Display* d, Rect window) {
     auto list=monitors(d);
     Rect best=list.front(); long long bestArea=-1, bestDistance=std::numeric_limits<long long>::max();

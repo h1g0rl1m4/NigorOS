@@ -19,7 +19,7 @@ BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wob
 all: $(BINS)
 
 $(OUT)/nigor-wm: src/wm/wm.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXfixes $(XFT_L)
 $(OUT)/nigor-desktop: src/desktop/desktop.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 $(OUT)/nigor-login: src/login/main.cpp src/ui/appearance.h

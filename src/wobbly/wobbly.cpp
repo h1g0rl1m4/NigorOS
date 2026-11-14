@@ -327,6 +327,13 @@ void drawMesh(const Mesh& m, Source& src, int viewW, int viewH, double ox, doubl
     glDisable(GL_TEXTURE_2D);
 }
 
+// Tamanho atual da raiz (todos os ecrãs). DisplayWidth/Height ficam com o valor do
+// arranque: um segundo ecrã ligado depois deixava a cópia animada fora da camada e a
+// janela invisível enquanto era arrastada para lá.
+int rootW() { XWindowAttributes a{}; XGetWindowAttributes(dpy, root, &a); return std::max(1, a.width); }
+int rootH() { XWindowAttributes a{}; XGetWindowAttributes(dpy, root, &a); return std::max(1, a.height); }
+int overlayW = 1, overlayH = 1;   // medido no início de cada arrasto
+
 void createOverlay() {
     XVisualInfo* vi = glXGetVisualFromFBConfig(dpy, overlayConfig);
     XSetWindowAttributes sa{};
@@ -334,7 +341,7 @@ void createOverlay() {
     sa.colormap = XCreateColormap(dpy, root, vi->visual, AllocNone);
     sa.border_pixel = 0;
     sa.background_pixel = 0;
-    overlay = XCreateWindow(dpy, root, 0, 0, DisplayWidth(dpy, scr), DisplayHeight(dpy, scr), 0,
+    overlay = XCreateWindow(dpy, root, 0, 0, rootW(), rootH(), 0,
                             vi->depth, InputOutput, vi->visual,
                             CWOverrideRedirect | CWColormap | CWBorderPixel | CWBackPixel, &sa);
     XFree(vi);
@@ -422,7 +429,9 @@ void beginDrag(Window frame, const Rect& before, const Rect& now) {
         if (kids) XFree(kids);
     }
     drag.last = std::chrono::steady_clock::now();
-    XMoveResizeWindow(dpy, overlay, 0, 0, DisplayWidth(dpy, scr), DisplayHeight(dpy, scr));
+    overlayW = rootW();
+    overlayH = rootH();
+    XMoveResizeWindow(dpy, overlay, 0, 0, overlayW, overlayH);
     XMapRaised(dpy, overlay);
 }
 
@@ -436,7 +445,7 @@ void animate() {
         drag.mesh.ai = drag.mesh.aj = -1;
     }
     for (; drag.pending >= kStep; drag.pending -= kStep) drag.mesh.step(drag.rect);
-    drawMesh(drag.mesh, drag.src, DisplayWidth(dpy, scr), DisplayHeight(dpy, scr), 0, 0);
+    drawMesh(drag.mesh, drag.src, overlayW, overlayH, 0, 0);
     glXSwapBuffers(dpy, overlay);
     // Só esconde a janela verdadeira depois de a cópia já estar no ecrã.
     if (++drag.frames == 3) {
