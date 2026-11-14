@@ -36,14 +36,17 @@ struct Layout { int width = 0, height = 0; std::vector<Card> cards; };
 constexpr int kPad = 16, kGap = 10, kInner = 8, kHeader = 28;
 
 // Cartões em linhas centradas; `widths` são as larguras das miniaturas.
-Layout layoutCards(const std::vector<int>& widths, int thumbH, int maxWidth) {
+// `vertical` ([window_manager] switcher_layout=vertical): uma coluna, um cartão
+// por linha, todos com a largura do mais largo.
+Layout layoutCards(const std::vector<int>& widths, int thumbH, int maxWidth, bool vertical = false) {
     Layout l;
     const int cardH = kHeader + thumbH + 2 * kInner;
+    const int column = widths.empty() ? 0 : *std::max_element(widths.begin(), widths.end());
     std::vector<std::pair<size_t, int>> rows;  // (primeiro índice, largura da linha)
     int x = 0;
     for (size_t i = 0; i < widths.size(); ++i) {
-        const int cw = widths[i] + 2 * kInner;
-        if (rows.empty() || x + kGap + cw > maxWidth - 2 * kPad) { rows.push_back({i, 0}); x = 0; }
+        const int cw = (vertical ? column : widths[i]) + 2 * kInner;
+        if (rows.empty() || vertical || x + kGap + cw > maxWidth - 2 * kPad) { rows.push_back({i, 0}); x = 0; }
         else x += kGap;
         l.cards.push_back({x, (int)(rows.size() - 1) * (cardH + kGap), cw});
         x += cw;
@@ -257,11 +260,12 @@ void draw(Drawable d) {
 }
 
 void computeLayout(const nigor_display::Rect& mon) {
-    for (thumbH = std::clamp(mon.h / 6, 110, 200);; thumbH = thumbH * 4 / 5) {
+    const bool vertical = nigor_appearance::setting("window_manager", "switcher_layout") == "vertical";
+    for (thumbH = std::clamp(mon.h / (vertical ? 8 : 6), 90, 200);; thumbH = thumbH * 4 / 5) {
         std::vector<int> widths;
         for (auto& it : items)
             widths.push_back(std::clamp(it.w * thumbH / it.h, thumbH * 4 / 5, thumbH * 2));
-        lay = layoutCards(widths, thumbH, mon.w * 85 / 100);
+        lay = layoutCards(widths, thumbH, mon.w * 85 / 100, vertical);
         if (lay.height <= mon.h * 85 / 100 || thumbH < 70) break;
     }
 }
@@ -326,6 +330,10 @@ int selftest() {
     check(wrap.cards[2].y > wrap.cards[0].y && wrap.cards[1].y == wrap.cards[0].y,
           "terceiro cartão passa para a segunda linha");
     check(wrap.cards[2].x > wrap.cards[0].x, "linha incompleta fica centrada");
+    const Layout col = layoutCards({300, 120, 200}, 100, 2000, true);
+    check(col.cards[1].y > col.cards[0].y && col.cards[2].y > col.cards[1].y &&
+          col.cards[0].x == col.cards[2].x && col.cards[1].w == 300 + 2 * kInner,
+          "vertical: uma coluna, cartões da mesma largura");
     check(pickIcon({16, 16}, 48).empty(), "ícone com dados em falta é ignorado");
     std::vector<unsigned long> two(2 + 1 + 2 + 4, 0);
     two[0] = 1; two[1] = 1; two[3] = 2; two[4] = 2;

@@ -251,6 +251,10 @@ void buildPages() {
                           "inactive_border_color", "", {}, 0, 0, 1, COLOR});
         p.rows.push_back({"Janelas gelatina (wobbly)", "ondulam ao arrastar",
                           "window_manager", "wobbly", "", {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Intensidade do wobbly", "1 rígido a 10 muito mole",
+                          "window_manager", "wobbly_intensity", "", {}, 1, 10, 1, STEPPER});
+        p.rows.push_back({"Disposição do Alt+Tab", "", "window_manager", "switcher_layout",
+                          "", {"horizontal", "vertical"}, 0, 0, 1, CHOICE});
         pages.push_back(p);
     }
     {

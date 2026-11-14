@@ -14,7 +14,7 @@ XFT_C    := $(shell pkg-config --cflags xft)
 XFT_L    := $(shell pkg-config --libs xft)
 UI       := $(wildcard src/ui/*.h)
 NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
-BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security)
+BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security toast)
 
 all: $(BINS)
 
@@ -41,6 +41,9 @@ $(OUT)/nigor-network: src/network/network_panel.cpp $(NET) $(UI) $(wildcard src/
 # Painel CyberSafe da barra (lê o cliente oficial cybersafe-nigor-status).
 $(OUT)/nigor-security: src/security/security_panel.cpp $(UI) src/network/ui_client.h src/network/ui_view.h
 	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+# Aviso curto (usado pelo Ctrl+C do terminal).
+$(OUT)/nigor-toast: src/toast/toast.cpp $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 
 check: all
 	$(OUT)/nigor-wm --selftest | tail -1
@@ -49,6 +52,7 @@ check: all
 	$(OUT)/nigor-wobbly --selftest | tail -1
 	NIGOR_SETTINGS_TEST=1 $(OUT)/nigor-settings --selftest | tail -1
 	$(OUT)/nigor-security --selftest | tail -1
+	bin/nigor-theme-sync --selftest | tail -1
 
 limpar:
 	rm -f bin/*~ etc/nigor/*~

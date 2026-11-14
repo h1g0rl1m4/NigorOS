@@ -38,9 +38,16 @@ namespace {
 
 // ---------- física (pura, testável sem X) ----------
 constexpr int G = 4;                 // grelha G x G de pontos
-constexpr double kSpring = 220.0;    // mola entre pontos vizinhos
 constexpr double kHome = 30.0;       // mola fraca para a posição de repouso
-constexpr double kFriction = 7.0;    // amortecimento
+// Mola entre vizinhos e amortecimento seguem [window_manager] wobbly_intensity
+// (1 = quase rígida, 10 = muito gelatinosa; 5 = os valores originais 220 / 7).
+double kSpring = 220.0;
+double kFriction = 7.0;
+void setIntensity(int level) {
+    level = std::clamp(level, 1, 10);
+    kSpring = 220.0 * std::pow(0.8, level - 5);    // 1: 537 … 10: 72
+    kFriction = 7.0 * std::pow(0.85, level - 5);   // 1: 13,4 … 10: 3,1
+}
 constexpr double kStep = 1.0 / 120;  // passo fixo de simulação (s)
 
 struct Vec { double x = 0, y = 0; };
@@ -150,6 +157,30 @@ int selftest() {
     r.x -= 80;
     for (int n = 0; n < 120 * 4; ++n) m.step(r);
     check(m.atRest(r), "solta, a malha também assenta");
+    // Intensidade: 5 repõe os valores originais; os extremos continuam estáveis.
+    setIntensity(5);
+    check(std::fabs(kSpring - 220) < 1e-9 && std::fabs(kFriction - 7) < 1e-9, "intensidade 5 = valores originais");
+    setIntensity(0);
+    const double stiff = kSpring;
+    setIntensity(99);
+    check(stiff > 220 && kSpring < 220 && kFriction < 7, "intensidade limitada a 1..10");
+    for (int level : {1, 10}) {
+        setIntensity(level);
+        Mesh w;
+        Rect q{100, 100, 600, 400};
+        w.reset(q);
+        w.grab(q, 110, 105);
+        q.x += 300;
+        bool ok = true;
+        for (int n = 0; n < 120 * 6; ++n) {
+            w.step(q);
+            ok = ok && std::isfinite(w.pos[3][3].x);
+        }
+        w.ai = w.aj = -1;
+        for (int n = 0; n < 120 * 6; ++n) w.step(q);
+        check(ok && w.atRest(q), level == 1 ? "intensidade 1 estável e assenta" : "intensidade 10 estável e assenta");
+    }
+    setIntensity(5);
     printf("wobbly selftest: %d falhas\n", fails);
     return fails ? 1 : 0;
 }
@@ -450,7 +481,11 @@ int dump(Window frame, const char* path) {
     return 0;
 }
 
-bool enabled() { return nigor_appearance::setting("window_manager", "wobbly") == "true"; }
+bool enabled() {
+    const std::string level = nigor_appearance::setting("window_manager", "wobbly_intensity");
+    setIntensity(level.empty() ? 5 : std::atoi(level.c_str()));
+    return nigor_appearance::setting("window_manager", "wobbly") == "true";
+}
 // Parado não há nada a repor; a animar, o ciclo principal repõe a janela.
 void onSignal(int) { if (!drag.frame) _exit(0); quit = 1; }
 

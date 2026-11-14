@@ -187,6 +187,16 @@ XTerm*foreground: $fg
 XTerm*cursorColor: $accent
 XTerm*highlightColor: $([ "$theme" = light ] && printf '#e6eaf0' || printf '#39232e')
 XTerm*highlightTextColor: $fg
+! Ctrl+V cola. Ctrl+C copia a seleção e avisa; um segundo Ctrl+C seguido envia
+! ^C (interrompe). Qualquer outra tecla pelo meio cancela o segundo.
+XTerm*VT100.translations: #override \\n\\
+    Ctrl ~Shift <Key>v: insert-selection(CLIPBOARD) \\n\\
+    Ctrl ~Shift <Key>c: copy-selection(CLIPBOARD) exec-selectable("$LOCAL/bin/nigor-toast --terminal-copiar", line) keymap(nigorcc)
+XTerm*VT100.nigorccKeymap.translations: \\
+    Ctrl ~Shift <Key>c: string(0x03) keymap(None) \\n\\
+    <Key>Control_L: keymap(nigorcc) \\n\\
+    <Key>Control_R: keymap(nigorcc) \\n\\
+    <Key>: keymap(None) insert()
 EOF
 }
 
@@ -362,6 +372,9 @@ selftest() {
         { echo "FAIL prefer-dark dark neutralizado"; failures=$((failures + 1)); }
     grep -q '^XTerm\*background: #141014$' "$tmp/state/nigor/theme.Xresources" ||
         { echo "FAIL xresources dark"; failures=$((failures + 1)); }
+    grep -q 'Ctrl ~Shift <Key>c: string(0x03) keymap(None)' "$tmp/state/nigor/theme.Xresources" &&
+        grep -q 'nigor-toast --terminal-copiar' "$tmp/state/nigor/theme.Xresources" ||
+        { echo "FAIL teclas do terminal"; failures=$((failures + 1)); }
 
     printf '[appearance]\ntheme=azul\n' >"$tmp/user.conf"
     HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state" \
