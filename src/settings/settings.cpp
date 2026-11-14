@@ -269,6 +269,27 @@ void buildPages() {
                           {"computador", "duplicar", "estender", "segundo"}, 0, 0, 1, CHOICE});
         pages.push_back(p);
     }
+    {
+        // Atalho para o Centro de Segurança (CyberSafe). Não guarda nada: só abre a janela.
+        Page p{"Segurança", "CyberSafe e Centro de Segurança", {}};
+        p.rows.push_back({"Centro de Segurança", "estado, Scanner, histórico e atualizações",
+                          "security", "center", "", {}, 0, 0, 1, ACTION});
+        pages.push_back(p);
+    }
+}
+
+// O Centro de Segurança fica independente das Definições: duplo fork, sem shell.
+void openSecurityCenter() {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        if (fork() == 0) {
+            execl("/nigor/bin/nigor-security-center", "nigor-security-center", (char*)nullptr);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (pid > 0) waitpid(pid, nullptr, 0);
 }
 
 // ---- X11 ----
@@ -327,7 +348,7 @@ void drawAll() {
     XSetForeground(dpy,gc,cBorder);
     XDrawLine(dpy,buf,gc,NAVW-1,0,NAVW-1,H);
     int ny = 40;
-    const int navIcons[] = {1,2,4,6,5};
+    const int navIcons[] = {1,2,4,6,5,8};
     for (size_t i = 0; i < pages.size(); i++) {
         if ((int)i == curPage) {
             XSetForeground(dpy, gc, cStrong);
@@ -401,7 +422,7 @@ void drawAll() {
             case ACTION:
                 ember::rounded(dpy,buf,gc,cx,y+6,150,28,nigor_appearance::r1,cBorder);
                 ember::rounded(dpy,buf,gc,cx+1,y+7,148,26,nigor_appearance::r1-1,cStrong);
-                drawStr(buf, cx + 12, y + 24, "Escolher imagem", cText);
+                drawStr(buf, cx + 12, y + 24, r.key == "center" ? "Abrir" : "Escolher imagem", cText);
                 break;
             case INFO:
                 drawStr(buf, cx, y + 23, get(r.sec, r.key, r.hint), cMuted);
@@ -688,7 +709,7 @@ static int selftest() {
            ok ? "OK" : "FALHOU", before.c_str(), after.c_str(), pages.size(),
            pages[0].rows.size() + pages[1].rows.size() +
                pages[2].rows.size() + pages[3].rows.size() +
-               pages[4].rows.size());
+               pages[4].rows.size() + pages[5].rows.size());
     int failures = ok ? 0 : 1;
     auto check = [&](bool passed, const char* label) {
         printf("%s %s\n", passed ? "PASS" : "FAIL", label);
@@ -834,6 +855,7 @@ int main(int argc, char** argv) {
                     colorPopupRow = (colorPopupRow == ri) ? -1 : ri;
                     break;
                 case ACTION: {
+                    if (r.key == "center") { openSecurityCenter(); break; }
                     std::string oldValue = get(r.sec, r.key);
                     if (chooseWallpaper()) saveAndApply(r.sec, r.key, oldValue);
                     break;

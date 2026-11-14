@@ -32,6 +32,11 @@ instalado tem uma entrada "CyberSafe Assistant" que o fonte não tem, e o
 tamanho difere (73112 contra 71984 bytes). Recompilar apagaria essa entrada.
 O menu mantém as cores atuais até existir o fonte certo.
 
+**Atualização (integração CyberSafe 0.2.4-2):** a diferença era só essa entrada
+(`strings` do binário vs fonte compilado: as mesmas cadeias, mais "CyberSafe Assistant"
+e o self-test com 11 linhas). O fonte passa a tê-la, mais "Centro de Segurança", e o
+menu volta a ser compilado (`make`, alvo `nigor-menu`). As cores continuam as antigas.
+
 ### Paletas em uso (a quebra de identidade)
 
 | # | Origem | Tom | Onde aparece |

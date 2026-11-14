@@ -1,6 +1,6 @@
 #!/bin/sh
 # Instala em /nigor um componente já aprovado do redesign. Corre com sudo.
-# uso: sudo tools/instalar.sh COMPONENTE   (bar, wm, settings, switcher, desktop, login, network, security, toast)
+# uso: sudo tools/instalar.sh COMPONENTE   (bar, wm, settings, switcher, desktop, login, network, security, security-center, menu, toast, ...)
 # O binário atual fica em /nigor/bin/nigor-X.pre-redesign (só na primeira vez).
 # Reverter: sudo cp -a /nigor/bin/nigor-X.pre-redesign /nigor/bin/nigor-X
 # O binário novo só entra em uso no próximo login; nada é reiniciado aqui.
@@ -9,7 +9,8 @@ RAIZ=$(cd "$(dirname "$0")/.." && pwd)
 C=${1:?componente}
 case "$C" in
     bar) FONTE=src/bar ;;
-    wm|settings|switcher|desktop|login|network|security|toast|wobbly|tray|display) FONTE=src/$C ;;
+    wm|settings|switcher|desktop|login|network|security|toast|wobbly|tray|display|menu) FONTE=src/$C ;;
+    security-center) FONTE=src/security ;;
     *) echo "componente desconhecido: $C" >&2; exit 2 ;;
 esac
 NOVO=$RAIZ/build/nigor-$C

@@ -1,15 +1,15 @@
 // nigor-security — painel CyberSafe da barra do NigorOS.
 //
-// Mostra o estado devolvido pelo cliente oficial `cybersafe-nigor-status` e abre a
-// aplicação CyberSafe. Não lê credenciais, bases de dados nem sockets do CyberSafe,
-// não tem lógica de segurança própria e nunca declara uma proteção que o CyberSafe
-// não declare. O cliente corre num processo filho: a janela nunca espera por ele.
+// Os dados vêm do adaptador oficial do CyberSafe (cybersafe::AsyncPoller sobre
+// /usr/bin/cybersafe-nigor-status, numa thread própria): a janela nunca espera
+// pelo serviço. Não lê credenciais, bases de dados nem sockets do CyberSafe e
+// nunca declara uma proteção que cybersafe::fullyProtected() não declare.
 //
-// É a base do futuro Nigor Security Center: o modelo (Reading/parse/summarize) é
-// puro e testado em --selftest; o desenho segue os tokens de src/ui/appearance.h.
-//
-// uso: nigor-security [--anchor X Y W H bottom|top|left|right] | --selftest
+// uso: nigor-security [--anchor X Y W H bottom|top|left|right] [--status-binary CAMINHO]
+//                     [--update-binary CAMINHO] | --selftest
 // Um segundo arranque com o painel aberto fecha-o (como os painéis da barra).
+#include "security_common.h"   // antes do X11 (macro Status)
+
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
@@ -20,9 +20,7 @@
 #include "ember.h"
 #include "text.h"
 #include "mixer_anchor.h"
-// shortcut: reutiliza o leitor JSON do painel de rede; passar para src/ui/json.h
-// quando um terceiro componente precisar dele.
-#include "../network/ui_client.h"
+#undef Status
 
 #include <algorithm>
 #include <cerrno>
@@ -32,185 +30,35 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <mutex>
 #include <optional>
 #include <poll.h>
 #include <string>
-#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
 namespace {
 
-namespace js = nigor_net_client::json;
+namespace cs = cybersafe;
+namespace sec = nigor_security;
+using sec::Tone;
 
-constexpr const char* kClient = "/usr/bin/cybersafe-nigor-status";
-constexpr const char* kApp = "/usr/bin/cybersafe-assistant-linux-lite";
 constexpr int kWidth = 380;
-constexpr long long kQueryTimeoutMs = 15000;   // o cliente sem serviço demora ~5 s
-constexpr long long kRefreshMs = 5000;
-constexpr std::size_t kMaxOutput = 1 << 20;
 constexpr int kMaxAlerts = 3;
+constexpr long kUpdateCacheSeconds = 6 * 3600;   // CONTRATO: canal no máximo a cada 6 h
 
-// ======================= modelo (puro, sem X) =======================
+// ======================= estado =======================
 
-enum class Tone { Neutral, Good, Bad };
+cs::ClientConfig config;
+std::unique_ptr<cs::AsyncPoller> poller;
+int wakePipe[2] = {-1, -1};
+std::mutex updateMutex;
+std::optional<cs::Result<cs::UpdateStatus>> update;   // nullopt = a verificar
+std::thread updateWorker;
 
-struct Reading {
-    enum class Kind { Loading, Missing, Offline, Invalid, Ok } kind = Kind::Loading;
-    bool service = false, monitoring = false;
-    std::string protection;          // protection.status, tal como vem
-    std::string engines[4];          // vazio = o cliente não trouxe o campo
-    bool hasScan = false;
-    std::string scanStatus, scanEnded;
-    long long analyzed = -1, failed = -1, inconclusive = -1, threats = -1;
-    std::vector<std::string> alerts;
-    long long cpu = -1, ram = -1;
-};
-constexpr const char* kEngineKeys[4] = {"clamav", "yara", "hashDb", "native"};
-constexpr const char* kEngineNames[4] = {"ClamAV", "YARA", "HashDB", "Motor C++"};
-
-std::string alertText(const js::Value& alert) {
-    if (alert.kind == js::Value::Kind::Text) return alert.text;
-    if (alert.kind != js::Value::Kind::Map) return "Alerta (formato desconhecido)";
-    // O formato dos alertas ainda não está documentado: usa o primeiro texto conhecido.
-    for (const char* key : {"message", "title", "description", "type"}) {
-        const std::string text = alert.at(key, std::string());
-        if (!text.empty()) return text;
-    }
-    return "Alerta (sem descrição)";
-}
-
-// `exitCode`: 0 sucesso, 127 cliente ausente, outro valor = o cliente desistiu.
-Reading parse(const std::string& out, int exitCode) {
-    Reading r;
-    if (exitCode == 127) { r.kind = Reading::Kind::Missing; return r; }
-    if (exitCode != 0) { r.kind = Reading::Kind::Offline; return r; }
-    js::Value root;
-    try { root = js::read(out); } catch (...) { r.kind = Reading::Kind::Invalid; return r; }
-    if (root.kind != js::Value::Kind::Map || root.at("version", 0LL) != 1) {
-        r.kind = Reading::Kind::Invalid;
-        return r;
-    }
-    r.kind = Reading::Kind::Ok;
-    r.service = root.at("serviceRunning", false);
-    if (const js::Value* p = root.find("protection"); p && p->kind == js::Value::Kind::Map) {
-        r.monitoring = p->at("enabled", false);
-        r.protection = p->at("status", std::string());
-    }
-    if (const js::Value* e = root.find("engines"); e && e->kind == js::Value::Kind::Map)
-        for (int i = 0; i < 4; ++i) r.engines[i] = e->at(kEngineKeys[i], std::string());
-    if (const js::Value* s = root.find("latestScan"); s && s->kind == js::Value::Kind::Map) {
-        r.hasScan = true;
-        r.scanStatus = s->at("status", std::string());
-        r.scanEnded = s->at("endedAt", std::string());
-        r.analyzed = s->at("filesAnalyzed", -1LL);
-        r.failed = s->at("filesFailed", -1LL);
-        r.inconclusive = s->at("filesInconclusive", -1LL);
-        r.threats = s->at("threatsFound", -1LL);
-    }
-    if (const js::Value* a = root.find("alerts"); a && a->kind == js::Value::Kind::List)
-        for (const js::Value& item : a->items) r.alerts.push_back(alertText(item));
-    if (const js::Value* m = root.find("metrics"); m && m->kind == js::Value::Kind::Map) {
-        r.cpu = m->at("cpuPercent", -1LL);
-        r.ram = m->at("ramPercent", -1LL);
-    }
-    return r;
-}
-
-std::string engineLabel(const std::string& raw) {
-    if (raw.empty()) return "sem informação";
-    if (raw == "active") return "ativo";
-    if (raw == "unavailable") return "indisponível";
-    if (raw == "error") return "erro";
-    if (raw == "disabled") return "desligado";
-    if (raw == "updating") return "a atualizar";
-    return raw;
-}
-
-std::string protectionLabel(const std::string& raw) {
-    if (raw.empty()) return "sem informação";
-    if (raw == "critical") return "crítico";
-    if (raw == "warning") return "aviso";
-    if (raw == "ok") return "ok";
-    return raw;
-}
-
-struct Summary { std::string title, detail; Tone tone; };
-
-// Nunca diz "protegido": no melhor caso diz que a monitorização está ligada e cita
-// o estado que o próprio CyberSafe indica.
-Summary summarize(const Reading& r) {
-    switch (r.kind) {
-        case Reading::Kind::Loading:
-            return {"A consultar o CyberSafe…", "", Tone::Neutral};
-        case Reading::Kind::Missing:
-            return {"CyberSafe não está instalado", "O cliente cybersafe-nigor-status não existe.",
-                    Tone::Bad};
-        case Reading::Kind::Offline:
-            return {"Serviço CyberSafe sem resposta",
-                    "Abre a aplicação ou inicia o serviço do CyberSafe.", Tone::Bad};
-        case Reading::Kind::Invalid:
-            return {"Estado do CyberSafe ilegível",
-                    "O cliente devolveu um formato que este painel não conhece.", Tone::Bad};
-        case Reading::Kind::Ok: break;
-    }
-    if (!r.service)
-        return {"Serviço CyberSafe parado", "O CyberSafe não está a analisar este computador.",
-                Tone::Bad};
-    if (!r.monitoring)
-        return {"Monitorização desligada", "O CyberSafe não está a proteger este computador.",
-                Tone::Bad};
-    int missing = 0;
-    for (const std::string& engine : r.engines) missing += engine != "active";
-    if (missing)
-        return {"Monitorização ligada",
-                std::to_string(missing) + " de 4 motores indisponíveis: proteção incompleta.",
-                Tone::Bad};
-    return {"Monitorização ligada", "Estado indicado pelo CyberSafe: " + protectionLabel(r.protection),
-            r.protection == "ok" ? Tone::Good : Tone::Neutral};
-}
-
-std::string scanStatusLabel(const std::string& raw) {
-    if (raw == "completed") return "Concluída";
-    if (raw == "running") return "Em curso";
-    if (raw == "cancelled" || raw == "canceled") return "Cancelada";
-    if (raw == "failed") return "Falhou";
-    if (raw == "queued") return "Em espera";
-    return raw.empty() ? "Estado desconhecido" : raw;
-}
-
-// "2026-11-14T00:27:45.287Z" (UTC) -> "14/11 00:27" na hora local; outro formato passa tal como vem.
-std::string localTime(const std::string& iso) {
-    std::tm t{};
-    if (std::sscanf(iso.c_str(), "%d-%d-%dT%d:%d:%d", &t.tm_year, &t.tm_mon, &t.tm_mday,
-                    &t.tm_hour, &t.tm_min, &t.tm_sec) != 6)
-        return iso;
-    t.tm_year -= 1900;
-    t.tm_mon -= 1;
-    const time_t when = timegm(&t);
-    std::tm local{};
-    localtime_r(&when, &local);
-    char text[32];
-    std::strftime(text, sizeof text, "%d/%m %H:%M", &local);
-    return text;
-}
-
-std::string count(long long n, const char* one, const char* many) {
-    return std::to_string(n) + " " + (n == 1 ? one : many);
-}
-
-std::string scanCounts(const Reading& r) {
-    std::string out;
-    auto add = [&out](long long n, const char* one, const char* many) {
-        if (n < 0) return;
-        if (!out.empty()) out += " · ";
-        out += count(n, one, many);
-    };
-    add(r.analyzed, "analisado", "analisados");
-    add(r.failed, "falha", "falhas");
-    add(r.inconclusive, "inconclusivo", "inconclusivos");
-    add(r.threats, "ameaça", "ameaças");
-    return out;
+void wake() {
+    if (wakePipe[1] >= 0) { const char c = 1; if (write(wakePipe[1], &c, 1) < 0) {} }
 }
 
 // ======================= janela =======================
@@ -220,91 +68,17 @@ Window win = 0;
 GC gc = 0;
 int W = kWidth, H = 400;
 nigor_text::Font fBody, fSmall, fTitle;
-unsigned long cBg, cSurface, cRaised, cOutline, cSheen, cText, cDim, cAccent, cAccentFill, cError;
+unsigned long cBg, cSurface, cRaised, cOutline, cSheen, cText, cDim, cAccent, cAccentFill, cError, cWarn;
 Atom aOwner = 0;
 
-Reading reading;
 std::string stamp;                    // "Atualizado às HH:MM:SS"
 bool running = true, dirty = true;
 
-struct Query { pid_t pid = -1; int fd = -1; std::string out; long long started = 0; } query;
-long long nextQueryAt = 0;
-
-enum ButtonId { Close = 0, Refresh = 1, Open = 2 };
+enum ButtonId { Close = 0, Refresh = 1, Open = 2, Center = 3, kButtons = 4 };
 struct Button { int x = 0, y = 0, w = 0, h = 0; };
-Button buttons[3];
+Button buttons[kButtons];
 int focus = -1, hover = -1;
-bool appInstalled = false;
-
-long long nowMs() {
-    timespec t{};
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return static_cast<long long>(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
-}
-
-void finish(const Reading& r) {
-    reading = r;
-    char text[32];
-    const time_t now = time(nullptr);
-    std::tm local{};
-    localtime_r(&now, &local);
-    std::strftime(text, sizeof text, "Atualizado às %H:%M:%S", &local);
-    stamp = text;
-    nextQueryAt = nowMs() + kRefreshMs;
-    dirty = true;
-}
-
-void startQuery() {
-    if (query.pid > 0) return;
-    if (access(kClient, X_OK) != 0) { finish(parse("", 127)); return; }
-    int fds[2];
-    if (pipe2(fds, O_CLOEXEC) != 0) { finish(parse("", 1)); return; }
-    const pid_t pid = fork();
-    if (pid == 0) {
-        dup2(fds[1], STDOUT_FILENO);
-        const int null = open("/dev/null", O_RDWR);
-        if (null >= 0) { dup2(null, STDIN_FILENO); dup2(null, STDERR_FILENO); }
-        execl(kClient, "cybersafe-nigor-status", static_cast<char*>(nullptr));
-        _exit(127);
-    }
-    close(fds[1]);
-    if (pid < 0) { close(fds[0]); finish(parse("", 1)); return; }
-    fcntl(fds[0], F_SETFL, O_NONBLOCK);
-    query = {pid, fds[0], std::string(), nowMs()};
-}
-
-void pumpQuery() {
-    if (query.pid <= 0) return;
-    char buffer[4096];
-    ssize_t n = 0;
-    while ((n = read(query.fd, buffer, sizeof buffer)) > 0)
-        if (query.out.size() < kMaxOutput) query.out.append(buffer, static_cast<std::size_t>(n));
-    const bool ended = n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR);
-    const bool late = nowMs() - query.started > kQueryTimeoutMs;
-    if (!ended && !late) return;
-    if (!ended) kill(query.pid, SIGKILL);
-    close(query.fd);
-    int status = 0;
-    waitpid(query.pid, &status, 0);
-    const int code = ended && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-    const std::string out = std::move(query.out);
-    query = Query{};
-    finish(parse(out, code));
-}
-
-// A aplicação fica independente do painel: duplo fork, sem shell.
-void launchApp() {
-    const pid_t pid = fork();
-    if (pid == 0) {
-        setsid();
-        if (fork() == 0) {
-            execl(kApp, kApp, static_cast<char*>(nullptr));
-            _exit(127);
-        }
-        _exit(0);
-    }
-    if (pid > 0) waitpid(pid, nullptr, 0);
-}
+bool appInstalled = false, centerInstalled = false;
 
 unsigned long color(const char* hex) { return ember::color(dpy, hex); }
 
@@ -313,16 +87,14 @@ void loadPalette() {
     cBg = color(t.bg); cSurface = color(t.surface); cRaised = color(t.raised);
     cOutline = color(t.outline); cSheen = color(t.sheen); cText = color(t.text);
     cDim = color(t.textDim); cAccent = color(t.accent); cAccentFill = color(t.accentFill);
-    cError = color(t.error);
+    cError = color(t.error); cWarn = color(t.warn);
 }
 
 unsigned long toneColor(Tone tone) {
-    return tone == Tone::Bad ? cError : tone == Tone::Good ? cText : cDim;
+    return tone == Tone::Bad ? cError : tone == Tone::Warn ? cWarn : tone == Tone::Good ? cText : cDim;
 }
 
-// Desenha (paint) ou só mede; devolve a altura usada. Uma só função para as duas
-// coisas, para a janela ter sempre o tamanho do que desenha.
-// Parte o texto por palavras em linhas que cabem em maxW; a última linha leva "…" se sobrar texto.
+// Parte o texto por palavras em linhas que cabem em maxW; a última linha leva "..." se sobrar texto.
 std::vector<std::string> wrap(const std::string& text, const nigor_text::Font& f, int maxW, int maxLines) {
     std::vector<std::string> lines;
     std::string current;
@@ -345,7 +117,29 @@ std::vector<std::string> wrap(const std::string& text, const nigor_text::Font& f
     return lines;
 }
 
-int render(Drawable d, const Reading& r, bool paint) {
+struct Summary { std::string title, detail; Tone tone; };
+Summary summarize(const std::optional<cs::AsyncPoller::Snapshot>& snap) {
+    if (!snap) return {"A consultar o CyberSafe…", "", Tone::Neutral};
+    if (!snap->ok()) {
+        switch (snap->error.kind) {
+            case cs::ErrorKind::NotInstalled:
+                return {"CyberSafe não está instalado", snap->error.message, Tone::Bad};
+            case cs::ErrorKind::Timeout:
+                return {"O CyberSafe não respondeu a tempo", "O estado é desconhecido: não se assume proteção.", Tone::Bad};
+            case cs::ErrorKind::IncompatibleVersion:
+            case cs::ErrorKind::InvalidResponse:
+                return {"Versão do CyberSafe incompatível", snap->error.message, Tone::Bad};
+            default:
+                return {"Serviço CyberSafe sem resposta",
+                        "Abre a aplicação ou inicia o serviço do CyberSafe.", Tone::Bad};
+        }
+    }
+    return {sec::headline(*snap->value), sec::detail(*snap->value), sec::tone(*snap)};
+}
+
+// Desenha (paint) ou só mede; devolve a altura usada. Uma só função para as duas
+// coisas, para a janela ter sempre o tamanho do que desenha.
+int render(Drawable d, const std::optional<cs::AsyncPoller::Snapshot>& snap, bool paint) {
     using namespace nigor_appearance;
     const int pad = s4, inner = W - 2 * pad;
     auto put = [&](int x, int baseline, const std::string& s, unsigned long ink,
@@ -369,7 +163,6 @@ int render(Drawable d, const Reading& r, bool paint) {
     line(0, 0, W - 1, 0, cAccent);
 
     int y = 3 + s3;
-    // cabeçalho + botão fechar
     const int closeSize = fBody.height() + s2;
     buttons[Close] = {W - pad - closeSize, y, closeSize, closeSize};
     put(pad, y + fTitle.ascent, "CyberSafe", cText, fTitle, inner - closeSize - s2);
@@ -378,7 +171,7 @@ int render(Drawable d, const Reading& r, bool paint) {
     y += fSmall.height() + s3;
 
     // resumo
-    const Summary sum = summarize(r);
+    const Summary sum = summarize(snap);
     const int textX = pad + s3 + 10 + s2, textW = inner - (textX - pad) - s3;
     const std::vector<std::string> detail = wrap(sum.detail, fSmall, textW, 2);
     const int cardH = s3 + fBody.height() + (detail.empty() ? 0 : s1) +
@@ -386,7 +179,8 @@ int render(Drawable d, const Reading& r, bool paint) {
     fill(pad, y, inner, cardH, r2, cRaised);
     line(pad + r2, y, pad + inner - r2 - 1, y, cSheen);
     if (paint) {
-        XSetForeground(dpy, gc, sum.tone == Tone::Bad ? cError : sum.tone == Tone::Good ? cAccent : cDim);
+        XSetForeground(dpy, gc, sum.tone == Tone::Bad ? cError : sum.tone == Tone::Warn ? cWarn
+                                : sum.tone == Tone::Good ? cAccent : cDim);
         XFillArc(dpy, d, gc, pad + s3, y + s3 + fBody.height() / 2 - 5, 10, 10, 0, 360 * 64);
     }
     put(textX, y + s3 + fBody.ascent, sum.title, cText, fBody, textW);
@@ -407,59 +201,77 @@ int render(Drawable d, const Reading& r, bool paint) {
         put(pad + inner - nigor_text::width(dpy, fBody, v), y + fBody.ascent, v, toneColor(tone), fBody);
         y += fBody.height() + s1;
     };
-    const bool ok = r.kind == Reading::Kind::Ok;
+    const cs::Status* s = snap && snap->ok() ? &*snap->value : nullptr;
 
     section("Serviço");
-    const char* service = r.kind == Reading::Kind::Loading ? "a consultar…"
-                        : r.kind == Reading::Kind::Missing ? "não instalado"
-                        : r.kind == Reading::Kind::Offline ? "sem resposta"
-                        : r.kind == Reading::Kind::Invalid ? "desconhecido"
-                        : r.service ? "a responder" : "parado";
-    row("Serviço", service, ok && r.service ? Tone::Good : Tone::Bad);
-    row("Monitorização", ok ? (r.monitoring ? "ligada" : "desligada") : "sem informação",
-        ok && r.monitoring ? Tone::Good : Tone::Bad);
+    row("Serviço", !snap ? "a consultar…" : s ? sec::serviceText(s->serviceRunning)
+                 : snap->error.kind == cs::ErrorKind::NotInstalled ? "não instalado" : "sem resposta",
+        s && s->serviceRunning == true ? Tone::Good : snap ? Tone::Bad : Tone::Neutral);
+    row("Monitorização", s ? sec::monitoringText(s->monitoringEnabled) : "sem informação",
+        s && s->monitoringEnabled == true ? Tone::Good : s ? Tone::Bad : Tone::Neutral);
     y += s3;
 
     section("Motores");
-    for (int i = 0; i < 4; ++i)
-        row(kEngineNames[i], ok ? engineLabel(r.engines[i]) : "—",
-            !ok ? Tone::Neutral : r.engines[i] == "active" ? Tone::Good : Tone::Bad);
+    const std::pair<const char*, const cs::Engine*> engines[] = {
+        {"ClamAV", s ? &s->engines.clamav : nullptr}, {"YARA", s ? &s->engines.yara : nullptr},
+        {"HashDB", s ? &s->engines.hashDb : nullptr}, {"Motor C++", s ? &s->engines.native : nullptr}};
+    for (const auto& [name, e] : engines)
+        row(name, e ? cs::engineText(*e) : "—", e ? sec::engineTone(*e) : Tone::Neutral);
     y += s3;
 
     section("Última análise");
-    if (!ok || !r.hasScan) {
-        put(pad, y + fBody.ascent, ok ? "Sem análises registadas" : "—", cDim, fBody);
+    if (!s || !s->latestScan) {
+        put(pad, y + fBody.ascent, s ? "Sem análises registadas" : "—", cDim, fBody);
         y += fBody.height() + s1;
     } else {
-        std::string head = scanStatusLabel(r.scanStatus);
-        if (!r.scanEnded.empty()) head += " · " + localTime(r.scanEnded);
-        put(pad, y + fBody.ascent, head, cText, fBody, inner);
+        const cs::ScanSummary& scan = *s->latestScan;
+        std::string head = cs::scanText(scan);
+        if (scan.endedAt) head += " · " + sec::localTime(*scan.endedAt);
+        put(pad, y + fBody.ascent, head, toneColor(sec::scanTone(scan)), fBody, inner);
         y += fBody.height() + s1;
-        put(pad, y + fSmall.ascent, scanCounts(r), cDim, fSmall, inner);
+        put(pad, y + fSmall.ascent, sec::scanCounts(scan), cDim, fSmall, inner);
         y += fSmall.height() + s1;
-        if (r.threats > 0)
-            put(pad, y + fSmall.ascent, "Foram encontradas ameaças: abre o CyberSafe.", cError, fSmall, inner);
-        else if (r.inconclusive > 0)
-            put(pad, y + fSmall.ascent, "Inconclusivo não significa seguro.", cError, fSmall, inner);
-        if (r.threats > 0 || r.inconclusive > 0) y += fSmall.height() + s1;
+        if (scan.filesInconclusive.value_or(0) > 0 && scan.threatsFound.value_or(0) == 0) {
+            put(pad, y + fSmall.ascent, "Inconclusivo não significa seguro.", cWarn, fSmall, inner);
+            y += fSmall.height() + s1;
+        }
     }
     y += s3;
 
-    section("Alertas recentes");
-    if (!ok || r.alerts.empty()) {
-        put(pad, y + fBody.ascent, ok ? "Sem alertas" : "—", cDim, fBody);
+    section(s && s->alertsScope == "service-session" ? "Alertas desde o arranque do serviço" : "Alertas recentes");
+    if (!s || s->alerts.empty()) {
+        put(pad, y + fBody.ascent, s ? "Sem alertas" : "—", cDim, fBody);
         y += fBody.height() + s1;
     } else {
-        const int shown = std::min<int>(kMaxAlerts, static_cast<int>(r.alerts.size()));
+        const int shown = std::min<int>(kMaxAlerts, static_cast<int>(s->alerts.size()));
         for (int i = 0; i < shown; ++i) {
-            put(pad, y + fBody.ascent, r.alerts[static_cast<std::size_t>(i)], cText, fBody, inner);
+            const cs::Alert& a = s->alerts[static_cast<std::size_t>(i)];
+            std::string text = sec::alertLabel(a.type) + " · " + sec::severityLabel(a.severity);
+            if (a.timestamp) text += " · " + sec::localTime(*a.timestamp);
+            put(pad, y + fBody.ascent, text, a.type == "threat.detected" ? cError : cText, fBody, inner);
             y += fBody.height() + s1;
         }
-        if (static_cast<int>(r.alerts.size()) > shown) {
-            put(pad, y + fSmall.ascent, "+" + count(static_cast<long long>(r.alerts.size()) - shown,
-                                                    "alerta", "alertas") + " na aplicação",
+        if (static_cast<int>(s->alerts.size()) > shown) {
+            put(pad, y + fSmall.ascent, "+" + sec::count(static_cast<int64_t>(s->alerts.size()) - shown,
+                                                         "alerta", "alertas") + " no Centro de Segurança",
                 cDim, fSmall);
             y += fSmall.height() + s1;
+        }
+    }
+    y += s3;
+
+    section("Atualizações");
+    {
+        std::lock_guard lock(updateMutex);
+        if (!update) row("CyberSafe", "a verificar…", Tone::Neutral);
+        else if (!update->ok()) row("CyberSafe", update->error.message, Tone::Warn);
+        else {
+            const cs::UpdateStatus& u = *update->value;
+            const bool available = u.state == cs::UpdateState::Available;
+            row("CyberSafe " + u.installed.value_or(""),
+                available ? "nova versão " + u.available.value_or("?")
+                : u.state == cs::UpdateState::UpToDate ? "atualizado" : sec::updateText(u),
+                available ? Tone::Warn : u.state == cs::UpdateState::UpToDate ? Tone::Good : Tone::Warn);
         }
     }
     y += s3;
@@ -467,29 +279,33 @@ int render(Drawable d, const Reading& r, bool paint) {
     // rodapé: quando foi a leitura e as métricas que o CyberSafe mede
     line(pad, y, pad + inner - 1, y, cOutline);
     y += s2;
-    std::string foot = query.pid > 0 && reading.kind != Reading::Kind::Loading ? "A atualizar…" : stamp;
-    if (ok && r.cpu >= 0) foot += (foot.empty() ? "" : " · ") + std::string("CPU ") + std::to_string(r.cpu) + " %";
-    if (ok && r.ram >= 0) foot += " · RAM " + std::to_string(r.ram) + " %";
+    std::string foot = poller && poller->busy() ? "A atualizar…" : stamp;
+    auto pct = [](std::optional<double> v) { return std::to_string(static_cast<int>(*v + 0.5)) + " %"; };
+    if (s && s->cpuPercent) foot += (foot.empty() ? "" : " · ") + std::string("CPU ") + pct(s->cpuPercent);
+    if (s && s->ramPercent) foot += " · RAM " + pct(s->ramPercent);
     put(pad, y + fSmall.ascent, foot, cDim, fSmall, inner);
     y += fSmall.height() + s3;
 
+    // Ações: o Centro de Segurança em largura total; Atualizar e Abrir CyberSafe por baixo.
     const int bh = fBody.height() + 2 * s2;
-    const int openW = nigor_text::width(dpy, fBody, "Abrir CyberSafe") + 2 * s4;
-    const int refreshW = nigor_text::width(dpy, fBody, "Atualizar") + 2 * s4;
-    buttons[Open] = {pad + inner - openW, y, openW, bh};
-    buttons[Refresh] = {buttons[Open].x - s2 - refreshW, y, refreshW, bh};
+    buttons[Center] = {pad, y, inner, bh};
+    y += bh + s2;
+    const int half = (inner - s2) / 2;
+    buttons[Refresh] = {pad, y, half, bh};
+    buttons[Open] = {pad + half + s2, y, inner - half - s2, bh};
     if (paint) {
         auto drawButton = [&](ButtonId id, const char* label, bool primary, bool enabled) {
             const Button& b = buttons[id];
             const unsigned long base = primary && enabled ? cAccentFill : cRaised;
             fill(b.x, b.y, b.w, b.h, r1, hover == id && enabled && !primary ? cOutline : base);
-            const int tw = nigor_text::width(dpy, fBody, label);
-            put(b.x + (b.w - tw) / 2, b.y + (b.h - fBody.height()) / 2 + fBody.ascent, label,
+            const std::string text = nigor_text::fit(dpy, fBody, label, b.w - 2 * s2);
+            const int tw = nigor_text::width(dpy, fBody, text);
+            put(b.x + (b.w - tw) / 2, b.y + (b.h - fBody.height()) / 2 + fBody.ascent, text,
                 enabled ? cText : cDim, fBody);
         };
-        drawButton(Refresh, "Atualizar", false, query.pid <= 0);
-        drawButton(Open, "Abrir CyberSafe", true, appInstalled);
-        // fechar: só o glifo
+        drawButton(Center, "Abrir o Centro de Segurança", true, centerInstalled);
+        drawButton(Refresh, "Atualizar", false, !(poller && poller->busy()));
+        drawButton(Open, "Abrir CyberSafe", false, appInstalled);
         const Button& c = buttons[Close];
         XSetForeground(dpy, gc, hover == Close ? cText : cDim);
         XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
@@ -523,7 +339,8 @@ void reshape() {
 }
 
 void draw() {
-    const int need = render(None, reading, false);
+    const auto snap = poller->latest();
+    const int need = render(None, snap, false);
     if (need != H) {
         if (growUp) winY = std::max(0, winY + H - need);   // nunca acima do ecrã
         H = need;
@@ -532,22 +349,22 @@ void draw() {
     }
     const Pixmap buf = XCreatePixmap(dpy, win, static_cast<unsigned>(W), static_cast<unsigned>(H),
                                      static_cast<unsigned>(DefaultDepth(dpy, DefaultScreen(dpy))));
-    render(buf, reading, true);
+    render(buf, snap, true);
     XCopyArea(dpy, buf, win, gc, 0, 0, static_cast<unsigned>(W), static_cast<unsigned>(H), 0, 0);
     XFreePixmap(dpy, buf);
     XFlush(dpy);
     dirty = false;
 }
 
-
 void activate(int id) {
     if (id == Close) running = false;
-    else if (id == Refresh && query.pid <= 0) { nextQueryAt = 0; dirty = true; }
-    else if (id == Open && appInstalled) { launchApp(); running = false; }
+    else if (id == Refresh && !poller->busy()) { poller->refreshNow(); dirty = true; }
+    else if (id == Open && appInstalled) { cs::Client(config).openApp(); running = false; }
+    else if (id == Center && centerInstalled) { sec::spawnDetached({sec::centerBinary()}); running = false; }
 }
 
 int hit(int x, int y) {
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kButtons; ++i) {
         const Button& b = buttons[i];
         if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) return i;
     }
@@ -570,8 +387,8 @@ void handle(XEvent& e) {
             const KeySym key = XLookupKeysym(&e.xkey, 0);
             if (key == XK_Escape) running = false;
             else if (key == XK_Tab || key == XK_ISO_Left_Tab) {
-                const int step = (e.xkey.state & ShiftMask) || key == XK_ISO_Left_Tab ? 2 : 1;
-                focus = (std::max(focus, 0) + step) % 3;
+                const int step = (e.xkey.state & ShiftMask) || key == XK_ISO_Left_Tab ? kButtons - 1 : 1;
+                focus = (std::max(focus, 0) + step) % kButtons;
                 dirty = true;
             } else if ((key == XK_Return || key == XK_KP_Enter || key == XK_space) && focus >= 0)
                 activate(focus);
@@ -589,14 +406,38 @@ void handle(XEvent& e) {
     }
 }
 
+void startUpdateCheck() {
+    if (const auto cached = sec::loadUpdateCache(kUpdateCacheSeconds)) {
+        auto parsed = cs::parseUpdate(*cached);
+        if (parsed.ok()) { std::lock_guard lock(updateMutex); update = parsed; return; }
+    }
+    updateWorker = std::thread([] {
+        auto r = sec::checkUpdates(config);
+        { std::lock_guard lock(updateMutex); update = std::move(r); }
+        wake();
+    });
+}
+
+void stampNow() {
+    char text[32];
+    const time_t now = time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    std::strftime(text, sizeof text, "Atualizado às %H:%M:%S", &local);
+    stamp = text;
+}
+
 int run(int argc, char** argv) {
     std::optional<mixer_anchor::Anchor> anchor;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--anchor") && i + 5 < argc) {
             anchor = mixer_anchor::parse(argv[i + 1], argv[i + 2], argv[i + 3], argv[i + 4], argv[i + 5]);
             i += 5;
-        } else {
-            std::fprintf(stderr, "uso: nigor-security [--anchor X Y W H bottom|top|left|right] | --selftest\n");
+        } else if (!std::strcmp(argv[i], "--status-binary") && i + 1 < argc) config.statusBinary = argv[++i];
+        else if (!std::strcmp(argv[i], "--update-binary") && i + 1 < argc) config.updateBinary = argv[++i];
+        else {
+            std::fprintf(stderr, "uso: nigor-security [--anchor X Y W H bottom|top|left|right] "
+                                 "[--status-binary CAMINHO] [--update-binary CAMINHO] | --selftest\n");
             return 2;
         }
     }
@@ -625,9 +466,13 @@ int run(int argc, char** argv) {
     fSmall = nigor_text::open(dpy, std::max(10, px - 2));
     fTitle = nigor_text::open(dpy, px + 4, true);
     if (!fBody || !fSmall || !fTitle) { std::fprintf(stderr, "nigor-security: sem fonte\n"); return 1; }
-    appInstalled = access(kApp, X_OK) == 0;
+    appInstalled = access(config.appBinary.c_str(), X_OK) == 0;
+    centerInstalled = access(sec::centerBinary().c_str(), X_OK) == 0;
+    if (pipe2(wakePipe, O_CLOEXEC | O_NONBLOCK) != 0) wakePipe[0] = wakePipe[1] = -1;
+    // Painel visível: estado a cada 10 s (CONTRATO), uma consulta de cada vez.
+    poller = std::make_unique<cs::AsyncPoller>(cs::Client(config), std::chrono::seconds(10), [] { wake(); });
     gc = XCreateGC(dpy, root, 0, nullptr);
-    H = render(None, reading, false);
+    H = render(None, std::nullopt, false);
 
     // Sem âncora (arranque manual): canto inferior direito, sempre dentro do ecrã.
     int x = std::max(0, DisplayWidth(dpy, scr) - W - 16);
@@ -668,20 +513,29 @@ int run(int argc, char** argv) {
     do XWindowEvent(dpy, win, StructureNotifyMask, &e); while (e.type != MapNotify);
     XSetInputFocus(dpy, win, RevertToParent, CurrentTime);
 
-    startQuery();
+    poller->start();
+    startUpdateCheck();
+    bool wasBusy = false;
     while (running) {
         while (running && XPending(dpy)) { XNextEvent(dpy, &e); handle(e); }
         if (!running) break;
         if (dirty) draw();
-        pollfd fds[2] = {{ConnectionNumber(dpy), POLLIN, 0}, {query.fd, POLLIN, 0}};
-        poll(fds, query.pid > 0 ? 2 : 1, 250);
-        pumpQuery();
-        if (query.pid <= 0 && nowMs() >= nextQueryAt) { startQuery(); dirty = true; }
+        pollfd fds[2] = {{ConnectionNumber(dpy), POLLIN, 0}, {wakePipe[0], POLLIN, 0}};
+        poll(fds, wakePipe[0] >= 0 ? 2 : 1, 250);
+        if (wakePipe[0] >= 0 && (fds[1].revents & POLLIN)) {
+            char b[64];
+            while (read(wakePipe[0], b, sizeof b) > 0) {}
+            stampNow();
+            dirty = true;
+        }
+        if (poller->busy() != wasBusy) { wasBusy = !wasBusy; dirty = true; }   // "A atualizar…"
     }
-    if (query.pid > 0) { kill(query.pid, SIGKILL); waitpid(query.pid, nullptr, 0); }
     XDestroyWindow(dpy, win);
     XCloseDisplay(dpy);
-    return 0;
+    // Sem esperar pelas threads: uma consulta pendente pode demorar até 8 s e o
+    // processo filho dela termina sozinho. Nada fica por gravar.
+    std::fflush(nullptr);
+    _exit(0);
 }
 
 // ======================= self-test =======================
@@ -692,50 +546,68 @@ int selftest() {
         ++checks;
         if (!ok) { ++failures; std::printf("FALHA: %s\n", what); }
     };
-    // Forma real devolvida em 2026-11-14 (ClamAV/YARA em falta, monitorização desligada).
+    // Forma real devolvida pelo 0.2.4-2 em 2026-11-14 (ClamAV/YARA não instalados).
     const std::string real =
         R"({"version":1,"serviceRunning":true,"protection":{"status":"critical","enabled":false},)"
-        R"("engines":{"clamav":"unavailable","yara":"error","hashDb":"active","native":"active"},)"
-        R"("latestScan":{"status":"completed","endedAt":"2026-11-14T00:27:45.287Z","filesAnalyzed":98,)"
-        R"("filesFailed":0,"filesInconclusive":98,"threatsFound":0},"history":[],"alerts":[],)"
-        R"("metrics":{"cpuPercent":16,"ramPercent":45}})";
-    const Reading r = parse(real, 0);
-    check(r.kind == Reading::Kind::Ok && r.service && !r.monitoring, "estado real: serviço sim, monitorização não");
-    check(r.engines[0] == "unavailable" && r.engines[1] == "error" && r.engines[3] == "active", "motores lidos");
-    check(r.inconclusive == 98 && r.threats == 0 && r.cpu == 16 && r.ram == 45, "análise e métricas");
-    const Summary s = summarize(r);
-    check(s.title == "Monitorização desligada" && s.tone == Tone::Bad, "monitorização desligada nunca é boa");
-    check(scanCounts(r) == "98 analisados · 0 falhas · 98 inconclusivos · 0 ameaças", "contagens");
+        R"("engines":{"clamav":"unavailable","yara":"unavailable","hashDb":"active","native":"active"},)"
+        R"("engineReasons":{"clamav":"not-installed","yara":"not-installed","hashDb":null,"native":null},)"
+        R"("latestScan":{"status":"completed","endedAt":"2026-11-14T20:45:02.519Z","filesAnalyzed":4,)"
+        R"("filesFailed":0,"filesInconclusive":4,"threatsFound":0},"history":[],"alerts":[],)"
+        R"("alertsScope":"service-session","metrics":{"cpuPercent":64,"ramPercent":48}})";
+    const auto r = cs::parseStatus(real);
+    check(r.ok() && r.value->serviceRunning == true && r.value->monitoringEnabled == false, "estado real lido");
+    const cs::Status& st = *r.value;
+    check(cs::engineText(st.engines.clamav) == "Não instalado" && cs::engineText(st.engines.native) == "Ativo",
+          "motores pelo engineText do adaptador");
+    check(sec::headline(st) == "Monitorização desligada" && sec::tone(r) == Tone::Bad, "monitorização desligada é má");
+    check(sec::scanCounts(*st.latestScan) == "4 analisados · 0 falhas · 4 inconclusivos · 0 ameaças", "contagens");
+    check(!st.latestScan->clean() && sec::scanTone(*st.latestScan) == Tone::Warn, "inconclusivo não é limpo");
 
-    check(parse("", 1).kind == Reading::Kind::Offline, "saída 1 = sem resposta");
-    check(parse("", 127).kind == Reading::Kind::Missing, "saída 127 = não instalado");
-    check(parse(R"({"version":2})", 0).kind == Reading::Kind::Invalid, "versão desconhecida recusada");
-    check(parse("isto não é json", 0).kind == Reading::Kind::Invalid, "lixo recusado");
-    check(parse(R"({"version":1,"x":"\uZZZZ"})", 0).kind != Reading::Kind::Loading, "\\u inválido não rebenta");
+    cs::Status on = st;
+    on.monitoringEnabled = true;
+    on.protection = cs::ProtectionStatus::Safe;
+    check(sec::headline(on) == "Proteção incompleta" && sec::tone({on, {}}) == Tone::Warn,
+          "safe com motores em falta não é proteção completa");
+    check(sec::detail(on).rfind("2 de 4", 0) == 0, "conta os motores em falta");
+    on.engines.clamav.state = on.engines.yara.state = cs::EngineState::Active;
+    check(sec::headline(on) == "Proteção completa" && sec::tone({on, {}}) == Tone::Good, "tudo ativo e safe");
+    on.engines.yara.state = cs::EngineState::Unknown;
+    check(sec::headline(on) != "Proteção completa" && sec::engineTone(on.engines.yara) == Tone::Neutral,
+          "motor desconhecido nunca conta como ativo");
 
-    Reading on = r;
-    on.monitoring = true;
-    check(summarize(on).title == "Monitorização ligada" && summarize(on).tone == Tone::Bad &&
-          summarize(on).detail.rfind("2 de 4", 0) == 0, "motores em falta = proteção incompleta");
-    for (auto& engine : on.engines) engine = "active";
-    on.protection = "ok";
-    check(summarize(on).tone == Tone::Good, "tudo ativo e ok");
-    for (const Reading& any : {r, on, parse("", 1), parse("", 127), parse("{}", 0)})
-        check(summarize(any).title.find("rotegid") == std::string::npos, "nunca diz \"protegido\"");
+    const auto noFields = cs::parseStatus(R"({"version":1})");
+    check(noFields.ok() && sec::headline(*noFields.value) == "Monitorização desligada" &&
+          sec::tone(noFields) == Tone::Bad, "campos ausentes nunca são seguros");
+    check(!cs::parseStatus(R"({"version":2})").ok(), "versão desconhecida recusada");
+    check(!cs::parseStatus("isto não é json").ok(), "lixo recusado");
 
-    Reading off = r;
-    off.service = false;
-    check(summarize(off).title == "Serviço CyberSafe parado", "serviço parado");
+    const cs::Result<cs::Status> offline{std::nullopt, {cs::ErrorKind::Offline, "x"}};
+    check(summarize(offline).tone == Tone::Bad && summarize(offline).title == "Serviço CyberSafe sem resposta",
+          "serviço sem resposta");
+    const cs::Result<cs::Status> late{std::nullopt, {cs::ErrorKind::Timeout, "x"}};
+    check(summarize(late).title == "O CyberSafe não respondeu a tempo", "timeout identificado");
+    check(summarize(std::nullopt).tone == Tone::Neutral, "antes da primeira leitura");
 
-    const Reading noEngines = parse(R"({"version":1,"serviceRunning":true})", 0);
-    check(engineLabel(noEngines.engines[0]) == "sem informação", "motor sem campo");
-    check(engineLabel("active") == "ativo" && engineLabel("weird") == "weird", "rótulos de motor");
+    const auto alerts = cs::parseStatus(
+        R"({"version":1,"alerts":[{"type":"threat.detected","severity":"high","timestamp":"2026-11-14T20:00:00Z"},)"
+        R"({"type":"novo.tipo"},{"severity":"low"}]})");
+    check(alerts.ok() && alerts.value->alerts.size() == 2 &&
+          sec::alertLabel(alerts.value->alerts[0].type) == "Ameaça detetada" &&
+          sec::severityLabel(alerts.value->alerts[0].severity) == "alta" &&
+          sec::alertLabel("novo.tipo") == "novo.tipo" &&
+          sec::severityLabel(std::nullopt) == "gravidade desconhecida", "alertas do contrato v1");
 
-    const Reading alerts = parse(R"({"version":1,"alerts":[{"message":"Ficheiro suspeito"},"texto",{"x":1},3]})", 0);
-    check(alerts.alerts.size() == 4 && alerts.alerts[0] == "Ficheiro suspeito" && alerts.alerts[1] == "texto" &&
-          alerts.alerts[2] == "Alerta (sem descrição)" && alerts.alerts[3] == "Alerta (formato desconhecido)",
-          "alertas em qualquer forma");
-    check(localTime("não é data") == "não é data" && localTime("2026-11-14T00:27:45Z").size() == 11, "datas");
+    const auto upd = cs::parseUpdate(
+        R"({"schema":1,"state":"available","installed":"0.2.4-2","available":{"version":"0.2.5-1","size":1048576,"signature":"ed25519-verified"}})");
+    check(upd.ok() && sec::updateText(*upd.value) == "Nova versão disponível: 0.2.5-1" && upd.value->signatureVerified,
+          "atualização disponível e assinada");
+    check(sec::localTime("não é data") == "não é data" && sec::localTime("2026-11-14T00:27:45Z").size() == 11, "datas");
+
+    // Cliente ausente: o adaptador diz NotInstalled, sem bloquear.
+    cs::ClientConfig missing;
+    missing.statusBinary = "/nao/existe/cybersafe-nigor-status";
+    const auto none = cs::Client(missing).status();
+    check(!none.ok() && none.error.kind == cs::ErrorKind::NotInstalled, "cliente ausente");
 
     std::printf("security selftest: %d verificações, %d falhas\n", checks, failures);
     return failures ? 1 : 0;

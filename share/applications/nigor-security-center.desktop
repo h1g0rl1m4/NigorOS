@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Centro de Segurança
+Comment=Estado, Scanner, histórico e atualizações do CyberSafe no NigorOS
+Exec=/nigor/bin/nigor-security-center
+Icon=cybersafe-assistant-linux-lite
+Terminal=false
+Categories=System;Security;
+StartupWMClass=NigorSecurityCenter

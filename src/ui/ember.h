@@ -95,6 +95,16 @@ inline void icon(Display* d, Drawable dst, GC gc, int kind, int x, int y,
                  unsigned long foreground) {
     XSetForeground(d, gc, foreground);
     XSetLineAttributes(d, gc, 2, LineSolid, CapRound, JoinRound);
+    if (kind == 8) { // shield / segurança (fora do % 8 para não mexer nos índices antigos)
+        XPoint shield[] = {{short(x+8),short(y)},{short(x+15),short(y+3)},{short(x+14),short(y+9)},
+                           {short(x+8),short(y+16)},{short(x+2),short(y+9)},{short(x+1),short(y+3)},
+                           {short(x+8),short(y)}};
+        XDrawLines(d,dst,gc,shield,7,CoordModeOrigin);
+        XDrawLine(d,dst,gc,x+5,y+8,x+7,y+10);
+        XDrawLine(d,dst,gc,x+7,y+10,x+11,y+5);
+        XSetLineAttributes(d, gc, 0, LineSolid, CapButt, JoinMiter);
+        return;
+    }
     switch (kind % 8) {
         case 0: // terminal
             XDrawRectangle(d,dst,gc,x,y,16,13);

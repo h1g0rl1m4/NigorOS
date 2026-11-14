@@ -48,6 +48,10 @@ const Item allItems[] = {
     {"Ficheiros", "/usr/bin/pcmanfm", 0, 2},
     {"Editor", "/usr/bin/l3afpad", 0, 3},
     {"Monitor Sistema", "/nigor/bin/nigor-monitor", 0, 4},
+    // Entrada que já existia no binário instalado (a razão de o fonte não o reproduzir).
+    {"CyberSafe Assistant", "/usr/bin/cybersafe-assistant-linux-lite", 0, 8},
+    // Fonte bitmap iso8859-1: o "ç" vai em Latin-1.
+    {"Centro de Seguran\xe7" "a", "/nigor/bin/nigor-security-center", 0, 8},
     {"Definicoes", "/nigor/bin/nigor-settings", 0, 5},
     {"", nullptr, 0, 0},
     {"Reiniciar", "systemctl reboot", 1, 7},
@@ -380,12 +384,14 @@ int selftest() {
         for(const auto& item:source) if(std::strcmp(item.label,"Instalar NigorOS")==0)return true;
         return false;
     };
-    check(installed.size()==10&&!hasInstaller(installed),"installed menu has 10 rows without installer");
-    check(live.size()==10&&!hasInstaller(live),"live menu has 10 rows without installer");
+    check(installed.size()==12&&!hasInstaller(installed),"installed menu has 12 rows without installer");
+    check(live.size()==12&&!hasInstaller(live),"live menu has 12 rows without installer");
     items=installed;
-    check(nextSelectable(6,1)==8&&nextSelectable(9,1)==0,"installed keyboard skips separator and wraps");
+    check(nextSelectable(8,1)==10&&nextSelectable(11,1)==0,"installed keyboard skips separator and wraps");
     items=live;
-    check(nextSelectable(6,1)==8&&nextSelectable(8,-1)==6,"live keyboard skips separator in both directions");
+    check(nextSelectable(8,1)==10&&nextSelectable(10,-1)==8,"live keyboard skips separator in both directions");
+    check(std::strcmp(installed[7].cmd,"/nigor/bin/nigor-security-center")==0&&installed[7].icon==8,
+          "Centro de Seguranca no menu com o escudo");
     std::printf("SUMMARY %d PASS %d FAIL\n",pass,fail);
     return fail?1:0;
 }

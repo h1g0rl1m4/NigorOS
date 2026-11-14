@@ -1,0 +1,5 @@
+Cópia sem alterações de /usr/share/cybersafe-assistant-linux-lite/nigor-integration/
+do pacote cybersafe-assistant-linux-lite 0.2.4-2 (release linux-v0.2.4-arch-preview.2,
+commit ea0acba05efac2ff8aaf02bdc52666561a6cbfc1). Idêntica a cybersafe-nigor-integration.tar.gz
+(sha256 1c2152d34a95acb05df17c249cb6d2f55f22c8dbcecf55736713a9f76bdcc470).
+Não editar aqui: o código Nigor está em src/security/. Para atualizar, copiar de novo do pacote.

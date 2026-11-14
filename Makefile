@@ -14,7 +14,10 @@ XFT_C    := $(shell pkg-config --cflags xft)
 XFT_L    := $(shell pkg-config --libs xft)
 UI       := $(wildcard src/ui/*.h)
 NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
-BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security toast tray display)
+# CyberSafe: adaptador oficial (third_party/cybersafe, cópia do pacote 0.2.4-2).
+CYBERSAFE := -Ithird_party/cybersafe/include -pthread
+SEC_DEPS  := src/security/security_common.h third_party/cybersafe/include/cybersafe/nigor.hpp
+BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display)
 
 all: $(BINS)
 
@@ -30,22 +33,29 @@ $(OUT)/nigor-settings: src/settings/settings.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 $(OUT)/nigor-wobbly: src/wobbly/wobbly.cpp src/ui/appearance.h
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ -lX11 -lXext -lXcomposite -lGL
-$(OUT)/nigor-bar: src/bar/taskbar.cpp $(NET) $(UI) $(wildcard src/network/*.h)
-	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(XFT_C) $$(pkg-config --cflags libnm libpulse) \
+$(OUT)/nigor-bar: src/bar/taskbar.cpp $(NET) $(UI) $(wildcard src/network/*.h) $(SEC_DEPS)
+	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(CYBERSAFE) $(XFT_C) $$(pkg-config --cflags libnm libpulse) \
 	    src/bar/taskbar.cpp $(NET) -o $@ $$(pkg-config --libs libnm libpulse zlib) $(X11) $(XFT_L)
 # Painel de rede: o fonte reproduz o binário de 30/10 em texto e comportamento
 # (não byte a byte: as opções de compilação originais não são conhecidas).
 $(OUT)/nigor-network: src/network/network_panel.cpp $(NET) $(UI) $(wildcard src/network/*.h)
 	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(XFT_C) $$(pkg-config --cflags libnm) \
 	    src/network/network_panel.cpp $(NET) -o $@ $$(pkg-config --libs libnm zlib) $(X11) $(XFT_L)
-# Painel CyberSafe da barra (lê o cliente oficial cybersafe-nigor-status).
-$(OUT)/nigor-security: src/security/security_panel.cpp $(UI) src/network/ui_client.h src/network/ui_view.h
-	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+# Painel CyberSafe da barra (cybersafe::AsyncPoller sobre cybersafe-nigor-status).
+$(OUT)/nigor-security: src/security/security_panel.cpp $(SEC_DEPS) $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(CYBERSAFE) $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+# Centro de Segurança (adaptado de third_party/cybersafe/reference/security_center.cpp).
+$(OUT)/nigor-security-center: src/security/security_center.cpp $(SEC_DEPS) $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(CYBERSAFE) $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lz
 # Aviso curto (usado pelo Ctrl+C do terminal).
 $(OUT)/nigor-toast: src/toast/toast.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 # Bandeja de sistema (programas em segundo plano, protocolo XEmbed).
 $(OUT)/nigor-tray: src/tray/tray.cpp $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
+# Menu: o fonte + a entrada "CyberSafe Assistant" reproduz o binário de 3/11
+# (mesmas cadeias; ver REDESIGN.md) e acrescenta o Centro de Segurança.
+$(OUT)/nigor-menu: src/menu/menu.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
 # Modos do segundo ecrã (aplica com o xrandr).
 $(OUT)/nigor-display: src/display/display.cpp $(UI)
@@ -58,6 +68,8 @@ check: all
 	$(OUT)/nigor-wobbly --selftest | tail -1
 	NIGOR_SETTINGS_TEST=1 $(OUT)/nigor-settings --selftest | tail -1
 	$(OUT)/nigor-security --selftest | tail -1
+	$(OUT)/nigor-security-center --selftest | tail -1
+	$(OUT)/nigor-menu --selftest | tail -1
 	$(OUT)/nigor-tray --selftest | tail -1
 	$(OUT)/nigor-display --selftest | tail -1
 	bin/nigor-theme-sync --selftest | tail -1

@@ -1,3 +1,4 @@
+#include "../security/security_common.h"   // CyberSafe; antes do X11 (macro Status)
 #include "../ui/display_geometry.h"
 #include "../ui/appearance.h"
 // nigor-bar — reconstrução comportamental (RE) de taskbar.cpp.
@@ -96,7 +97,7 @@ int scr = 0;
 int screenW = 0, screenH = 0, barX = 0, barY = 0, rootH = 0, randrBase = -1;
 // Cores da barra, todas dos tokens (appearance.h). cRibbon é a fita: o acento
 // escolhido pelo utilizador, com o fio de luz cRibbonHi por cima.
-unsigned long cBg, cRaised, cOutline, cSheen, cText, cMuted, cRibbon, cRibbonHi;
+unsigned long cBg, cRaised, cOutline, cSheen, cText, cMuted, cRibbon, cRibbonHi, cError, cWarn;
 Atom aType, aTypeDock, aStrut, aStrutPartial, aHidden, aClientList, aActive,
      aWmName, aNetWmName, aUtf8, aSupported, aNetWmIcon, aCells;
 nigor_text::Font font;
@@ -1242,9 +1243,14 @@ struct HitBox { int x, w; };
 HitBox gSpeakerBox{0, 0};
 HitBox gWifiBox{0, 0};
 // CyberSafe: o botão só existe quando o cliente oficial e o painel estão instalados.
-// A barra nunca consulta o estado — quem o faz é o painel, num processo próprio.
+// O estado no botão vem do adaptador oficial (cybersafe::AsyncPoller a 60 s, o
+// ritmo de segundo plano do CONTRATO), numa thread própria e só na barra principal:
+// a thread só levanta gSecurityFresh e o ciclo da barra lê o resultado.
 HitBox gSecurityBox{0, 0};
 Image gSecurityIcon;
+std::unique_ptr<cybersafe::AsyncPoller> gSecurityPoller;
+std::atomic<bool> gSecurityFresh{false};
+nigor_security::Tone gSecurityTone = nigor_security::Tone::Neutral;   // Neutral = sem ponto
 // Bandeja: a seta só aparece quando o nigor-tray guarda algum ícone
 // (_NIGOR_TRAY_COUNT na raiz, publicado por ele).
 HitBox gTrayBox{0, 0};
@@ -1665,6 +1671,16 @@ void drawBar() {
         if (fitted.w != wifiW && fitted.h != wifiW) fitted = fitToBox(gSecurityIcon, wifiW);
         gSecurityBox = {rx - wifiW, wifiW + 4};
         blitIcon(target, fitted, rx - wifiW, (barH - wifiW) / 2, wifiW, pixelToRgb(cBg), gSecurityBlit);
+        // Ponto de estado: vermelho = sem resposta / crítico, âmbar = proteção incompleta.
+        // Sem ponto antes da primeira leitura e com proteção completa (o ícone basta).
+        if (gSecurityTone == nigor_security::Tone::Bad || gSecurityTone == nigor_security::Tone::Warn) {
+            const int dot = std::max(6, wifiW / 3);
+            const int dx = rx - dot, dy = (barH - wifiW) / 2 + wifiW - dot;
+            XSetForeground(dpy, gc, cBg);
+            XFillArc(dpy, target, gc, dx - 1, dy - 1, dot + 2, dot + 2, 0, 360 * 64);
+            XSetForeground(dpy, gc, gSecurityTone == nigor_security::Tone::Bad ? cError : cWarn);
+            XFillArc(dpy, target, gc, dx, dy, dot, dot, 0, 360 * 64);
+        }
         rx -= wifiW + gBar.glyphGap;
     }
     // Seta da bandeja: um chevron para cima, do tamanho de meio ícone.
@@ -1740,6 +1756,21 @@ void updateAutoHide() {
 // desaparece ou passa a ser o principal (o nigor-display volta a lançá-la se preciso).
 bool gSecondary = false;
 int gMonX = 0, gMonY = 0;
+void startSecurityPoller() {
+    if (gSecurityPoller || gSecondary || !gSecurityIcon.ok()) return;
+    gSecurityPoller = std::make_unique<cybersafe::AsyncPoller>(
+        cybersafe::Client{}, std::chrono::seconds(60), [] { gSecurityFresh = true; });
+    gSecurityPoller->start();
+}
+// Lê o último estado quando a thread trouxe um novo; true se o ponto mudou.
+bool readSecurityTone() {
+    if (!gSecurityPoller || !gSecurityFresh.exchange(false)) return false;
+    const auto snap = gSecurityPoller->latest();
+    const nigor_security::Tone tone = snap ? nigor_security::tone(*snap) : nigor_security::Tone::Neutral;
+    if (tone == gSecurityTone) return false;
+    gSecurityTone = tone;
+    return true;
+}
 nigor_display::Rect barMonitor() {
     const auto main = nigor_display::primary(dpy);
     if (!gSecondary) return main;
@@ -1937,12 +1968,15 @@ void applyPalette() {
     cRibbonHi = hexColor(t.accent, cText);
     cRibbon = hexColor(accent.empty() ? t.accentFill : accent.c_str(),
                        hexColor(t.accentFill, cRibbonHi));
+    cError = hexColor(t.error, cText);
+    cWarn = hexColor(t.warn, cText);
 }
 
 void reloadBarConfig() {
     loadConfig();
     applyPalette();
     loadSecurityIcon();
+    startSecurityPoller();
     nigor_text::Font nextFont = loadFont();
     if (nextFont) {
         nigor_text::close(dpy, font);
@@ -2232,6 +2266,7 @@ int main(int argc, char** argv) {
 
     applyPalette();
     loadSecurityIcon();
+    startSecurityPoller();
 
     if (!loadImageFile(NIGOR_START_LOGO_PATH, gStartLogo) || !gStartLogo.ok()) {
         gStartLogo = Image{};
@@ -2367,6 +2402,7 @@ int main(int argc, char** argv) {
             }
         }
         updateAutoHide();
+        if (readSecurityTone()) dirty = true;
         if (dirty) {
             dirty = false;
             drawBar();
