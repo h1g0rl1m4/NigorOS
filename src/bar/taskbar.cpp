@@ -20,6 +20,7 @@
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include "ember.h"
+#include "text.h"
 #include "audio_client.h"
 #include "mixer_anchor.h"
 #include "volume_flow_icons.h"
@@ -99,7 +100,7 @@ int screenW = 0, screenH = 0, barX = 0, barY = 0, rootH = 0, randrBase = -1;
 unsigned long cBg, cSurface, cStrong, cBorder, cText, cMuted, cAccent, cAccentSoft;
 Atom aType, aTypeDock, aStrut, aStrutPartial, aHidden, aClientList, aActive,
      aWmName, aNetWmName, aUtf8, aSupported, aNetWmIcon, aCells;
-XFontStruct* font = nullptr;
+nigor_text::Font font;
 int barH = 30;
 std::string barPos = "bottom";
 bool showSeconds = false, showCpu = true, showRam = true, showHost = true,
@@ -1306,11 +1307,11 @@ BarLayout gBar{};
 Image gStartLogo;
 
 int textW(const std::string& s) {
-    return font ? XTextWidth(font, s.c_str(), (int)s.size()) : (int)s.size() * 6;
+    return nigor_text::width(dpy, font, s);
 }
 
 void refreshBarLayout() {
-    const ember::Metrics m = ember::metricsFor(font);
+    const ember::Metrics m = nigor_text::metrics(font);
     BarLayout l{};
     const int markW = 12;  // ember::mark draws a 12px wide "N"
     l.pad = std::max(4, m.gap);
@@ -1350,7 +1351,7 @@ void updateTooltip(int index) {
         return;
     }
     const int padX = 7, padY = 4;
-    const int textH = font ? font->ascent + font->descent : 15;
+    const int textH = font.height();
     const int w = textW(text) + 2 * padX;
     const int h = textH + 2 * padY + 2;
     int x = cells[(size_t)index].x + cells[(size_t)index].w / 2 - w / 2;
@@ -1369,8 +1370,8 @@ void updateTooltip(int index) {
     ember::rounded(dpy, tipWin, gc, 0, 0, w, h, 6, cBorder);
     ember::rounded(dpy, tipWin, gc, 1, 1, w - 2, h - 2, 5, cStrong);
     XSetForeground(dpy, gc, cText);
-    XDrawString(dpy, tipWin, gc, padX, ember::baselineIn(padY - 1, h - 2 * padY + 2, font),
-                text.c_str(), (int)text.size());
+    nigor_text::draw(dpy, tipWin, gc, font, padX,
+                     nigor_text::baseline(padY - 1, h - 2 * padY + 2, font), text);
     XMapRaised(dpy, tipWin);
     tipShown = index;
 }
@@ -1400,8 +1401,7 @@ void drawBar() {
     } else {
         ember::mark(dpy,target,gc,pad+2,barH/2-8,cAccentSoft);
         XSetForeground(dpy,gc,cText);
-        const char* lbl = "NigorOS";
-        XDrawString(dpy,target,gc,gBar.labelX,ember::baselineIn(0,barH,font),lbl,strlen(lbl));
+        nigor_text::draw(dpy,target,gc,font,gBar.labelX,nigor_text::baseline(0,barH,font),"NigorOS");
     }
 
     // Leituras da direita: calculadas antes das células para reservar o espaço
@@ -1506,13 +1506,12 @@ void drawBar() {
     }
 
     // direita: relógio, glifos e leituras, com recuos derivados da fonte
-    const int base = ember::baselineIn(0, barH, font);
+    const int base = nigor_text::baseline(0, barH, font);
     int rx = screenW - 8;
     if (!clock.empty()) {
         const int tw = textW(clock);
         XSetForeground(dpy, gc, cText);
-        XDrawString(dpy, target, gc, rx - tw, base, clock.c_str(),
-                    (int)clock.size());
+        nigor_text::draw(dpy, target, gc, font, rx - tw, base, clock);
         rx -= tw + gBar.glyphGap;
     }
     // Flow vectors, rasterized at build time. Existing AUDIO-006 state only.
@@ -1554,15 +1553,13 @@ void drawBar() {
     if (!info.empty()) {
         const int tw = textW(info);
         XSetForeground(dpy, gc, cMuted);
-        XDrawString(dpy, target, gc, rx - tw, base, info.c_str(),
-                    (int)info.size());
+        nigor_text::draw(dpy, target, gc, font, rx - tw, base, info);
         rx -= tw + gBar.glyphGap;
     }
     if (!host.empty()) {
         const int tw = textW(host);
         XSetForeground(dpy, gc, cMuted);
-        XDrawString(dpy, target, gc, rx - tw, base, host.c_str(),
-                    (int)host.size());
+        nigor_text::draw(dpy, target, gc, font, rx - tw, base, host);
     }
     XCopyArea(dpy, target, barWin, gc, 0, 0, screenW, barH, 0, 0);
     XFreePixmap(dpy, target);
@@ -1689,12 +1686,11 @@ void loadConfig() {
     autoHide = boolean("auto_hide", false);
 }
 
-XFontStruct* loadFont() {
+nigor_text::Font loadFont() {
     std::string fs = cfg("appearance", "font_size");
     int px = fs.empty() ? 13 : atoi(fs.c_str());
     if (px < 10 || px > 20) px = 13;
-    XFontStruct* f = ember::font(dpy,px);
-    return f;
+    return nigor_text::open(dpy, px);
 }
 
 void reloadBarConfig() {
@@ -1709,11 +1705,10 @@ void reloadBarConfig() {
     cAccentSoft = hexColor(nigor_appearance::light() ? "#8F294C" : kBarAccentSoft, cText);
     cAccent = hexColor(accent.empty() ? kFallbackAccent : accent.c_str(),
                        hexColor(kFallbackAccent, cBorder));
-    XFontStruct* nextFont = loadFont();
+    nigor_text::Font nextFont = loadFont();
     if (nextFont) {
-        if (font) XFreeFont(dpy, font);
+        nigor_text::close(dpy, font);
         font = nextFont;
-        XSetFont(dpy, gc, font->fid);
     }
     refreshBarLayout();
     if (font && barH < gBar.minHeight) barH = gBar.minHeight;
@@ -1997,7 +1992,6 @@ int main(int argc, char** argv) {
     XSetClassHint(dpy, barWin, new XClassHint{const_cast<char*>("nigor-bar"),
                                               const_cast<char*>("NigorBar")});
     gc = XCreateGC(dpy, barWin, 0, nullptr);
-    XSetFont(dpy, gc, font->fid);
     XSelectInput(dpy, barWin, ExposureMask | ButtonPressMask | StructureNotifyMask |
                                  PointerMotionMask | LeaveWindowMask);
     XSelectInput(dpy, RootWindow(dpy, scr),

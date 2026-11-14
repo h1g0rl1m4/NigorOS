@@ -10,6 +10,7 @@
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include "ember.h"
+#include "text.h"
 
 #include <cstdio>
 #include <cerrno>
@@ -269,8 +270,7 @@ Window win = 0;
 GC gc = 0;
 int scr = 0;
 unsigned long cBg, cSurface, cStrong, cBorder, cText, cMuted, cAccent;
-XFontStruct* font = nullptr;
-XFontStruct* titleFont = nullptr;
+nigor_text::Font font, titleFont;
 int W = 820;
 int H = 520, scrollRows = 0;
 constexpr int NAVW = 190, ROWH = 40;
@@ -289,9 +289,10 @@ unsigned long hexColor(const char* hex, unsigned long fb) {
     return fb;
 }
 
-void drawStr(Pixmap buf, int x, int y, const std::string& s, unsigned long col) {
+void drawStr(Pixmap buf, int x, int y, const std::string& s, unsigned long col,
+             const nigor_text::Font& f = font) {
     XSetForeground(dpy, gc, col);
-    XDrawString(dpy, buf, gc, x, y, s.c_str(), (int)s.size());
+    nigor_text::draw(dpy, buf, gc, f, x, y, s);
 }
 
 std::string valueLabel(const Row& r) {
@@ -335,9 +336,7 @@ void drawAll() {
     drawStr(buf,18,H-27,"Vinho. Brasa. Flow.",cMuted);
     // header página
     Page& pg = pages[curPage];
-    XSetFont(dpy,gc,titleFont->fid);
-    drawStr(buf, NAVW + 24, 34, pg.name, cText);
-    XSetFont(dpy,gc,font->fid);
+    drawStr(buf, NAVW + 24, 34, pg.name, cText, titleFont);
     drawStr(buf, NAVW + 24, 54, pg.sub, cMuted);
     if(W>=760) { ember::rounded(dpy,buf,gc,W-166,20,142,28,8,cStrong);
         drawStr(buf,W-154,39,"Seu espaco, seu jeito",cMuted); }
@@ -720,8 +719,8 @@ int main(int argc, char** argv) {
     scr = DefaultScreen(dpy);
     const auto monitor=nigor_display::primary(dpy);
     W=std::max(1,std::min(820,monitor.w-16)); H=std::max(1,std::min(520,monitor.h-80));
-    font = ember::font(dpy,13);
-    titleFont = ember::font(dpy,18,true);
+    font = nigor_text::open(dpy,13);
+    titleFont = nigor_text::open(dpy,18,true);
     if (!font || !titleFont) { fprintf(stderr, "sem fonte\n"); return 1; }
     std::string theme = get("appearance", "theme", "dark");
     bool light = theme == "light";
@@ -742,7 +741,6 @@ int main(int argc, char** argv) {
                   const_cast<char*>("Nigor-settings")};
     XSetClassHint(dpy, win, &ch);
     gc = XCreateGC(dpy, win, 0, nullptr);
-    XSetFont(dpy, gc, font->fid);
     XSelectInput(dpy, win, ExposureMask | ButtonPressMask | StructureNotifyMask);
     XMapWindow(dpy, win);
     drawAll();

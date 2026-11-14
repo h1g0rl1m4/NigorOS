@@ -9,6 +9,9 @@ CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra
 OUT      ?= bin
 X11      := -lX11 -lXext -lXrandr
+# Texto (src/ui/text.h): Xft com recuo automático para fontes bitmap.
+XFT_C    := $(shell pkg-config --cflags xft)
+XFT_L    := $(shell pkg-config --libs xft)
 UI       := $(wildcard src/ui/*.h)
 NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
 BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly)
@@ -16,20 +19,20 @@ BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wob
 all: $(BINS)
 
 $(OUT)/nigor-wm: src/wm/wm.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 $(OUT)/nigor-desktop: src/desktop/desktop.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 $(OUT)/nigor-login: src/login/main.cpp
 	$(CXX) $(CXXFLAGS) $< -o $@ -lX11 -lpam
 $(OUT)/nigor-switcher: src/switcher/switcher.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11) -lXrender
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXrender $(XFT_L)
 $(OUT)/nigor-settings: src/settings/settings.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 $(OUT)/nigor-wobbly: src/wobbly/wobbly.cpp src/ui/appearance.h
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ -lX11 -lXext -lXcomposite -lGL
 $(OUT)/nigor-bar: src/bar/taskbar.cpp $(NET) $(UI) $(wildcard src/network/*.h)
-	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $$(pkg-config --cflags libnm libpulse) \
-	    src/bar/taskbar.cpp $(NET) -o $@ $$(pkg-config --libs libnm libpulse zlib) $(X11)
+	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(XFT_C) $$(pkg-config --cflags libnm libpulse) \
+	    src/bar/taskbar.cpp $(NET) -o $@ $$(pkg-config --libs libnm libpulse zlib) $(X11) $(XFT_L)
 
 check: all
 	$(OUT)/nigor-wm --selftest | tail -1

@@ -78,12 +78,12 @@ struct Metrics {
 inline int textHeight(const XFontStruct* f) {
     return f ? f->ascent + f->descent : 15;
 }
-inline Metrics metricsFor(const XFontStruct* f) {
-    const int th = textHeight(f);
+inline Metrics metricsForHeight(int th) {
     const int gap = std::max(4, th / 3);
     const int row = th + 2 * gap;
     return {th, gap, row, th + 2 * gap, std::max(8, th / 2)};
 }
+inline Metrics metricsFor(const XFontStruct* f) { return metricsForHeight(textHeight(f)); }
 // Vertical baseline that centres one text line inside [top, top+height).
 inline int baselineIn(int top, int height, const XFontStruct* f) {
     const int th = textHeight(f);

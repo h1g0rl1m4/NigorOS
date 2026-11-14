@@ -154,3 +154,39 @@ falha se algum par descer abaixo do mínimo.
   não é código morto. Limpa-se quando o painel de som puder ser recompilado.
 - Nada instalado em `/nigor`. Os componentes ainda não leem `tokens()`: isso
   acontece na fase de cada um.
+
+## Fase 2 — tipografia (Xft com recuo bitmap)
+
+Novo `src/ui/text.h` (`nigor_text`): `open / close / width / draw / fit /
+metrics / baseline`. Abre `sans` em Xft ao tamanho pedido (a mesma família que
+os painéis de som e rede já usam); se o Xft não devolver fonte, ou com
+`NIGOR_TEXT=bitmap`, cai sozinho para `ember::font` (bitmap) e desenha como
+antes. A cor é o foreground do GC, por isso substitui `XDrawString` no sítio.
+
+Migrados: barra, janelas (WM), Definições, switcher, desktop. Login fica para
+a fase dele; menu, monitor e restantes não são recompiláveis.
+
+O que muda para o utilizador:
+
+- Texto suave em vez de bitmap, igual ao dos painéis de som e rede.
+- Títulos com acentos passam a sair certos (UTF-8). Títulos antigos em Latin-1
+  são convertidos; no recuo bitmap, o que não cabe em Latin-1 sai `?`.
+- Títulos longos são cortados por carácter inteiro e levam `...`.
+
+O que não muda: lógica de foco, eventos, geometria e configuração. No WM só
+mudaram `applyWmFont`, as métricas da barra de título e o desenho do título.
+
+Nova dependência de execução destes cinco binários: `libXft` (já instalada; é
+a mesma dos painéis). O Makefile usa `pkg-config xft`. **Para a ISO:** garantir
+os pacotes `libxft` e uma fonte sans (hoje resolve para Noto Sans).
+
+### Verificação da fase
+
+- `make OUT=build check`: 0 falhas; sem avisos novos. Dois testes novos no
+  switcher para a conversão Latin-1 -> UTF-8.
+- Xephyr com Xft: `capturas/fase2-*.png`.
+- Xephyr com `NIGOR_TEXT=bitmap`: `capturas/fase2bitmap-*.png`, igual às
+  capturas "antes" (as Definições no tema claro só diferem no relógio).
+- Não ensaiado: um sistema sem nenhuma fonte instalada (o recuo foi forçado
+  pela variável, não pela falta real de fontes).
+- Nada instalado em `/nigor`.

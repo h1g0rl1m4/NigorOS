@@ -12,6 +12,7 @@
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include "ember.h"
+#include "text.h"
 
 #include <algorithm>
 #include <cctype>
@@ -45,7 +46,7 @@ Window win = 0, root = 0;
 GC gc = 0;
 int scr = 0, screenW = 0, screenH = 0, randrBase = -1;
 std::vector<nigor_display::Rect> activeMonitors;
-XFontStruct* font = nullptr;
+nigor_text::Font font;
 
 // config
 bool showIcons = true, showGrid = false;
@@ -342,19 +343,18 @@ unsigned long hexColor(const char* hex, unsigned long fb) {
 void reloadFonts() {
     std::string fs = cfg("appearance", "font_size");
     int px = fs.empty() ? 12 : atoi(fs.c_str());
-    XFontStruct* nf = ember::font(dpy,px);
+    nigor_text::Font nf = nigor_text::open(dpy,px);
     if (nf) {
-        if (font) XFreeFont(dpy, font);
+        nigor_text::close(dpy, font);
         font = nf;
-        XSetFont(dpy, gc, font->fid);
     }
 }
 
 // A célula tem de conter o tile e o rótulo. Com letra 10..20 o passo base
 // (iconSize + 20) já chega até ~16 px; acima disso cresce o necessário.
 void updateIconMetrics() {
-    const ember::Metrics m = ember::metricsFor(font);
-    const int descent = font ? font->descent : 3;
+    const ember::Metrics m = nigor_text::metrics(font);
+    const int descent = font ? font.descent : 3;
     gridStep = std::max(iconSize + 20,
                         kTileTop + kTileSize + 2 * m.gap + m.textHeight);
     // O texto fica no fundo da célula e a folga entre o tile e a letra segue a
@@ -489,7 +489,7 @@ void drawFileGlyph(int x, int y) { pageWithFold(x, y, 34, 44, cLabel); }
 void drawScriptGlyph(int x, int y) {
     drawFileGlyph(x, y);
     XSetForeground(dpy, gc, cBg);
-    XDrawString(dpy, win, gc, x + 6, y + 28, ">_", 2);
+    nigor_text::draw(dpy, win, gc, font, x + 6, y + 28, ">_");
 }
 void drawImageGlyph(int x, int y) {
     pageWithFold(x, y, 34, 44, cLabel);
@@ -555,12 +555,8 @@ void drawIconAt(const Icon& i) {
         default: drawFileGlyph(cx - 17, i.y + 6); break;
     }
     std::string t = i.name;
-    if (font && XTextWidth(font, t.c_str(), (int)t.size()) > gridStep - 8) {
-        while (!t.empty() && XTextWidth(font, (t + "..").c_str(), (int)t.size()+2) > gridStep - 8)
-            t.pop_back();
-        t += "..";
-    }
-    int tw = font ? XTextWidth(font, t.c_str(), (int)t.size()) : (int)t.size() * 6;
+    t = nigor_text::fit(dpy, font, t, gridStep - 8);
+    int tw = nigor_text::width(dpy, font, t);
     const int labelY = i.y + labelBaselineOffset;
     drawStr(cx - tw / 2 + labelShadowOffset, labelY + labelShadowOffset, t,
             BlackPixel(dpy,scr));
@@ -569,7 +565,7 @@ void drawIconAt(const Icon& i) {
 
 void drawStr(int x, int y, const std::string& s, unsigned long col) {
     XSetForeground(dpy, gc, col);
-    XDrawString(dpy, win, gc, x, y, s.c_str(), (int)s.size());
+    nigor_text::draw(dpy, win, gc, font, x, y, s);
 }
 
 void repaint() {
@@ -725,7 +721,7 @@ void desktopMenu(int gx, int gy) {
 void drawStrWin(Display* dd, GC g, Window w, int x, int y, const char* s,
                 unsigned long col) {
     XSetForeground(dd, g, col);
-    XDrawString(dd, w, g, x, y, s, strlen(s));
+    nigor_text::draw(dd, w, g, font, x, y, s);
 }
 }  // namespace
 

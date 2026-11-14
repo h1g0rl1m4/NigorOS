@@ -13,6 +13,7 @@
 #include <X11/extensions/Xrender.h>
 #include <X11/extensions/shape.h>
 #include "ember.h"
+#include "text.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -27,21 +28,8 @@
 namespace {
 
 // ---------- lógica pura ----------
-// Os títulos chegam em UTF-8 e a fonte é Latin-1: converte o que cabe.
-std::string latin1(const std::string& utf8) {
-    std::string out;
-    for (size_t i = 0; i < utf8.size(); ++i) {
-        const unsigned char c = utf8[i];
-        if (c < 0x80) { out += (char)c; continue; }
-        size_t extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
-        if (extra == 1 && i + 1 < utf8.size() && (c & 0x1C) == 0)
-            out += (char)(((c & 0x03) << 6) | (utf8[i + 1] & 0x3F));
-        else
-            out += '?';
-        i += std::min(extra, utf8.size() - 1 - i);
-    }
-    return out;
-}
+// Os títulos ficam em UTF-8; text.h converte para Latin-1 só no recuo bitmap.
+using nigor_text::latin1;
 
 struct Card { int x = 0, y = 0, w = 0; };
 struct Layout { int width = 0, height = 0; std::vector<Card> cards; };
@@ -90,7 +78,7 @@ int scr = 0;
 std::vector<Item> items;
 Layout lay;
 int thumbH = 160, sel = 0;
-XFontStruct* font = nullptr;
+nigor_text::Font font;
 unsigned long cPanel, cCard, cCardSel, cRing, cText, cMuted, cThumbBg;
 
 int ignoreErrors(Display*, XErrorEvent*) { return 0; }  // janelas podem fechar a meio
@@ -111,7 +99,7 @@ std::string titleOf(Window c) {
     if (XGetWindowProperty(dpy, c, XInternAtom(dpy, "_NET_WM_NAME", False), 0, 256, False,
                            XInternAtom(dpy, "UTF8_STRING", False), &got, &fmt, &n, &after,
                            &p) == Success && p)
-        t = latin1((char*)p);
+        t = (char*)p;
     if (p) XFree(p);
     char* name = nullptr;
     if (t.empty() && XFetchName(dpy, c, &name) && name) { t = name; XFree(name); }
@@ -206,7 +194,6 @@ void drawIcon(Picture dst, const Item& it, int x, int y, int size, Drawable d, G
 
 void draw(Drawable d) {
     GC gc = XCreateGC(dpy, d, 0, nullptr);
-    if (font) XSetFont(dpy, gc, font->fid);
     Picture dst = XRenderCreatePicture(
         dpy, d, XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr)), 0, nullptr);
     XSetForeground(dpy, gc, cPanel);
@@ -222,14 +209,10 @@ void draw(Drawable d) {
         drawIcon(dst, it, c.x + kInner, c.y + (kHeader - 16) / 2 + 2, 16, d, gc);
         std::string t = it.title;
         const int room = c.w - 2 * kInner - 24;
-        if (font && XTextWidth(font, t.c_str(), (int)t.size()) > room) {
-            while (!t.empty() && XTextWidth(font, (t + "...").c_str(), (int)t.size() + 3) > room)
-                t.pop_back();
-            t += "...";
-        }
+        t = nigor_text::fit(dpy, font, t, room);
         XSetForeground(dpy, gc, on ? cText : cMuted);
-        XDrawString(dpy, d, gc, c.x + kInner + 24, ember::baselineIn(c.y + 2, kHeader, font),
-                    t.c_str(), (int)t.size());
+        nigor_text::draw(dpy, d, gc, font, c.x + kInner + 24,
+                         nigor_text::baseline(c.y + 2, kHeader, font), t);
         // miniatura: cabe inteira na área, centrada
         const int ax = c.x + kInner, ay = c.y + kHeader + kInner, aw = c.w - 2 * kInner;
         XSetForeground(dpy, gc, cThumbBg);
@@ -239,9 +222,8 @@ void draw(Drawable d) {
             drawIcon(dst, it, ax + (aw - s) / 2, ay + (thumbH - s) / 2 - 8, s, d, gc);
             const char* label = "minimizada";
             XSetForeground(dpy, gc, cMuted);
-            if (font)
-                XDrawString(dpy, d, gc, ax + (aw - XTextWidth(font, label, 10)) / 2,
-                            ay + thumbH - 10, label, 10);
+            nigor_text::draw(dpy, d, gc, font, ax + (aw - nigor_text::width(dpy, font, label)) / 2,
+                             ay + thumbH - 10, label);
             continue;
         }
         const double k = std::min((double)aw / it.w, (double)thumbH / it.h);
@@ -321,6 +303,9 @@ int selftest() {
     check(latin1("Defini\xC3\xA7\xC3\xB5" "es") == "Defini\xE7\xF5" "es", "UTF-8 acentuado -> Latin-1");
     check(latin1("a\xE2\x82\xAC" "b") == "a?b", "fora de Latin-1 vira '?'");
     check(latin1("x\xC3") == "x?", "UTF-8 truncado não lê fora do texto");
+    check(nigor_text::utf8("Defini\xE7\xF5" "es") == "Defini\xC3\xA7\xC3\xB5" "es",
+          "título antigo em Latin-1 é convertido para UTF-8");
+    check(nigor_text::utf8("a\xC3\xA7\xC3\xA3o") == "a\xC3\xA7\xC3\xA3o", "UTF-8 válido fica intacto");
     const Layout one = layoutCards({200}, 100, 1000);
     check(one.cards.size() == 1 && one.cards[0].x == kPad && one.width == 200 + 2 * kInner + 2 * kPad,
           "um cartão: margens do painel");
@@ -372,7 +357,7 @@ int main(int argc, char** argv) {
     cMuted = ember::color(dpy, light ? "#5E4E57" : ember::muted);
     cThumbBg = ember::color(dpy, light ? "#E4D8DE" : ember::background);
     const std::string fs = nigor_appearance::setting("appearance", "font_size");
-    font = ember::font(dpy, fs.empty() ? 12 : atoi(fs.c_str()));
+    font = nigor_text::open(dpy, fs.empty() ? 12 : atoi(fs.c_str()));
 
     const auto mon = nigor_display::primary(dpy);
     computeLayout(mon);

@@ -19,6 +19,7 @@
 #include <X11/cursorfont.h>
 #include <X11/extensions/shape.h>
 #include "ember.h"
+#include "text.h"
 
 #include <algorithm>
 #include <csignal>
@@ -130,7 +131,7 @@ Display* dpy = nullptr;
 Window root = 0;
 int screen = 0, screenW = 0, screenH = 0, randrBase = -1;
 GC gc = 0;
-XFontStruct* font = nullptr;
+nigor_text::Font font;
 
 struct Frame;
 void layoutDecorations(Frame& f);
@@ -214,9 +215,9 @@ void applyWmFont() {
     std::string fs = cfg("appearance", "font_size");
     int px = fs.empty() ? 12 : atoi(fs.c_str());
     if (px < 10 || px > 20) px = 12;
-    XFontStruct* nf = ember::font(dpy,px,true);
+    nigor_text::Font nf = nigor_text::open(dpy,px,true);
     if (nf) {
-        if (font) XFreeFont(dpy, font);
+        nigor_text::close(dpy, font);
         font = nf;
     }
 }
@@ -224,7 +225,7 @@ void applyWmFont() {
 // A barra de título precisa de caber uma linha de texto (2 px de folga em cima
 // e em baixo); a preferência do utilizador é o mínimo, não um tecto.
 void applyTitlebarMetrics() {
-    const ember::Metrics m = ember::metricsFor(font);
+    const ember::Metrics m = nigor_text::metrics(font);
     gTitlebarH = std::clamp(std::max(gTitlebarConfigured, m.textHeight + 4), 18, 60);
 }
 
@@ -384,7 +385,7 @@ void layoutDecorations(Frame& f) {
 void drawFrameTitle(const Frame& f) {
     if (f.bare) return;
     int bw = bwOf(f), tbh = tbhOf(f);
-    const ember::Metrics tm = ember::metricsFor(font);
+    const ember::Metrics tm = nigor_text::metrics(font);
     // Texto, ícone e reserva à direita derivam da letra: texto maior trunca
     // mais cedo em vez de invadir os botões da barra de título.
     const int iconX = bw + tm.pad;
@@ -406,15 +407,11 @@ void drawFrameTitle(const Frame& f) {
     // título
     std::string t = clientTitle(f.client);
     XSetForeground(dpy, gc, active ? cTitleFg : cTitleFgDim);
-    if (font) XSetFont(dpy, gc, font->fid);
-    // baselineIn(0,tbh,font) == (tbh + ascent - descent)/2, mas pela métrica.
-    int base = font ? ember::baselineIn(0, tbh, font) : titleBaselineFor(tbh,13);
+    // baseline(0,tbh,font) == (tbh + ascent - descent)/2, mas pela métrica.
+    int base = font ? nigor_text::baseline(0, tbh, font) : titleBaselineFor(tbh,13);
     int buttonStart = f.w - bw - 3 * TITLE_BUTTON_WIDTH;
-    while (!t.empty() && font &&
-           XTextWidth(font, t.c_str(), (int)t.size()) > buttonStart - rightReserve)
-        t.pop_back();
-    XDrawString(dpy, f.frame, gc, textX, bw + base, t.c_str(),
-                (int)t.size());
+    if (font) t = nigor_text::fit(dpy, font, t, buttonStart - rightReserve);
+    nigor_text::draw(dpy, f.frame, gc, font, textX, bw + base, t);
     for (int i = 0; i < 3; ++i) {
         int cx = buttonStart + i * TITLE_BUTTON_WIDTH + TITLE_BUTTON_WIDTH / 2;
         int cy = bw + tbh / 2;
