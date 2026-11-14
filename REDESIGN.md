@@ -55,7 +55,8 @@ Quebras, por gravidade:
 6. Monitor (`#14161f` `#232839`) — não recompilável; fica como limitação.
 7. `fluent.h` (azul `#4cc2ff`, cinzentos Win11): **não está em nenhum binário
    instalado**. Só é incluído por `mixer.cpp` e `network.cpp`, fontes antigas
-   que não geram os painéis atuais. É código morto, a apagar.
+   que não geram os painéis atuais. Correção (Fase 1): `frontend.cpp` também o
+   inclui, pelas funções de forma; só a paleta azul é que não é usada.
 
 ### Cores fixas por ficheiro
 
@@ -147,7 +148,9 @@ falha se algum par descer abaixo do mínimo.
 - `make OUT=build check`: 0 falhas em todos; sem avisos novos.
 - wm, desktop, login, switcher e wobbly: binários byte-idênticos aos instalados.
 - Capturas no Xephyr iguais às da Fase 0, exceto o texto de CPU/RAM/relógio da barra.
-- Apagados: `src/ui/fluent.h`, `src/mixer/mixer.cpp`, `src/network/network.cpp`
-  (código morto; não há mais nenhum `#4cc2ff` na árvore).
+- `src/ui/fluent.h` **fica**: `src/mixer/frontend.cpp` (o fonte do painel de som)
+  usa as suas funções de forma (`fluent::roundedStroke`, `fluent::circle`). A
+  paleta azul dentro dele não chega a nenhum binário instalado, mas o ficheiro
+  não é código morto. Limpa-se quando o painel de som puder ser recompilado.
 - Nada instalado em `/nigor`. Os componentes ainda não leem `tokens()`: isso
   acontece na fase de cada um.
