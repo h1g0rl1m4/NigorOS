@@ -194,6 +194,7 @@ XTerm*VT100.translations: #override \\n\\
     Ctrl ~Shift <Key>c: copy-selection(CLIPBOARD) exec-selectable("$LOCAL/bin/nigor-toast --terminal-copiar", line) keymap(nigorcc)
 XTerm*VT100.nigorccKeymap.translations: \\
     Ctrl ~Shift <Key>c: string(0x03) keymap(None) \\n\\
+    Ctrl ~Shift <Key>v: keymap(None) insert-selection(CLIPBOARD) \\n\\
     <Key>Control_L: keymap(nigorcc) \\n\\
     <Key>Control_R: keymap(nigorcc) \\n\\
     <Key>: keymap(None) insert()
