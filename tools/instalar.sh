@@ -9,7 +9,7 @@ RAIZ=$(cd "$(dirname "$0")/.." && pwd)
 C=${1:?componente}
 case "$C" in
     bar) FONTE=src/bar ;;
-    wm|settings|switcher|desktop|login|network|security|toast) FONTE=src/$C ;;
+    wm|settings|switcher|desktop|login|network|security|toast|wobbly) FONTE=src/$C ;;
     *) echo "componente desconhecido: $C" >&2; exit 2 ;;
 esac
 NOVO=$RAIZ/build/nigor-$C
