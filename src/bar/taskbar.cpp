@@ -1210,8 +1210,26 @@ bool barHidden() {
 }
 
 // ---- geometria das células de tarefa ----
-struct Cell { int x, w; Window win; };
+// Uma célula por aplicação: `wins` são as janelas do grupo (pela ordem da lista do
+// WM) e `win` a que um clique simples traz à frente.
+struct Cell { int x, w; Window win; std::vector<Window> wins; };
 std::vector<Cell> cells;
+
+// Agrupa índices de janelas pela chave da aplicação, pela ordem em que cada
+// aplicação aparece primeiro. Chave vazia = janela sem classe: fica sozinha.
+std::vector<std::vector<size_t>> groupByApp(const std::vector<std::string>& keys) {
+    std::vector<std::vector<size_t>> groups;
+    std::map<std::string, size_t> where;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (!keys[i].empty()) {
+            const auto found = where.find(keys[i]);
+            if (found != where.end()) { groups[found->second].push_back(i); continue; }
+            where[keys[i]] = groups.size();
+        }
+        groups.push_back({i});
+    }
+    return groups;
+}
 int startW = 108;
 
 // ---- alvos clicáveis dos glifos de sistema ----
@@ -1481,13 +1499,22 @@ void drawBar() {
     int x = gBar.startW + gBar.cellGap;
     const int inset = gBar.cellInset, cellCh = barH - 2 * inset;
     const int iconPx = std::max(8, cellCh - 2 * std::max(2, gBar.cellGap / 2));
-    for (size_t index = 0; index < clients.size(); ++index) {
-        const Window w = clients[index];
+    std::vector<std::string> appKeys;
+    for (const Window w : clients) {
+        const ClassHint hint = classOf(w);
+        appKeys.push_back(lower(hint.cls.empty() ? hint.instance : hint.cls));
+    }
+    const auto groups = groupByApp(appKeys);
+    for (size_t index = 0; index < groups.size(); ++index) {
+        std::vector<Window> wins;
+        for (const size_t i : groups[index]) wins.push_back(clients[i]);
+        // Representante: a janela ativa, se for deste grupo; senão a mais recente.
+        const bool active = std::find(wins.begin(), wins.end(), act) != wins.end();
+        const Window w = active ? act : wins.back();
         std::string appName;
         const Image glyph = glyphForWindow(w, classOf(w), iconPx, appName);
         const int cw = cellCh;   // botões quadrados: tamanho uniforme
         if (x + cw > screenW - rightReserve - gBar.cellGap) break;
-        const bool active = (w == act);
         const bool hovered = ((int)index == hoverIndex);
         const unsigned long fill = (active || hovered) ? cRaised : cBg;
         if (active || hovered) {
@@ -1505,11 +1532,29 @@ void drawBar() {
             XDrawLine(dpy, target, gc, rx0, barH - 3, rx0 + rw - 1, barH - 3);
         }
         const int ix = x + (cw - iconPx) / 2, iy = inset + (cellCh - iconPx) / 2;
+        if (wins.size() > 1) {
+            // Grupo: duas lâminas atrás do ícone, como cartas empilhadas.
+            XSetForeground(dpy, gc, cOutline);
+            for (int k = 1; k <= 2; ++k)
+                XDrawLine(dpy, target, gc, ix + iconPx + k * 2, iy + k * 2,
+                          ix + iconPx + k * 2, iy + iconPx - 2);
+        }
         if (glyph.ok())
             blitIcon(target, glyph, ix, iy, iconPx, pixelToRgb(fill));
         else
             drawFallbackGlyph(target, ix, iy, iconPx, active ? cText : cMuted, fill);
-        cells.push_back({x, cw, w});
+        if (wins.size() > 1) {
+            // Número de janelas, num pequeno círculo no canto superior direito.
+            const std::string n = wins.size() > 9 ? "9+" : std::to_string(wins.size());
+            const int bw = std::max(textW(n) + 6, font.height() * 3 / 4);
+            const int bh = font.height() * 3 / 4;
+            const int bx = x + cw - bw, by = inset;
+            ember::rounded(dpy, target, gc, bx, by, bw, bh, bh / 2, cRibbon);
+            XSetForeground(dpy, gc, cText);
+            nigor_text::draw(dpy, target, gc, font, bx + (bw - textW(n)) / 2,
+                             nigor_text::baseline(by, bh, font), n);
+        }
+        cells.push_back({x, cw, w, wins});
         x += cw + gBar.cellGap;
     }
     if (cells.empty()) {
@@ -1679,6 +1724,93 @@ void updateBarGeometry() {
         tipShown = -1;
     }
     XFlush(dpy);
+}
+
+void restoreOrFocusWindow(Window w);
+
+// Lista das janelas de um grupo, acima do botão. Enquanto está aberta agarra o
+// ponteiro: um clique numa linha escolhe a janela, um clique fora fecha.
+Window listWin = 0;
+std::vector<Window> listWins;
+int listHover = -1, listRowH = 0, listW = 0;
+void closeGroupList() {
+    if (!listWin) return;
+    XUngrabPointer(dpy, CurrentTime);
+    XDestroyWindow(dpy, listWin);
+    listWin = 0;
+    listWins.clear();
+    listHover = -1;
+}
+void drawGroupList() {
+    if (!listWin) return;
+    const int pad = nigor_appearance::s3;
+    const int h = (int)listWins.size() * listRowH + 2 * nigor_appearance::s1;
+    XSetForeground(dpy, gc, cOutline);
+    XFillRectangle(dpy, listWin, gc, 0, 0, listW, h);
+    XSetForeground(dpy, gc, cRaised);
+    XFillRectangle(dpy, listWin, gc, 1, 1, listW - 2, h - 2);
+    XSetForeground(dpy, gc, cSheen);
+    XDrawLine(dpy, listWin, gc, 1, 1, listW - 2, 1);
+    const Window act = activeWindow();
+    for (size_t i = 0; i < listWins.size(); ++i) {
+        const int y = nigor_appearance::s1 + (int)i * listRowH;
+        if ((int)i == listHover) {
+            XSetForeground(dpy, gc, cOutline);
+            XFillRectangle(dpy, listWin, gc, 2, y, listW - 4, listRowH);
+        }
+        if (listWins[i] == act) {   // a fita marca a janela ativa
+            XSetForeground(dpy, gc, cRibbon);
+            XFillRectangle(dpy, listWin, gc, 2, y + 4, 3, listRowH - 8);
+        }
+        std::string title = windowName(listWins[i]);
+        if (title.empty()) title = "Janela sem título";
+        XSetForeground(dpy, gc, cText);
+        nigor_text::draw(dpy, listWin, gc, font, pad,
+                         nigor_text::baseline(y, listRowH, font),
+                         nigor_text::fit(dpy, font, title, listW - 2 * pad));
+    }
+    XFlush(dpy);
+}
+void openGroupList(const Cell& cell) {
+    closeGroupList();
+    updateTooltip(-1);
+    listWins = cell.wins;
+    listRowH = font.height() + 2 * nigor_appearance::s2;
+    int widest = 0;
+    for (const Window w : listWins) widest = std::max(widest, textW(windowName(w)));
+    listW = std::clamp(widest + 2 * nigor_appearance::s3, 180, 420);
+    const int h = (int)listWins.size() * listRowH + 2 * nigor_appearance::s1;
+    int x = std::clamp(cell.x + cell.w / 2 - listW / 2, 2, screenW - listW - 2) + barX;
+    const int y = barY + (barPos == "top" ? barH + 4 : screenH - barH - h - 4);
+    XSetWindowAttributes attr{};
+    attr.override_redirect = True;
+    attr.event_mask = ExposureMask | ButtonPressMask | PointerMotionMask;
+    listWin = XCreateWindow(dpy, RootWindow(dpy, scr), x, y, (unsigned)listW, (unsigned)h, 0,
+                            CopyFromParent, InputOutput, CopyFromParent,
+                            CWOverrideRedirect | CWEventMask, &attr);
+    XStoreName(dpy, listWin, "NigorOS Janelas");
+    XMapRaised(dpy, listWin);
+    XGrabPointer(dpy, listWin, False, ButtonPressMask | PointerMotionMask, GrabModeAsync,
+                 GrabModeAsync, None, None, CurrentTime);
+    drawGroupList();
+}
+// Trata um evento da lista; devolve true se o evento era dela.
+bool groupListEvent(const XEvent& ev) {
+    if (!listWin || ev.xany.window != listWin) return false;
+    if (ev.type == Expose) drawGroupList();
+    const int px = ev.type == ButtonPress ? ev.xbutton.x : ev.xmotion.x;
+    const int py = ev.type == ButtonPress ? ev.xbutton.y : ev.xmotion.y;
+    const int h = (int)listWins.size() * listRowH + 2 * nigor_appearance::s1;
+    const bool inside = px >= 0 && px < listW && py >= 0 && py < h;
+    const int row = inside ? (py - nigor_appearance::s1) / std::max(1, listRowH) : -1;
+    const int picked = row >= 0 && row < (int)listWins.size() ? row : -1;
+    if (ev.type == MotionNotify && picked != listHover) { listHover = picked; drawGroupList(); }
+    if (ev.type == ButtonPress) {
+        const Window chosen = picked >= 0 ? listWins[(size_t)picked] : None;
+        closeGroupList();
+        if (chosen != None) restoreOrFocusWindow(chosen);
+    }
+    return true;
 }
 
 void restoreOrFocusWindow(Window w) {
@@ -1934,6 +2066,14 @@ int runSelfTest() {
         check(nv.x <= old.x && nv.x + nv.w >= old.x + old.w,
               "rede: nova área clicável contém a antiga");
     }
+    {
+        const auto g = groupByApp({"xterm", "chromium", "xterm", "", "", "xterm"});
+        check(g.size() == 4 && g[0] == std::vector<size_t>{0, 2, 5} && g[1] == std::vector<size_t>{1},
+              "agrupar: a mesma aplicação partilha um botão, pela ordem de chegada");
+        check(g[2] == std::vector<size_t>{3} && g[3] == std::vector<size_t>{4},
+              "agrupar: janelas sem classe ficam cada uma no seu botão");
+        check(groupByApp({}).empty(), "agrupar: sem janelas, sem botões");
+    }
     printf("SELFTEST checks=%d failures=%d\n", checks, failures);
     return failures ? 1 : 0;
 }
@@ -2037,6 +2177,7 @@ int main(int argc, char** argv) {
         while (XPending(dpy)) {
             XEvent ev;
             XNextEvent(dpy, &ev);
+            if (groupListEvent(ev)) continue;
             if (nigor_appearance::changed(dpy,ev)) reloadFlag = 1;
             if (nigor_display::changed(dpy,ev,randrBase)) {
                 updateBarGeometry(); dirty=true;
@@ -2082,7 +2223,8 @@ int main(int argc, char** argv) {
             if (ev.type == ButtonPress) {
                 for (auto& c : cells)
                     if (ev.xbutton.x >= c.x && ev.xbutton.x < c.x + c.w) {
-                        restoreOrFocusWindow(c.win);
+                        if (c.wins.size() > 1) openGroupList(c);
+                        else restoreOrFocusWindow(c.win);
                         break;
                     }
                 if (ev.xbutton.x < startW) {
