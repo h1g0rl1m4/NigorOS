@@ -1,0 +1,63 @@
+#!/bin/bash
+# nigor-install-launcher — escolhe o disco e arranca o nigor-install.
+#
+# Uso (na sessão live):  xterm -e sudo /nigor/bin/nigor-install-launcher
+#
+# Lista apenas discos inteiros (não partições), recusa o disco de onde a
+# sessão live está montada e passa o resto ao instalador, que continua a ser
+# quem pede a confirmação escrita e a password. Não escreve no disco.
+set -u
+
+LAUNCHER="/nigor/bin/nigor-install-launcher"
+INSTALL="/nigor/bin/nigor-install"
+
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo -- "$LAUNCHER" "$@"
+fi
+
+if [ ! -x "$INSTALL" ]; then
+    echo "nigor-install não está presente nesta imagem ($INSTALL)." >&2
+    read -r -p "Enter para fechar..." _
+    exit 127
+fi
+
+clear
+printf 'NigorOS — instalação no disco\n'
+printf '==============================\n\n'
+printf 'ATENÇÃO: o disco escolhido é apagado por completo (GPT, sem dual boot).\n'
+printf 'Faz backup antes de continuar. O disco tem de estar vazio.\n\n'
+printf 'Discos disponíveis:\n'
+lsblk -dpno NAME,SIZE,MODEL 2>/dev/null | sed 's/^/  /'
+printf '\n'
+
+# Disco onde vive a ISO: nunca pode ser o alvo.
+LIVE_SRC="$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)"
+LIVE_DISK=""
+if [ -n "$LIVE_SRC" ] && [ -b "$LIVE_SRC" ]; then
+    LIVE_DISK="$(lsblk -no PKNAME "$LIVE_SRC" 2>/dev/null | head -1)"
+    [ -n "$LIVE_DISK" ] && LIVE_DISK="/dev/$LIVE_DISK"
+fi
+
+read -r -p 'Disco alvo (ex: /dev/sda) ou Enter para cancelar: ' DISK
+if [ -z "${DISK:-}" ]; then
+    printf 'Cancelado; nada foi alterado.\n'
+    exit 0
+fi
+
+if [ ! -b "$DISK" ]; then
+    printf 'ERRO: %s não é um dispositivo de bloco.\n' "$DISK" >&2
+    read -r -p "Enter para fechar..." _
+    exit 1
+fi
+if [ "$(lsblk -dno TYPE "$DISK" 2>/dev/null)" != "disk" ]; then
+    printf 'ERRO: %s não é um disco inteiro (indica o disco, não uma partição).\n' "$DISK" >&2
+    read -r -p "Enter para fechar..." _
+    exit 1
+fi
+if [ -n "$LIVE_DISK" ] && [ "$(readlink -f "$DISK")" = "$(readlink -f "$LIVE_DISK")" ]; then
+    printf 'ERRO: %s contém a sessão live; escolhe outro disco.\n' "$DISK" >&2
+    read -r -p "Enter para fechar..." _
+    exit 1
+fi
+
+exec "$INSTALL" --disk "$DISK"

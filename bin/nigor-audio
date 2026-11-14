@@ -1,0 +1,343 @@
+#!/bin/bash
+# nigor-audio — inicialização, persistência e diagnóstico de áudio do NigorOS.
+# Funciona com hardware real, placas virtuais da VirtualBox e instalações
+# sem placa de som: nunca bloqueia o arranque da sessão gráfica.
+# Uso: nigor-audio [start|watch|restart|status|test|volume [0-100]|step [+/-0-100]|mute [toggle|0|1]]
+
+set -u
+
+uid="$(id -u)"
+user_home="${HOME:-/home/$(id -un)}"
+runtime="${XDG_RUNTIME_DIR:-/run/user/$uid}"
+log_dir="${XDG_STATE_HOME:-$user_home/.local/state}/nigor"
+log_file="$log_dir/audio.log"
+
+export XDG_RUNTIME_DIR="$runtime"
+
+AUDIO_PROCS="pipewire wireplumber pipewire-pulse"
+
+log() {
+    mkdir -p "$log_dir" 2>/dev/null || true
+    printf '[%s] %s\n' "$(date '+%F %T')" "$*" >> "$log_file" 2>/dev/null || true
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+card_present() { ls /dev/snd/controlC* >/dev/null 2>&1; }
+
+# Tenta carregar drivers de áudio. Como root faz modprobe; como utilizador
+# limita-se a registar o motivo concreto da impossibilidade.
+ensure_drivers() {
+    card_present && return 0
+    if [ "$uid" = "0" ] && have modprobe; then
+        for m in snd_intel8x0 snd_hda_intel snd_ac97_codec; do
+            modprobe "$m" 2>/dev/null && log "módulo $m carregado"
+        done
+    elif [ ! -d "/usr/lib/modules/$(uname -r)" ]; then
+        log "AVISO: sem árvore de módulos para o kernel $(uname -r) (pacote linux atualizado pós-boot?); o driver de áudio não pode ser carregado — ver 'nigor-audio status'"
+    fi
+}
+
+# Verifica os pré-requisitos que fazem a diferença entre a VM e uma
+# instalação nativa: acesso ao hardware e arranque automático do servidor.
+diagnostics() {
+    local group_ok='não' acl_ok='não' units='-' group
+    for group in $(id -nG 2>/dev/null); do
+        [ "$group" = audio ] && group_ok='sim'
+    done
+    if getfacl -p /dev/snd/controlC0 2>/dev/null | grep -q "^user:$(id -un):"; then
+        acl_ok='sim'
+    fi
+    if have systemctl; then
+        if systemctl --user is-enabled pipewire.socket >/dev/null 2>&1; then
+            units='pipewire.socket ativo'
+        else
+            units='não ativado (usa o arranque manual do nigor-audio)'
+        fi
+    fi
+    printf 'Compatibilidade:\n'
+    printf '  grupo audio:        %s\n' "$group_ok"
+    printf '  ACL em /dev/snd:    %s\n' "$acl_ok"
+    printf '  unidades systemd:   %s\n' "$units"
+    printf '  servidor por:       %s\n' "$(ps -o user= -p "$(pgrep -x pipewire | head -1)" 2>/dev/null | tr -d ' ' || echo '-')"
+    if [ ! -d "/usr/lib/modules/$(uname -r)" ]; then
+        printf '  ATENÇÃO: não existe árvore de módulos para o kernel em uso\n'
+        printf '           (%s). O pacote linux foi atualizado depois do boot?\n' "$(uname -r)"
+        printf '           Sem essa árvore o ALSA não carrega drivers (sem placa).\n'
+    fi
+}
+
+status() {
+    printf 'NigorOS Audio\n'
+    printf '  runtime: %s\n' "$XDG_RUNTIME_DIR"
+    if [ -d /dev/snd ]; then
+        printf '  hardware: disponível (/dev/snd)\n'
+    else
+        printf '  hardware: não detetado (modo sem áudio)\n'
+    fi
+    if have pactl && pactl info >/dev/null 2>&1; then
+        printf '  Pulse: disponível\n'
+        pactl info 2>/dev/null | grep -E 'Server Name|Default Sink|Default Source' || true
+    else
+        printf '  Pulse: não disponível\n'
+    fi
+    if have wpctl && wpctl status >/dev/null 2>&1; then
+        printf '  controlo PipeWire: disponível\n'
+        wpctl status 2>/dev/null | sed -n '/Audio/,/Video/p' | head -25
+    else
+        printf '  controlo PipeWire: não disponível\n'
+    fi
+    diagnostics
+    if pgrep -u "$uid" -f 'nigor-audio watch' >/dev/null 2>&1; then
+        printf '  watchdog: ativo\n'
+    else
+        printf '  watchdog: inativo (nigor-audio watch para ativar)\n'
+    fi
+    printf '  log: %s\n' "$log_file"
+}
+
+user_manager_available() {
+    have systemctl && systemctl --user show-environment >/dev/null 2>&1
+}
+
+pulse_ready() {
+    have pactl && pactl info >/dev/null 2>&1
+}
+
+start_one() {
+    local name="$1"; shift
+    if ! have "$name"; then
+        log "$name ausente; ignorado"
+        return 1
+    fi
+    if pgrep -u "$uid" -x "$name" >/dev/null 2>&1; then
+        return 0
+    fi
+    mkdir -p "$log_dir" 2>/dev/null || true
+    "$@" >> "$log_file" 2>&1 &
+    log "$name iniciado (pid $!)"
+    return 0
+}
+
+start_manual_audio() {
+    # Um socket existente pode pertencer a uma unidade socket-activated; não
+    # iniciar outro dono nem remover o socket sem identificar o seu owner.
+    if [ -e "$XDG_RUNTIME_DIR/pulse/native" ]; then
+        log "socket Pulse já existe; arranque manual ignorado"
+        return 0
+    fi
+    start_one pipewire pipewire
+    sleep 0.15
+    start_one wireplumber wireplumber
+    sleep 0.15
+    start_one pipewire-pulse pipewire-pulse
+}
+
+start_audio() {
+    if [ ! -d "$XDG_RUNTIME_DIR" ] || [ ! -w "$XDG_RUNTIME_DIR" ]; then
+        log "runtime de áudio indisponível: $XDG_RUNTIME_DIR"
+        return 0
+    fi
+    ensure_drivers
+    mkdir -p "$log_dir" 2>/dev/null || true
+
+    if user_manager_available; then
+        # Se o manager ainda existe mas o start falhar, nunca competir com ele.
+        if ! systemctl --user start pipewire.socket wireplumber.service pipewire-pulse.socket >> "$log_file" 2>&1; then
+            log "systemd --user não conseguiu iniciar a stack de áudio"
+        fi
+    else
+        start_manual_audio
+    fi
+
+    # wpctl status prova controlo PipeWire; Pulse exige o protocolo Pulse real.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if pulse_ready; then
+            log "servidor Pulse pronto"
+            return 0
+        fi
+        sleep 0.1
+    done
+    log "servidor Pulse não respondeu; sessão continua sem bloquear"
+}
+
+restart_audio() {
+    mkdir -p "$log_dir" 2>/dev/null || true
+    if user_manager_available; then
+        systemctl --user restart pipewire.socket wireplumber.service pipewire-pulse.socket >> "$log_file" 2>&1 || log "systemd --user não conseguiu reiniciar a stack de áudio"
+    else
+        pkill -u "$uid" -x pipewire-pulse 2>/dev/null || true
+        pkill -u "$uid" -x wireplumber 2>/dev/null || true
+        pkill -u "$uid" -x pipewire 2>/dev/null || true
+        sleep 0.4
+    fi
+    start_audio
+    printf 'stack de áudio reiniciada.\n'
+}
+
+# Watchdog: mantêm a stack viva durante toda a sessão.
+watch_audio() {
+    local pidf="/tmp/nigor-audio.watch.$uid.pid"
+    if [ -f "$pidf" ]; then
+        local old
+        old="$(cat "$pidf" 2>/dev/null || true)"
+        if [ -n "$old" ] && grep -aq nigor-audio "/proc/$old/cmdline" 2>/dev/null; then
+            printf 'nigor-audio: watchdog já em execução (pid %s)\n' "$old"
+            return 0
+        fi
+    fi
+    printf '%s\n' "$$" > "$pidf"
+    trap 'rm -f "$pidf"; exit 0' TERM INT
+    log "watchdog iniciado (pid $$)"
+    start_audio
+    local had_card='não' now_card cycle=0
+    card_present && had_card='sim'
+    while :; do
+        if user_manager_available; then
+            if ! pulse_ready; then
+                log "watchdog: Pulse indisponível — a pedir arranque à systemd --user"
+                start_audio
+            fi
+        else
+            for p in $AUDIO_PROCS; do
+                if ! pgrep -u "$uid" -x "$p" >/dev/null 2>&1; then
+                    log "watchdog: $p em falta — a relançar a stack manual"
+                    start_audio
+                    break
+                fi
+            done
+        fi
+        cycle=$((cycle + 1))
+        if [ $((cycle % 10)) -eq 0 ]; then
+            now_card='não'; card_present && now_card='sim'
+            if [ "$now_card" != "$had_card" ]; then
+                log "watchdog: placa de som $([ "$now_card" = sim ] && echo detetada || echo desaparecida)"
+                # Device availability is policy, not permission to overwrite the
+                # user's mute/volume. WirePlumber restores its own route state.
+                had_card="$now_card"
+            fi
+            ensure_drivers
+        fi
+        sleep 30
+    done
+}
+
+# Gera um WAV PCM curto (tom de 440 Hz) sem depender de pacotes extra.
+# python3 é usado quando existe; senão tenta o sox.
+gen_tone() {
+    local out="$1"
+    if have python3; then
+        python3 - "$out" <<'PY' >/dev/null 2>&1
+import math, struct, sys, wave
+path = sys.argv[1]
+rate, secs, freq = 48000, 0.4, 440.0
+frames = int(rate * secs)
+with wave.open(path, 'wb') as w:
+    w.setnchannels(2)
+    w.setsampwidth(2)
+    w.setframerate(rate)
+    data = bytearray()
+    for i in range(frames):
+        # Envelope curto para evitar estalidos ao iniciar e terminar.
+        env = min(1.0, i / (rate * 0.02), (frames - i) / (rate * 0.02))
+        v = int(20000 * env * math.sin(2 * math.pi * freq * i / rate))
+        data += struct.pack('<hh', v, v)
+    w.writeframes(bytes(data))
+PY
+        return $?
+    fi
+    if have sox; then
+        sox -n -r 48000 -c 2 "$out" synth 0.4 sine 440 >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
+
+play_file() {
+    local file="$1"
+    for player in pw-play paplay aplay ffplay gst-play-1.0; do
+        if have "$player"; then
+            case "$player" in
+                ffplay) ffplay -nodisp -autoexit -loglevel quiet "$file" >/dev/null 2>&1 ;;
+                gst-play-1.0) gst-play-1.0 --quiet "$file" >/dev/null 2>&1 ;;
+                *) "$player" "$file" >/dev/null 2>&1 ;;
+            esac
+            return $?
+        fi
+    done
+    return 127
+}
+
+test_audio() {
+    local tmp rc
+    tmp="$(mktemp /tmp/nigor-audio-XXXXXX.wav 2>/dev/null)" || {
+        printf 'Não foi possível criar o ficheiro de teste.\n' >&2
+        return 1
+    }
+    if ! gen_tone "$tmp"; then
+        rm -f "$tmp"
+        printf 'Sem gerador de tom disponível (python3 ou sox).\n' >&2
+        return 1
+    fi
+    play_file "$tmp"
+    rc=$?
+    rm -f "$tmp"
+    case "$rc" in
+        0) printf 'Tom de teste reproduzido.\n' ;;
+        127) printf 'Nenhum reprodutor encontrado (pw-play/paplay/aplay/ffplay).\n' >&2 ;;
+        *) printf 'O reprodutor falhou (código %s).\n' "$rc" >&2 ;;
+    esac
+    return "$rc"
+}
+
+volume() {
+    have wpctl || { printf 'wpctl indisponível.\n' >&2; return 1; }
+    if [ "$#" -eq 0 ]; then
+        local state
+        state="$(LC_ALL=C wpctl get-volume @DEFAULT_AUDIO_SINK@)" || return 1
+        if [[ ! "$state" =~ ^Volume:\ [0-9]+([.][0-9]+)?(\ \[MUTED\])?$ ]]; then
+            printf 'Resposta de volume inválida.\n' >&2
+            return 1
+        fi
+        printf '%s\n' "$state" | LC_ALL=C awk '{printf "Volume: %d%%%s\n", $2 * 100, ($3 == "[MUTED]" ? " (silenciado)" : "")}'
+        return 0
+    fi
+    [ "$#" -eq 1 ] || return 2
+    local value="$1"
+    case "$value" in ''|*[!0-9]*) return 2 ;; esac
+    [ "${#value}" -le 3 ] || return 2
+    value=$((10#$value))
+    [ "$value" -le 100 ] || return 2
+    # Volume does not silently change mute; these are independent controls.
+    wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ "${value}%"
+}
+
+step() {
+    have wpctl || return 1
+    [ "$#" -eq 1 ] || return 2
+    local value="$1" direction='+'
+    case "$value" in -*) direction='-'; value="${value#-}" ;; +*) value="${value#+}" ;; esac
+    case "$value" in ''|*[!0-9]*) return 2 ;; esac
+    [ "${#value}" -le 3 ] || return 2
+    value=$((10#$value))
+    [ "$value" -le 100 ] || return 2
+    wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ "${value}%${direction}"
+}
+
+mute() {
+    have wpctl || return 1
+    [ "$#" -le 1 ] || return 2
+    case "${1:-toggle}" in toggle|0|1) wpctl set-mute @DEFAULT_AUDIO_SINK@ "${1:-toggle}" ;; *) return 2 ;; esac
+}
+
+case "${1:-start}" in
+    start) start_audio ;;
+    watch) watch_audio ;;
+    restart) restart_audio ;;
+    status) status ;;
+    test) start_audio; test_audio ;;
+    volume) shift; volume "$@" ;;
+    step) shift; step "$@" ;;
+    mute) shift; mute "$@" ;;
+    *) printf 'Uso: %s [start|watch|restart|status|test|volume [0-100]|step [+/-0-100]|mute [toggle|0|1]]\n' "$0" >&2; exit 2 ;;
+esac

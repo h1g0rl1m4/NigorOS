@@ -1,0 +1,93 @@
+#!/bin/bash
+# nigor-wallpaper-init — aplica o fundo guardado, ou o wallpaper por defeito, ou cor sólida
+#
+# Config em camadas:
+#   sistema : $NIGOR_LOCAL/etc/nigor/settings.conf | /nigor/etc/nigor/settings.conf
+#   user    : $NIGOR_USER_CONF | $XDG_CONFIG_HOME/nigor/settings.conf
+#             | $HOME/.config/nigor/settings.conf          (tem prioridade)
+# Sempre regenera o root pmap ao tamanho actual do ecrã.
+
+if [ -n "$NIGOR_LOCAL" ]; then
+    SYS_CONF="$NIGOR_LOCAL/etc/nigor/settings.conf"
+    USER_CONF="${NIGOR_USER_CONF:-$NIGOR_LOCAL/etc/nigor/user-settings.conf}"
+    DEFAULT="$NIGOR_LOCAL/share/wallpapers/default.png"
+else
+    SYS_CONF="/nigor/etc/nigor/settings.conf"
+    USER_CONF="${NIGOR_USER_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/nigor/settings.conf}"
+    DEFAULT="/nigor/share/wallpapers/default.png"
+fi
+
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+get_setting_from() {
+    local file="$1" section="$2" key="$3"
+    [ -f "$file" ] || return
+    local in_section=false line k v
+    while IFS= read -r line; do
+        line="$(trim "$line")"
+        [ -z "$line" ] && continue
+        case "$line" in \#*) continue ;; esac
+        case "$line" in
+            \[*\])
+                if [ "$line" = "[$section]" ]; then in_section=true; else in_section=false; fi
+                continue
+                ;;
+        esac
+        if $in_section; then
+            k="$(trim "${line%%=*}")"
+            v="$(trim "${line#*=}")"
+            if [ "$k" = "$key" ]; then printf '%s' "$v"; return; fi
+        fi
+    done < "$file"
+}
+
+get_setting() {
+    local section="$1" key="$2" v
+    v="$(get_setting_from "$USER_CONF" "$section" "$key")"
+    if [ -n "$v" ]; then printf '%s' "$v"; return; fi
+    get_setting_from "$SYS_CONF" "$section" "$key"
+}
+
+apply_solid() {
+    local color
+    color="$(get_setting "wallpaper" "fallback_color")"
+    [ -z "$color" ] && color="#0d0d0d"
+    xprop -root -remove _XROOTPMAP_ID 2>/dev/null || true
+    xsetroot -solid "$color"
+}
+
+VALID=false
+IMG="$(get_setting "wallpaper" "path")"
+if [ -n "$IMG" ] && [ -f "$IMG" ]; then
+    VALID=true
+fi
+
+if ! $VALID && [ -f "$DEFAULT" ]; then
+    IMG="$DEFAULT"
+    VALID=true
+fi
+
+if $VALID && command -v feh >/dev/null 2>&1; then
+    IMG_MODE="$(get_setting "wallpaper" "mode")"
+    [ -z "$IMG_MODE" ] && IMG_MODE="fill"
+    FEH_OPT="--bg-fill"
+    case "$IMG_MODE" in
+        center) FEH_OPT="--bg-center" ;;
+        tile)   FEH_OPT="--bg-tile" ;;
+        max)    FEH_OPT="--bg-max" ;;
+        scale)  FEH_OPT="--bg-scale" ;;
+        fill|*) FEH_OPT="--bg-fill" ;;
+    esac
+    if feh $FEH_OPT --no-fehbg "$IMG"; then
+        exit 0
+    fi
+    echo "nigor-wallpaper-init: falha ao aplicar $IMG" >&2
+fi
+
+apply_solid
+exit 0

@@ -1,0 +1,80 @@
+#!/bin/bash
+# nigor-usb-mount — monta pen drives USB na sessão live, sem udisks.
+#
+# Chamado pelo udev (regra 70-nigor-usb-mount.rules) através do serviço
+# nigor-usb-mount@.service:
+#     nigor-usb-mount add /dev/sdb1
+#     nigor-usb-mount remove /dev/sdb1
+#
+# Regras: só unidades USB (nunca discos internos), só partições com sistema
+# de ficheiros reconhecido, nada que já esteja montado, e o meio live nunca é
+# tocado. O ponto de montagem fica em /run/media/nigor/<label>; em vfat/exfat/
+# ntfs os ficheiros pertencem ao utilizador live (uid/gid 1000).
+set -u
+
+ACTION="${1:-}"
+DEV="${2:-}"
+[ -n "$ACTION" ] && [ -n "$DEV" ] || exit 2
+
+name="$(basename "$DEV")"
+log() { printf 'nigor-usb-mount: %s\n' "$*"; }
+
+if [ "$ACTION" = "remove" ]; then
+    # O nó /dev pode já ter desaparecido; procura-se pelo dispositivo no
+    # /proc/mounts e desmonta-se pelo ponto de montagem.
+    while read -r mp; do
+        [ -n "$mp" ] || continue
+        case "$mp" in
+            /run/media/nigor/*)
+                if umount -l "$mp"; then
+                    rmdir "$mp" 2>/dev/null || true
+                    log "desmontado $mp ($DEV)"
+                fi
+                ;;
+        esac
+    done < <(awk -v d="$DEV" '$1 == d { print $2 }' /proc/mounts)
+    exit 0
+fi
+
+[ "$ACTION" = "add" ] || exit 2
+[ -b "$DEV" ] || exit 0
+# Já montado (por exemplo, o próprio meio live): não duplicar.
+grep -q "^$DEV " /proc/mounts && exit 0
+
+fstype="$(blkid -s TYPE -o value "$DEV" 2>/dev/null || true)"
+case "$fstype" in
+    ""|iso9660|udf|swap|LVM2_member|crypto_LUKS) exit 0 ;;
+esac
+
+label="$(blkid -s LABEL -o value "$DEV" 2>/dev/null || true)"
+safe="$(printf '%s' "${label:-$name}" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-48)"
+case "$safe" in ''|.|..) safe="$name" ;; esac
+base="/run/media/nigor"
+target="$base/$safe"
+
+mkdir -p "$base" "$target" || exit 1
+# Não alterar donos de pontos de montagem: podem estar montados ou conter dados.
+
+# Se o nome já estiver ocupado por outro dispositivo, acrescenta o nome do nó.
+if grep -q "^[^ ]* $target " /proc/mounts && ! grep -q "^$DEV $target " /proc/mounts; then
+    target="$target-$name"
+    mkdir -p "$target"
+fi
+
+# nosuid,nodev sempre: uma pen nunca pode trazer binários setuid nem nós de
+# dispositivo que valham no sistema.
+opts="nosuid,nodev"
+case "$fstype" in
+    vfat|exfat|ntfs|ntfs3) opts="$opts,uid=1000,gid=1000,umask=022" ;;
+esac
+
+if mount -o "$opts" "$DEV" "$target" 2>/dev/null; then
+    log "montado $DEV ($fstype) em $target"
+elif mount -o "ro,$opts" "$DEV" "$target" 2>/dev/null; then
+    log "montado $DEV ($fstype) em $target (só leitura)"
+else
+    rmdir "$target" 2>/dev/null || true
+    log "falhou montar $DEV ($fstype)"
+    exit 1
+fi
+exit 0

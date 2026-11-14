@@ -1,0 +1,411 @@
+#!/bin/bash
+# nigor-theme-sync — materializa o tema claro/escuro do NigorOS para toolkits.
+#
+# Contrato r15:
+#   - o settings (FE) é o único writer de settings.conf;
+#   - este bridge LÊ [appearance] theme/accent_color e escreve apenas artefactos
+#     de toolkit em XDG_CONFIG_HOME/XDG_STATE_HOME;
+#   - NÃO exporta GTK_THEME (um valor fixo impediria a alternância por
+#     XSETTINGS nas apps herdadas);
+#   - fail-open: por omissão devolve 0 mesmo sem config/X; --strict é só para QA.
+#
+# Uso: nigor-theme-sync apply [--config F] [--dry-run] [--strict]
+#      nigor-theme-sync env
+#      nigor-theme-sync watch [segundos]
+#      nigor-theme-sync status
+#      nigor-theme-sync --selftest
+set -u
+
+SELF="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+HOME="${HOME:-/home/$(id -un 2>/dev/null || echo nigor)}"
+XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+LOCAL="${NIGOR_LOCAL:-/nigor}"
+SYS_CONF="${NIGOR_SYSTEM_CONF:-$LOCAL/etc/nigor/settings.conf}"
+USER_CONF="${NIGOR_USER_CONF:-$XDG_CONFIG_HOME/nigor/settings.conf}"
+STATE_DIR="$XDG_STATE_HOME/nigor"
+STATE_FILE="$STATE_DIR/theme.state"
+ENV_FILE="$STATE_DIR/theme.env"
+XRES_FILE="$STATE_DIR/theme.Xresources"
+LOG="$STATE_DIR/theme-sync.log"
+GTK3_INI="$XDG_CONFIG_HOME/gtk-3.0/settings.ini"
+RUNTIME="${XDG_RUNTIME_DIR:-/tmp/nigor-theme-$(id -u 2>/dev/null || echo 0)}"
+HELPER="${NIGOR_THEME_HELPER:-$LOCAL/bin/nigor-theme-xsettings}"
+PIDFILE="$RUNTIME/nigor-theme-xsettings.pid"
+WATCH_PIDFILE="$RUNTIME/nigor-theme-sync-watch.pid"
+LOCKFILE="$RUNTIME/nigor-theme-sync.lock"
+CONFIG_OVERRIDE=""
+DRY_RUN=0
+STRICT=0
+SELFTEST_TMP=""
+
+log() {
+    [ "$DRY_RUN" = 1 ] && { printf 'dry-run: %s\n' "$*"; return 0; }
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >>"$LOG" 2>/dev/null || true
+}
+
+die_or_zero() {
+    log "aviso: $*"
+    if [ "$STRICT" = 1 ]; then exit 1; fi
+    exit 0
+}
+
+conf_value() {
+    local file="$1" key="$2"
+    [ -r "$file" ] || return 0
+    awk -v want="$key" '
+        /^[ \t]*\[/ {
+            section = $0
+            sub(/^[ \t]*\[/, "", section)
+            sub(/\].*$/, "", section)
+            next
+        }
+        section == "appearance" {
+            line = $0
+            if (line ~ "^[ \t]*" want "[ \t]*=") {
+                sub(/^[^=]*=/, "", line)
+                gsub(/^[ \t]+|[ \t]+$/, "", line)
+                gsub(/^"|"$/, "", line)
+                print line
+                exit
+            }
+        }
+    ' "$file"
+}
+
+conf_files() {
+    if [ -n "$CONFIG_OVERRIDE" ]; then
+        printf '%s\n' "$CONFIG_OVERRIDE"
+    else
+        printf '%s\n' "$SYS_CONF"
+        printf '%s\n' "$USER_CONF"
+    fi
+}
+
+read_theme() {
+    local theme="" file value
+    while IFS= read -r file; do
+        value="$(conf_value "$file" theme)"
+        [ -n "$value" ] && theme="$value"
+    done < <(conf_files)
+    case "$theme" in
+        light|dark) printf '%s\n' "$theme" ;;
+        *) printf '%s\n' "dark" ;;
+    esac
+}
+
+read_accent() {
+    local accent="" file value
+    while IFS= read -r file; do
+        value="$(conf_value "$file" accent_color)"
+        [ -n "$value" ] && accent="$value"
+    done < <(conf_files)
+    if printf '%s\n' "$accent" | grep -Eq '^#[0-9A-Fa-f]{6}$'; then
+        printf '%s\n' "$accent"
+    else
+        printf '%s\n' "#722f37"
+    fi
+}
+
+write_atomic() {
+    local path="$1" tmp
+    mkdir -p "$(dirname "$path")" 2>/dev/null || return 1
+    tmp="$(mktemp "$(dirname "$path")/.nigor-theme.XXXXXX" 2>/dev/null)" || return 1
+    if ! printf '%s' "$2" >"$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    chmod 0644 "$tmp" 2>/dev/null || true
+    if ! mv -f "$tmp" "$path"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    return 0
+}
+
+merge_gtk3() {
+    local theme="$1" theme_name=Adwaita existing tmp
+    [ "$theme" = "dark" ] && theme_name=Adwaita-dark
+    mkdir -p "$(dirname "$GTK3_INI")" 2>/dev/null || return 1
+    tmp="$(mktemp "$(dirname "$GTK3_INI")/.nigor-theme.XXXXXX" 2>/dev/null)" || return 1
+    existing="$GTK3_INI"
+    [ -r "$existing" ] || existing=/dev/null
+    # get_theme_name() do GTK3 (gtksettings.c) continua a devolver a variante
+    # dark se gtk-application-prefer-dark-theme=1; essa chave não tem
+    # XSETTINGS e o settings.ini não é observado vivo. Por isso fica sempre
+    # 0 e quem manda é Net/ThemeName (Adwaita / Adwaita-dark).
+    awk -v theme_name="$theme_name" '
+        BEGIN { insec = 0; inserted = 0; seen = 0 }
+        /^[ \t]*\[/ {
+            if (insec && !inserted) {
+                print "gtk-theme-name=" theme_name
+                print "gtk-application-prefer-dark-theme=0"
+                inserted = 1
+            }
+            sec = $0
+            sub(/^[ \t]*\[/, "", sec)
+            sub(/\].*$/, "", sec)
+            insec = (sec == "Settings")
+            if (insec) seen = 1
+            print
+            next
+        }
+        {
+            if (insec && $0 ~ /^[ \t]*gtk-theme-name[ \t]*=/) next
+            if (insec && $0 ~ /^[ \t]*gtk-application-prefer-dark-theme[ \t]*=/) next
+            print
+        }
+        END {
+            if (insec && !inserted) {
+                print "gtk-theme-name=" theme_name
+                print "gtk-application-prefer-dark-theme=0"
+                inserted = 1
+            }
+            if (!seen) {
+                print "[Settings]"
+                print "gtk-theme-name=" theme_name
+                print "gtk-application-prefer-dark-theme=0"
+            }
+        }
+    ' "$existing" >"$tmp" || { rm -f "$tmp"; return 1; }
+    chmod 0644 "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$GTK3_INI"
+}
+
+xresources_content() {
+    local theme="$1" accent="$2" bg fg
+    if [ "$theme" = "light" ]; then
+        bg="#ffffff"; fg="#0e1016"
+    else
+        bg="#141014"; fg="#f5f0f2"
+    fi
+    cat <<EOF
+! NigorOS — gerado por nigor-theme-sync; não editar à mão.
+XTerm*background: $bg
+XTerm*foreground: $fg
+XTerm*cursorColor: $accent
+XTerm*highlightColor: $([ "$theme" = light ] && printf '#e6eaf0' || printf '#39232e')
+XTerm*highlightTextColor: $fg
+EOF
+}
+
+theme_env_content() {
+    local theme="$1" accent="$2"
+    printf 'NIGOR_THEME=%s\n' "$theme"
+    printf 'NIGOR_ACCENT=%s\n' "$accent"
+    printf 'XENVIRONMENT=%q\n' "$XRES_FILE"
+}
+
+print_env() {
+    local theme accent
+    theme="$(read_theme)"
+    accent="$(read_accent)"
+    printf 'export NIGOR_THEME=%q\n' "$theme"
+    printf 'export NIGOR_ACCENT=%q\n' "$accent"
+    printf 'export XENVIRONMENT=%q\n' "$XRES_FILE"
+}
+
+pid_alive() {
+    local pid="$1"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+start_helper() {
+    local pid=""
+    [ "$DRY_RUN" = 1 ] && { printf 'dry-run: arrancar/atualizar %s\n' "$HELPER"; return 0; }
+    [ -n "${DISPLAY:-}" ] || return 0
+    [ -x "$HELPER" ] || { log "helper XSETTINGS ausente: $HELPER"; return 0; }
+    mkdir -p "$RUNTIME" 2>/dev/null || return 1
+    chmod 0700 "$RUNTIME" 2>/dev/null || true
+    if [ -r "$PIDFILE" ]; then
+        pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+        if pid_alive "$pid"; then
+            kill -USR1 "$pid" 2>/dev/null || true
+            return 0
+        fi
+        rm -f "$PIDFILE" 2>/dev/null || true
+    fi
+    # O apply segura flock no fd 9. O helper é um daemon: não pode herdar
+    # esse fd, senão o próximo apply falha flock -n, sai 0 e não aplica
+    # (reproduzido em bridge-lock-v1). 9>&- fecha-o só no filho.
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$HELPER" --state "$STATE_FILE" 9>&- >>"$LOG" 2>&1 </dev/null &
+    else
+        nohup "$HELPER" --state "$STATE_FILE" 9>&- >>"$LOG" 2>&1 </dev/null &
+    fi
+    pid=$!
+    printf '%s\n' "$pid" >"$PIDFILE" 2>/dev/null || true
+    log "helper XSETTINGS iniciado pid=$pid"
+}
+
+apply_theme() {
+    local theme accent
+    theme="$(read_theme)"
+    accent="$(read_accent)"
+
+    if [ "$DRY_RUN" = 1 ]; then
+        printf 'dry-run: tema=%s accent=%s\n' "$theme" "$accent"
+        printf 'dry-run: %s\n' "$GTK3_INI"
+        printf 'dry-run: %s\n' "$ENV_FILE"
+        printf 'dry-run: %s\n' "$XRES_FILE"
+        return 0
+    fi
+
+    mkdir -p "$STATE_DIR" 2>/dev/null || die_or_zero "sem STATE_DIR"
+    chmod 0700 "$STATE_DIR" 2>/dev/null || true
+
+    # Serializa applies concorrentes (settings + watch); se outro está a
+    # aplicar, este pode sair sem erro — o resultado é o mesmo ficheiro.
+    if command -v flock >/dev/null 2>&1 && mkdir -p "$RUNTIME" 2>/dev/null; then
+        exec 9>"$LOCKFILE" 2>/dev/null || true
+        if [ -e /proc/self/fd/9 ]; then
+            flock -n 9 2>/dev/null || return 0
+        fi
+    fi
+
+    merge_gtk3 "$theme" || die_or_zero "falha ao escrever $GTK3_INI"
+    write_atomic "$XRES_FILE" "$(xresources_content "$theme" "$accent")"$'\n' ||
+        die_or_zero "falha ao escrever $XRES_FILE"
+    write_atomic "$STATE_FILE" "theme=$theme"$'\n'"accent=$accent"$'\n' ||
+        die_or_zero "falha ao escrever $STATE_FILE"
+    write_atomic "$ENV_FILE" "$(theme_env_content "$theme" "$accent")"$'\n' ||
+        die_or_zero "falha ao escrever $ENV_FILE"
+    log "tema=$theme accent=$accent gtk3=$([ "$theme" = dark ] && echo Adwaita-dark || echo Adwaita) prefer_dark=0"
+    start_helper || log "helper XSETTINGS não arrancou"
+    return 0
+}
+
+status() {
+    local theme accent pid=""
+    theme="$(read_theme)"
+    accent="$(read_accent)"
+    printf 'theme=%s\n' "$theme"
+    printf 'accent=%s\n' "$accent"
+    printf 'config_system=%s\n' "$SYS_CONF"
+    printf 'config_user=%s\n' "$USER_CONF"
+    printf 'gtk3=%s\n' "$GTK3_INI"
+    printf 'env=%s\n' "$ENV_FILE"
+    printf 'xresources=%s\n' "$XRES_FILE"
+    [ -r "$PIDFILE" ] && pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+    if pid_alive "$pid"; then printf 'xsettings_pid=%s\n' "$pid"; else printf 'xsettings_pid=none\n'; fi
+}
+
+watch() {
+    local interval="${1:-2}" prev="" cur
+    case "$interval" in ''|*[!0-9]*) interval=2 ;; esac
+    [ "$interval" -lt 1 ] && interval=2
+    mkdir -p "$RUNTIME" 2>/dev/null || exit 0
+    if [ -r "$WATCH_PIDFILE" ]; then
+        local old
+        old="$(cat "$WATCH_PIDFILE" 2>/dev/null || true)"
+        if pid_alive "$old"; then
+            log "watch já ativo pid=$old"
+            exit 0
+        fi
+    fi
+    printf '%s\n' "$$" >"$WATCH_PIDFILE" 2>/dev/null || true
+    trap 'rm -f "$WATCH_PIDFILE" 2>/dev/null; exit 0' TERM INT
+    apply_theme
+    prev="$( { cat "$SYS_CONF" 2>/dev/null; cat "$USER_CONF" 2>/dev/null; } | sha256sum 2>/dev/null)"
+    while :; do
+        sleep "$interval"
+        cur="$( { cat "$SYS_CONF" 2>/dev/null; cat "$USER_CONF" 2>/dev/null; } | sha256sum 2>/dev/null)"
+        if [ "$cur" != "$prev" ]; then
+            apply_theme
+            prev="$cur"
+        fi
+    done
+}
+
+selftest() {
+    local tmp failures=0
+    tmp="$(mktemp -d 2>/dev/null)" || { echo "FAIL mktemp"; return 1; }
+    SELFTEST_TMP="$tmp"
+    trap 'rm -rf "${SELFTEST_TMP:-}"' EXIT
+    mkdir -p "$tmp/home" "$tmp/config" "$tmp/state" "$tmp/local" "$tmp/bin" "$tmp/runtime"
+    printf '[appearance]\ntheme=light\naccent_color=#123456\n' >"$tmp/user.conf"
+    mkdir -p "$tmp/config/gtk-3.0"
+    printf '[Settings]\nminha_chave=manter\n' >"$tmp/config/gtk-3.0/settings.ini"
+
+    HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state" \
+        XDG_RUNTIME_DIR="$tmp/runtime" NIGOR_LOCAL="$tmp/local" \
+        NIGOR_THEME_HELPER="$tmp/bin/nao-existe" \
+        DISPLAY= "$SELF" apply --config "$tmp/user.conf" >/dev/null 2>&1 || failures=$((failures + 1))
+    [ -f "$tmp/config/gtk-3.0/settings.ini" ] || failures=$((failures + 1))
+    grep -q '^gtk-theme-name=Adwaita$' "$tmp/config/gtk-3.0/settings.ini" ||
+        { echo "FAIL gtk theme"; failures=$((failures + 1)); }
+    grep -q '^gtk-application-prefer-dark-theme=0$' "$tmp/config/gtk-3.0/settings.ini" ||
+        { echo "FAIL prefer-dark light"; failures=$((failures + 1)); }
+    grep -q '^minha_chave=manter$' "$tmp/config/gtk-3.0/settings.ini" ||
+        { echo "FAIL chave preservada"; failures=$((failures + 1)); }
+    grep -q '^NIGOR_THEME=light$' "$tmp/state/nigor/theme.env" ||
+        { echo "FAIL env theme"; failures=$((failures + 1)); }
+    grep -q 'GTK_THEME' "$tmp/state/nigor/theme.env" &&
+        { echo "FAIL GTK_THEME proibido"; failures=$((failures + 1)); }
+    grep -q '^XTerm\*background: #ffffff$' "$tmp/state/nigor/theme.Xresources" ||
+        { echo "FAIL xresources light"; failures=$((failures + 1)); }
+    env -u DISPLAY HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" \
+        XDG_STATE_HOME="$tmp/state" XDG_RUNTIME_DIR="$tmp/runtime" \
+        NIGOR_LOCAL="$tmp/local" NIGOR_THEME_HELPER="$tmp/bin/nao-existe" \
+        "$SELF" env --config "$tmp/user.conf" 2>/dev/null | grep -q '^export NIGOR_THEME=light$' ||
+        { echo "FAIL env output"; failures=$((failures + 1)); }
+
+    printf '[appearance]\ntheme=dark\n' >"$tmp/user.conf"
+    HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state" \
+        XDG_RUNTIME_DIR="$tmp/runtime" NIGOR_LOCAL="$tmp/local" \
+        NIGOR_THEME_HELPER="$tmp/bin/nao-existe" \
+        DISPLAY= "$SELF" apply --config "$tmp/user.conf" >/dev/null 2>&1
+    grep -q '^gtk-theme-name=Adwaita-dark$' "$tmp/config/gtk-3.0/settings.ini" ||
+        { echo "FAIL gtk theme dark"; failures=$((failures + 1)); }
+    grep -q '^gtk-application-prefer-dark-theme=0$' "$tmp/config/gtk-3.0/settings.ini" ||
+        { echo "FAIL prefer-dark dark neutralizado"; failures=$((failures + 1)); }
+    grep -q '^XTerm\*background: #141014$' "$tmp/state/nigor/theme.Xresources" ||
+        { echo "FAIL xresources dark"; failures=$((failures + 1)); }
+
+    printf '[appearance]\ntheme=azul\n' >"$tmp/user.conf"
+    HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state" \
+        XDG_RUNTIME_DIR="$tmp/runtime" NIGOR_LOCAL="$tmp/local" \
+        NIGOR_THEME_HELPER="$tmp/bin/nao-existe" \
+        DISPLAY= "$SELF" apply --config "$tmp/user.conf" >/dev/null 2>&1
+    grep -q '^NIGOR_THEME=dark$' "$tmp/state/nigor/theme.env" ||
+        { echo "FAIL tema invalido nao caiu em dark"; failures=$((failures + 1)); }
+
+    rm -rf "$tmp"
+    SELFTEST_TMP=""
+    trap - EXIT
+    if [ "$failures" -eq 0 ]; then echo "SUMMARY 12 PASS 0 FAIL"; return 0; fi
+    echo "SUMMARY $((12 - failures)) PASS $failures FAIL"
+    return 1
+}
+
+main() {
+    local command="" arg
+    if [ $# -eq 0 ]; then command=apply; fi
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            apply|env|watch|status) command="$1" ;;
+            --config) shift; [ $# -gt 0 ] || { echo "falta --config" >&2; exit 2; }; CONFIG_OVERRIDE="$1" ;;
+            --dry-run) DRY_RUN=1 ;;
+            --strict) STRICT=1 ;;
+            --selftest) command=selftest ;;
+            -h|--help)
+                sed -n '2,20p' "$SELF"; exit 0 ;;
+            *) if [ "$command" = watch ] && printf '%s' "$1" | grep -Eq '^[0-9]+$'; then arg="$1"; else
+                   echo "argumento inválido: $1" >&2; exit 2
+               fi ;;
+        esac
+        shift
+    done
+
+    case "$command" in
+        apply) apply_theme ;;
+        env) print_env ;;
+        status) status ;;
+        watch) watch "$arg" ;;
+        selftest) selftest ;;
+        *) echo "uso: $SELF apply|env|watch|status|--selftest" >&2; exit 2 ;;
+    esac
+}
+
+main "$@"

@@ -1,0 +1,169 @@
+#!/bin/bash
+# nigor-wallpaper — aplica um fundo personalizado no NigorOS
+# Uso: nigor-wallpaper /caminho/para/imagem.jpg
+#
+# Config em camadas:
+#   sistema : $NIGOR_LOCAL/etc/nigor/settings.conf | /nigor/etc/nigor/settings.conf
+#   user    : $NIGOR_USER_CONF | $XDG_CONFIG_HOME/nigor/settings.conf
+#             | $HOME/.config/nigor/settings.conf          (tem prioridade)
+# Grava sempre no ficheiro do utilizador (não precisa de sudo).
+
+if [ -n "$NIGOR_LOCAL" ]; then
+    BIN_DIR="$NIGOR_LOCAL/bin"
+    SYS_CONF="$NIGOR_LOCAL/etc/nigor/settings.conf"
+    USER_CONF="${NIGOR_USER_CONF:-$NIGOR_LOCAL/etc/nigor/user-settings.conf}"
+else
+    BIN_DIR="/nigor/bin"
+    SYS_CONF="/nigor/etc/nigor/settings.conf"
+    USER_CONF="${NIGOR_USER_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/nigor/settings.conf}"
+fi
+
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+get_setting_from() {
+    local file="$1" section="$2" key="$3"
+    [ -f "$file" ] || return
+    local in_section=false line k v
+    while IFS= read -r line; do
+        line="$(trim "$line")"
+        [ -z "$line" ] && continue
+        case "$line" in \#*) continue ;; esac
+        case "$line" in
+            \[*\])
+                if [ "$line" = "[$section]" ]; then in_section=true; else in_section=false; fi
+                continue
+                ;;
+        esac
+        if $in_section; then
+            k="$(trim "${line%%=*}")"
+            v="$(trim "${line#*=}")"
+            if [ "$k" = "$key" ]; then printf '%s' "$v"; return; fi
+        fi
+    done < "$file"
+}
+
+# A camada do utilizador sobrepõe-se à do sistema.
+get_setting() {
+    local section="$1" key="$2" v
+    v="$(get_setting_from "$USER_CONF" "$section" "$key")"
+    if [ -n "$v" ]; then printf '%s' "$v"; return; fi
+    get_setting_from "$SYS_CONF" "$section" "$key"
+}
+
+# Grava no ficheiro do utilizador, semeando-o a partir do sistema na 1ª vez.
+set_setting() {
+    local section="$1" key="$2" value="$3"
+    mkdir -p "$(dirname "$USER_CONF")" 2>/dev/null || return 1
+    if [ ! -f "$USER_CONF" ]; then
+        if [ -f "$SYS_CONF" ]; then cp "$SYS_CONF" "$USER_CONF"; else : > "$USER_CONF"; fi
+    fi
+
+    local tmp found=false in_section=false section_found=false
+    local raw line k sec_name
+    tmp="$(mktemp)" || return 1
+
+    while IFS= read -r raw || [ -n "$raw" ]; do
+        line="$(trim "$raw")"
+        case "$line" in
+            \[*\])
+                in_section=false
+                sec_name="${line:1:${#line}-2}"
+                if [ "$sec_name" = "$section" ]; then in_section=true; section_found=true; fi
+                ;;
+        esac
+        if $in_section && ! $found; then
+            k="$(trim "${line%%=*}")"
+            if [ "$k" = "$key" ]; then
+                printf '%s=%s\n' "$key" "$value" >> "$tmp"
+                found=true
+                continue
+            fi
+        fi
+        printf '%s\n' "$raw" >> "$tmp"
+    done < "$USER_CONF"
+
+    if ! $found; then
+        $section_found || printf '[%s]\n' "$section" >> "$tmp"
+        printf '%s=%s\n' "$key" "$value" >> "$tmp"
+    fi
+
+    mv "$tmp" "$USER_CONF"
+}
+
+feh_option_for_mode() {
+    case "$1" in
+        center) echo "--bg-center" ;;
+        tile)   echo "--bg-tile" ;;
+        max)    echo "--bg-max" ;;
+        scale)  echo "--bg-scale" ;;
+        fill|*) echo "--bg-fill" ;;
+    esac
+}
+
+apply_solid() {
+    local color
+    color="$(get_setting "wallpaper" "fallback_color")"
+    [ -z "$color" ] && color="#0d0d0d"
+    xprop -root -remove _XROOTPMAP_ID 2>/dev/null || true
+    xsetroot -solid "$color"
+}
+
+apply_image() {
+    local img="$1"
+    local mode opt
+    if ! command -v feh >/dev/null 2>&1; then
+        echo "nigor-wallpaper: feh não está instalado (pacman -S feh)" >&2
+        return 1
+    fi
+    mode="$(get_setting "wallpaper" "mode")"
+    [ -z "$mode" ] && mode="fill"
+    opt="$(feh_option_for_mode "$mode")"
+    feh $opt --no-fehbg "$img"
+}
+
+# Canal de resultado opcional (usado pelas Definições, que não conseguem ler a
+# saída do picker): sucesso = caminho aplicado; falha = linha começada por '!'.
+report_result() {
+    [ -n "${NIGOR_WALLPAPER_RESULT:-}" ] || return 0
+    printf '%s\n' "$1" > "$NIGOR_WALLPAPER_RESULT" 2>/dev/null || true
+}
+
+if [ $# -lt 1 ]; then
+    echo "Uso: nigor-wallpaper /caminho/para/imagem.jpg" >&2
+    echo "Sem imagem, a reaplicar o fundo guardado (ou cor sólida)." >&2
+    exec "$BIN_DIR/nigor-wallpaper-init"
+fi
+
+IMG="$1"
+
+# Uma tentativa falhada NÃO pode apagar o fundo que já está no ecrã: nada de
+# apply_solid aqui — o pixmap actual mantém-se e só o erro é reportado.
+if [ ! -f "$IMG" ]; then
+    echo "nigor-wallpaper: ficheiro não encontrado: $IMG (fundo anterior mantido)" >&2
+    report_result "!ficheiro não encontrado: $IMG"
+    exit 1
+fi
+
+ABS="$(readlink -f "$IMG" 2>/dev/null || realpath "$IMG" 2>/dev/null || echo "$IMG")"
+
+# Aplicar PRIMEIRO; só depois de o feh confirmar a imagem é que a escolha é
+# gravada (nunca anunciar sucesso antes de a alteração estar no ecrã).
+if apply_image "$ABS"; then
+    if set_setting "wallpaper" "path" "$ABS"; then
+        report_result "$ABS"
+        echo "nigor-wallpaper: fundo aplicado e guardado em $USER_CONF: $ABS"
+        exit 0
+    fi
+    echo "nigor-wallpaper: fundo aplicado mas a configuração não foi gravada: $USER_CONF" >&2
+    report_result "!fundo aplicado mas a configuração não foi gravada: $USER_CONF"
+    exit 1
+fi
+
+echo "nigor-wallpaper: falha ao aplicar $ABS (fundo anterior mantido)" >&2
+report_result "!falha ao aplicar $ABS"
+exit 1

@@ -1,0 +1,68 @@
+#!/bin/bash
+# nigor-login-intro — animação oficial do NigorOS no início de cada sessão gráfica.
+#
+# Chamado pelo ~/.xinitrc antes do nigor-session-start, portanto corre tanto no
+# login automático (tty1) como num login manual com startx. Nunca falha de forma
+# fatal: qualquer erro, recurso ausente ou display indisponível devolve 0 e a
+# sessão arranca normalmente.
+#
+# Reprodutor: nigor-intro-player (X11 + Xrandr + libjpeg), sem browser, sem GPU
+# e sem rede. Os frames vêm do vídeo oficial (ver /nigor/share/intro). A partir
+# da r15 o reprodutor adapta-se ao monitor XRandR realmente usado, preservando
+# a proporção oficial 1280x800 com letterbox.
+#
+# Overrides apenas para ensaio privado (nunca definidos na sessão live):
+#   NIGOR_INTRO_DIR, NIGOR_INTRO_FRAMES, NIGOR_INTRO_PLAYER,
+#   NIGOR_INTRO_LOG, NIGOR_INTRO_LOCK, NIGOR_INTRO_SESSION
+set -uo pipefail
+
+INTRO_DIR="${NIGOR_INTRO_DIR:-/nigor/share/intro}"
+FRAMES="${NIGOR_INTRO_FRAMES:-$INTRO_DIR/frames}"
+PLAYER="${NIGOR_INTRO_PLAYER:-/nigor/bin/nigor-intro-player}"
+LOG="${NIGOR_INTRO_LOG:-/tmp/nigor-login-intro.log}"
+LOCK="${NIGOR_INTRO_LOCK:-/tmp/nigor-login-intro.lock}"
+MAX_SECONDS=8          # limite rígido: o desktop nunca espera mais do que isto
+
+log() { printf '== %s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null || true; }
+
+[ -n "${DISPLAY:-}" ] || exit 0
+[ -x "$PLAYER" ] || { log "player ausente — animação ignorada"; exit 0; }
+[ -r "$FRAMES/f-001.jpg" ] || { log "frames ausentes em $FRAMES — animação ignorada"; exit 0; }
+
+# Uma única animação por sessão gráfica. O flock evita chamadas concorrentes;
+# o token (inode+mtime do socket X, que muda quando o servidor X reinicia) evita
+# repetir a animação numa chamada posterior da MESMA sessão. Sem socket local
+# (DISPLAY remoto), mantém-se o comportamento antigo: o call-site chama uma vez.
+SESSION_KEY="${NIGOR_INTRO_SESSION:-}"
+if [ -z "$SESSION_KEY" ] && [ "${DISPLAY#*:}" != "$DISPLAY" ]; then
+    disp="${DISPLAY#*:}"; disp="${disp%%.*}"
+    sock="/tmp/.X11-unix/X$disp"
+    [ -S "$sock" ] && SESSION_KEY="$(stat -c '%i-%Y' "$sock" 2>/dev/null || true)"
+fi
+TOKEN="$LOCK.session"
+
+exec 9>"$LOCK" 2>/dev/null || { log "lock indisponível — animação ignorada"; exit 0; }
+flock -n 9 2>/dev/null || exit 0
+if [ -n "$SESSION_KEY" ]; then
+    if [ -r "$TOKEN" ] && [ "$(cat "$TOKEN" 2>/dev/null)" = "$SESSION_KEY" ]; then
+        exit 0
+    fi
+    printf '%s\n' "$SESSION_KEY" >"$TOKEN" 2>/dev/null || true
+fi
+
+log "intro start display=$DISPLAY frames=$(ls "$FRAMES" 2>/dev/null | wc -l)"
+
+"$PLAYER" --frames "$FRAMES" --fps 24 --color '#15131c' 9>&- 2>>"$LOG" &
+pid=$!
+
+# Rede de segurança: se o reprodutor ficar preso, é terminado e a sessão segue.
+( sleep "$MAX_SECONDS"; kill -TERM "$pid" 2>/dev/null && log "limite de ${MAX_SECONDS}s atingido" ) 9>&- &
+watchdog=$!
+
+wait "$pid" 2>/dev/null
+rc=$?
+kill "$watchdog" 2>/dev/null || true
+wait "$watchdog" 2>/dev/null || true
+
+log "intro end rc=$rc"
+exit 0

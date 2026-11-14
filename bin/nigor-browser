@@ -1,0 +1,73 @@
+#!/bin/bash
+# nigor-browser — Chromium launcher for NigorOS.
+# O perfil e guardado na home persistente do utilizador; o sandbox permanece ativo.
+# O log nao inclui URLs/argumentos para evitar guardar dados potencialmente privados.
+BROWSER_STARTUP_LOG="${NIGOR_BROWSER_STARTUP_LOG:-${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/nigor/browser-startup.log}"
+(umask 077; mkdir -p "${BROWSER_STARTUP_LOG%/*}" 2>/dev/null) || \
+    BROWSER_STARTUP_LOG="/tmp/nigor-browser-startup-$(id -u).log"
+
+browser_startup_log() {
+    printf '%s launcher_pid=%s %s\n' \
+        "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$$" "$*" \
+        >> "$BROWSER_STARTUP_LOG" 2>/dev/null || true
+}
+
+browser_parent_chain() {
+    local pid="$PPID" parent comm chain='' depth=0
+    while [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 && depth < 8 )); do
+        comm="$(tr '\n\t' '  ' < "/proc/$pid/comm" 2>/dev/null)"
+        [[ -n "$comm" ]] || comm='unknown'
+        chain+="${chain:+<-}${pid}:${comm}"
+        parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+        [[ "$parent" =~ ^[0-9]+$ ]] || break
+        pid="$parent"
+        ((depth += 1))
+    done
+    printf '%s' "${chain:-unavailable}"
+}
+
+browser_startup_log "event=launcher_invoked ppid=$PPID uid=$EUID parent_chain=$(browser_parent_chain)"
+
+if (( EUID == 0 )); then
+    browser_startup_log "event=refused reason=root"
+    printf 'nigor-browser: execute como utilizador normal; o Chromium nao deve correr como root.\n' >&2
+    exit 1
+fi
+
+if ! command -v chromium >/dev/null 2>&1; then
+    browser_startup_log "event=failed reason=chromium_not_found"
+    printf 'nigor-browser: Chromium nao esta instalado ou nao esta no PATH.\n' >&2
+    exit 127
+fi
+
+NIGOR_HOME="${NIGOR_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/nigor}"
+USER_DATA_DIR="${NIGOR_CHROMIUM_PROFILE:-$NIGOR_HOME/chromium-profile}"
+# Homepage: camada do utilizador tem prioridade sobre a de sistema
+# (mesma convencao do settings.conf).
+USER_HOME_PAGE="${NIGOR_USER_HOME_PAGE:-${XDG_CONFIG_HOME:-$HOME/.config}/nigor/home.html}"
+if [ -r "$USER_HOME_PAGE" ]; then
+    HOME_PAGE="file://$USER_HOME_PAGE"
+else
+    HOME_PAGE="file:///nigor/etc/nigor/home.html"
+fi
+
+if ! mkdir -p "$USER_DATA_DIR" || [ ! -w "$USER_DATA_DIR" ]; then
+    browser_startup_log "event=failed reason=profile_not_writable"
+    printf 'nigor-browser: nao foi possivel escrever no perfil %s.\n' "$USER_DATA_DIR" >&2
+    exit 1
+fi
+[ "$#" -eq 0 ] && set -- "$HOME_PAGE"
+
+chromium_args=(
+    --no-default-browser-check
+    --no-first-run
+    --user-data-dir="$USER_DATA_DIR"
+)
+
+# Opcao de compatibilidade para VMs com problemas de aceleracao grafica.
+if [ "${NIGOR_CHROMIUM_DISABLE_GPU:-0}" = 1 ]; then
+    chromium_args+=(--disable-gpu)
+fi
+
+browser_startup_log "event=exec_chromium command=$(command -v chromium) profile=$USER_DATA_DIR"
+exec chromium "${chromium_args[@]}" "$@"

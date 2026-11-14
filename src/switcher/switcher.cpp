@@ -1,0 +1,455 @@
+#include "../ui/display_geometry.h"
+#include "../ui/appearance.h"
+// nigor-switcher — Alt+Tab com pré-visualização das janelas (modelo Windows 11).
+// Lançado pelo nigor-hotkeys em cada Alt+Tab; vive enquanto Alt estiver premido:
+// Tab/Shift+Tab ou setas mudam a seleção, largar Alt ativa, Esc cancela, clique
+// escolhe. Um toque rápido (Alt já solto ao arrancar) troca logo para a janela
+// anterior. --dump FICHEIRO.ppm desenha para ficheiro sem mapear nem agarrar o
+// teclado (verificação visual); --selftest testa a lógica pura.
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
+#include <X11/extensions/Xrender.h>
+#include <X11/extensions/shape.h>
+#include "ember.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+namespace {
+
+// ---------- lógica pura ----------
+// Os títulos chegam em UTF-8 e a fonte é Latin-1: converte o que cabe.
+std::string latin1(const std::string& utf8) {
+    std::string out;
+    for (size_t i = 0; i < utf8.size(); ++i) {
+        const unsigned char c = utf8[i];
+        if (c < 0x80) { out += (char)c; continue; }
+        size_t extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+        if (extra == 1 && i + 1 < utf8.size() && (c & 0x1C) == 0)
+            out += (char)(((c & 0x03) << 6) | (utf8[i + 1] & 0x3F));
+        else
+            out += '?';
+        i += std::min(extra, utf8.size() - 1 - i);
+    }
+    return out;
+}
+
+struct Card { int x = 0, y = 0, w = 0; };
+struct Layout { int width = 0, height = 0; std::vector<Card> cards; };
+constexpr int kPad = 16, kGap = 10, kInner = 8, kHeader = 28;
+
+// Cartões em linhas centradas; `widths` são as larguras das miniaturas.
+Layout layoutCards(const std::vector<int>& widths, int thumbH, int maxWidth) {
+    Layout l;
+    const int cardH = kHeader + thumbH + 2 * kInner;
+    std::vector<std::pair<size_t, int>> rows;  // (primeiro índice, largura da linha)
+    int x = 0;
+    for (size_t i = 0; i < widths.size(); ++i) {
+        const int cw = widths[i] + 2 * kInner;
+        if (rows.empty() || x + kGap + cw > maxWidth - 2 * kPad) { rows.push_back({i, 0}); x = 0; }
+        else x += kGap;
+        l.cards.push_back({x, (int)(rows.size() - 1) * (cardH + kGap), cw});
+        x += cw;
+        rows.back().second = x;
+    }
+    for (auto& r : rows) l.width = std::max(l.width, r.second);
+    for (size_t r = 0; r < rows.size(); ++r) {
+        const size_t end = r + 1 < rows.size() ? rows[r + 1].first : widths.size();
+        for (size_t i = rows[r].first; i < end; ++i) {
+            l.cards[i].x += kPad + (l.width - rows[r].second) / 2;
+            l.cards[i].y += kPad;
+        }
+    }
+    l.width += 2 * kPad;
+    l.height = (int)rows.size() * (cardH + kGap) - kGap + 2 * kPad;
+    return l;
+}
+
+// ---------- X ----------
+struct Item {
+    Window client = 0, frame = 0;
+    bool minimized = false;
+    int stack = 0, w = 1, h = 1;
+    std::string title;
+    Visual* visual = nullptr;
+    std::vector<unsigned long> icon;  // _NET_WM_ICON escolhido: w, h, píxeis ARGB
+};
+
+Display* dpy = nullptr;
+Window root = 0;
+int scr = 0;
+std::vector<Item> items;
+Layout lay;
+int thumbH = 160, sel = 0;
+XFontStruct* font = nullptr;
+unsigned long cPanel, cCard, cCardSel, cRing, cText, cMuted, cThumbBg;
+
+int ignoreErrors(Display*, XErrorEvent*) { return 0; }  // janelas podem fechar a meio
+
+std::vector<unsigned long> property(Window w, const char* name, Atom type, long maxLongs) {
+    Atom got; int fmt; unsigned long n = 0, after; unsigned char* p = nullptr;
+    std::vector<unsigned long> out;
+    if (XGetWindowProperty(dpy, w, XInternAtom(dpy, name, False), 0, maxLongs, False, type,
+                           &got, &fmt, &n, &after, &p) == Success && p && fmt == 32)
+        out.assign((unsigned long*)p, (unsigned long*)p + n);
+    if (p) XFree(p);
+    return out;
+}
+
+std::string titleOf(Window c) {
+    Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+    std::string t;
+    if (XGetWindowProperty(dpy, c, XInternAtom(dpy, "_NET_WM_NAME", False), 0, 256, False,
+                           XInternAtom(dpy, "UTF8_STRING", False), &got, &fmt, &n, &after,
+                           &p) == Success && p)
+        t = latin1((char*)p);
+    if (p) XFree(p);
+    char* name = nullptr;
+    if (t.empty() && XFetchName(dpy, c, &name) && name) { t = name; XFree(name); }
+    return t.empty() ? "janela" : t;
+}
+
+// Ícone mais pequeno com pelo menos `want` px de lado (ou o maior que houver).
+std::vector<unsigned long> pickIcon(const std::vector<unsigned long>& data, unsigned long want) {
+    size_t best = data.size();
+    for (size_t i = 0; i + 2 <= data.size();) {
+        const unsigned long w = data[i], h = data[i + 1];
+        if (!w || !h || w > 1024 || h > 1024 || i + 2 + w * h > data.size()) break;
+        if (best == data.size() ||
+            (data[best] < want ? w > data[best] : (w >= want && w < data[best])))
+            best = i;
+        i += 2 + w * h;
+    }
+    if (best == data.size()) return {};
+    return {data.begin() + (long)best, data.begin() + (long)(best + 2 + data[best] * data[best + 1])};
+}
+
+void collect() {
+    Window r, parent, *kids = nullptr; unsigned nk = 0;
+    std::vector<Window> stacking;
+    if (XQueryTree(dpy, root, &r, &parent, &kids, &nk)) {
+        stacking.assign(kids, kids + nk);
+        if (kids) XFree(kids);
+    }
+    for (unsigned long c : property(root, "_NET_CLIENT_LIST", XA_WINDOW, 1024)) {
+        Item it;
+        it.client = it.frame = c;
+        kids = nullptr;
+        if (XQueryTree(dpy, c, &r, &parent, &kids, &nk)) {
+            if (kids) XFree(kids);
+            if (parent && parent != root) it.frame = parent;
+        }
+        XWindowAttributes wa{};
+        if (!XGetWindowAttributes(dpy, it.frame, &wa)) continue;
+        it.minimized = wa.map_state != IsViewable;
+        it.w = std::max(1, wa.width); it.h = std::max(1, wa.height);
+        it.visual = wa.visual;
+        it.stack = (int)(std::find(stacking.begin(), stacking.end(), it.frame) - stacking.begin());
+        it.title = titleOf(c);
+        it.icon = pickIcon(property(c, "_NET_WM_ICON", XA_CARDINAL, 1 << 20), 48);
+        items.push_back(it);
+    }
+    // O WM levanta a janela que recebe foco: a pilha é a ordem de uso recente.
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        if (a.minimized != b.minimized) return !a.minimized;
+        return a.stack > b.stack;
+    });
+}
+
+Picture scaled(Picture p, double srcW, double srcH, int dstW, int dstH) {
+    XTransform t = {{{XDoubleToFixed(srcW / dstW), 0, 0},
+                     {0, XDoubleToFixed(srcH / dstH), 0},
+                     {0, 0, XDoubleToFixed(1)}}};
+    XRenderSetPictureTransform(dpy, p, &t);
+    XRenderSetPictureFilter(dpy, p, FilterBilinear, nullptr, 0);
+    return p;
+}
+
+void drawIcon(Picture dst, const Item& it, int x, int y, int size, Drawable d, GC gc) {
+    if (it.icon.size() < 3) {
+        if (size <= 20) ember::icon(dpy, d, gc, 6, x, y, cMuted);
+        return;
+    }
+    const int w = (int)it.icon[0], h = (int)it.icon[1];
+    std::vector<uint32_t> px((size_t)w * h);
+    for (size_t i = 0; i < px.size(); ++i) {  // XRender quer alfa pré-multiplicado
+        const uint32_t v = (uint32_t)it.icon[i + 2], a = v >> 24;
+        px[i] = (a << 24) | ((((v >> 16) & 255) * a / 255) << 16) |
+                ((((v >> 8) & 255) * a / 255) << 8) | ((v & 255) * a / 255);
+    }
+    Pixmap pm = XCreatePixmap(dpy, root, w, h, 32);
+    GC g32 = XCreateGC(dpy, pm, 0, nullptr);
+    XImage* img = XCreateImage(dpy, DefaultVisual(dpy, scr), 32, ZPixmap, 0,
+                               (char*)px.data(), w, h, 32, 0);
+    if (img) {
+        XPutImage(dpy, pm, g32, img, 0, 0, 0, 0, w, h);
+        img->data = nullptr;
+        XDestroyImage(img);
+        Picture src = XRenderCreatePicture(
+            dpy, pm, XRenderFindStandardFormat(dpy, PictStandardARGB32), 0, nullptr);
+        XRenderComposite(dpy, PictOpOver, scaled(src, w, h, size, size), None, dst, 0, 0, 0, 0,
+                         x, y, size, size);
+        XRenderFreePicture(dpy, src);
+    }
+    XFreeGC(dpy, g32);
+    XFreePixmap(dpy, pm);
+}
+
+void draw(Drawable d) {
+    GC gc = XCreateGC(dpy, d, 0, nullptr);
+    if (font) XSetFont(dpy, gc, font->fid);
+    Picture dst = XRenderCreatePicture(
+        dpy, d, XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr)), 0, nullptr);
+    XSetForeground(dpy, gc, cPanel);
+    XFillRectangle(dpy, d, gc, 0, 0, lay.width, lay.height);
+    const int cardH = kHeader + thumbH + 2 * kInner;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const Item& it = items[i];
+        const Card& c = lay.cards[i];
+        const bool on = (int)i == sel;
+        if (on) ember::rounded(dpy, d, gc, c.x - 3, c.y - 3, c.w + 6, cardH + 6, 11, cRing);
+        ember::rounded(dpy, d, gc, c.x, c.y, c.w, cardH, 8, on ? cCardSel : cCard);
+        // cabeçalho: ícone + título truncado
+        drawIcon(dst, it, c.x + kInner, c.y + (kHeader - 16) / 2 + 2, 16, d, gc);
+        std::string t = it.title;
+        const int room = c.w - 2 * kInner - 24;
+        if (font && XTextWidth(font, t.c_str(), (int)t.size()) > room) {
+            while (!t.empty() && XTextWidth(font, (t + "...").c_str(), (int)t.size() + 3) > room)
+                t.pop_back();
+            t += "...";
+        }
+        XSetForeground(dpy, gc, on ? cText : cMuted);
+        XDrawString(dpy, d, gc, c.x + kInner + 24, ember::baselineIn(c.y + 2, kHeader, font),
+                    t.c_str(), (int)t.size());
+        // miniatura: cabe inteira na área, centrada
+        const int ax = c.x + kInner, ay = c.y + kHeader + kInner, aw = c.w - 2 * kInner;
+        XSetForeground(dpy, gc, cThumbBg);
+        XFillRectangle(dpy, d, gc, ax, ay, aw, thumbH);
+        if (it.minimized) {
+            const int s = std::min(64, thumbH / 2);
+            drawIcon(dst, it, ax + (aw - s) / 2, ay + (thumbH - s) / 2 - 8, s, d, gc);
+            const char* label = "minimizada";
+            XSetForeground(dpy, gc, cMuted);
+            if (font)
+                XDrawString(dpy, d, gc, ax + (aw - XTextWidth(font, label, 10)) / 2,
+                            ay + thumbH - 10, label, 10);
+            continue;
+        }
+        const double k = std::min((double)aw / it.w, (double)thumbH / it.h);
+        const int tw = std::max(1, (int)(it.w * k)), th = std::max(1, (int)(it.h * k));
+        XRenderPictureAttributes pa{};
+        pa.subwindow_mode = IncludeInferiors;
+        // shortcut: lê o conteúdo guardado pelo compositor (picom); sem compositor
+        // as partes tapadas saem erradas — aí seria preciso XCompositeRedirect.
+        XRenderPictFormat* format = XRenderFindVisualFormat(dpy, it.visual);
+        if (!format) continue;
+        Picture src = XRenderCreatePicture(dpy, it.frame, format, CPSubwindowMode, &pa);
+        XRenderComposite(dpy, PictOpOver, scaled(src, it.w, it.h, tw, th), None, dst, 0, 0, 0, 0,
+                         ax + (aw - tw) / 2, ay + (thumbH - th) / 2, tw, th);
+        XRenderFreePicture(dpy, src);
+    }
+    XRenderFreePicture(dpy, dst);
+    XFreeGC(dpy, gc);
+}
+
+void computeLayout(const nigor_display::Rect& mon) {
+    for (thumbH = std::clamp(mon.h / 6, 110, 200);; thumbH = thumbH * 4 / 5) {
+        std::vector<int> widths;
+        for (auto& it : items)
+            widths.push_back(std::clamp(it.w * thumbH / it.h, thumbH * 4 / 5, thumbH * 2));
+        lay = layoutCards(widths, thumbH, mon.w * 85 / 100);
+        if (lay.height <= mon.h * 85 / 100 || thumbH < 70) break;
+    }
+}
+
+bool anyDown(std::initializer_list<KeySym> syms) {
+    char keys[32];
+    XQueryKeymap(dpy, keys);
+    for (KeySym ks : syms) {
+        const KeyCode kc = XKeysymToKeycode(dpy, ks);
+        if (kc && (keys[kc / 8] & (1 << (kc % 8)))) return true;
+    }
+    return false;
+}
+bool altDown() { return anyDown({XK_Alt_L, XK_Alt_R, XK_Meta_L}); }
+
+int activate() {
+    XUngrabKeyboard(dpy, CurrentTime);
+    XUngrabPointer(dpy, CurrentTime);
+    XEvent ev{};
+    ev.xclient.type = ClientMessage;
+    ev.xclient.window = items[sel].client;
+    ev.xclient.message_type = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = 2;
+    XSendEvent(dpy, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+    XSync(dpy, False);
+    return 0;
+}
+
+int dump(const char* path) {
+    Pixmap pm = XCreatePixmap(dpy, root, lay.width, lay.height, DefaultDepth(dpy, scr));
+    draw(pm);
+    XImage* img = XGetImage(dpy, pm, 0, 0, lay.width, lay.height, AllPlanes, ZPixmap);
+    FILE* f = img ? fopen(path, "wb") : nullptr;
+    if (!f) return 1;
+    fprintf(f, "P6\n%d %d\n255\n", lay.width, lay.height);
+    for (int y = 0; y < lay.height; ++y)
+        for (int x = 0; x < lay.width; ++x) {
+            const unsigned long p = XGetPixel(img, x, y);
+            fputc((p >> 16) & 255, f); fputc((p >> 8) & 255, f); fputc(p & 255, f);
+        }
+    fclose(f);
+    return 0;
+}
+
+int selftest() {
+    int fails = 0;
+    auto check = [&](bool ok, const char* what) {
+        printf("  %s %s\n", ok ? "OK  " : "FAIL", what);
+        if (!ok) fails++;
+    };
+    check(latin1("Defini\xC3\xA7\xC3\xB5" "es") == "Defini\xE7\xF5" "es", "UTF-8 acentuado -> Latin-1");
+    check(latin1("a\xE2\x82\xAC" "b") == "a?b", "fora de Latin-1 vira '?'");
+    check(latin1("x\xC3") == "x?", "UTF-8 truncado não lê fora do texto");
+    const Layout one = layoutCards({200}, 100, 1000);
+    check(one.cards.size() == 1 && one.cards[0].x == kPad && one.width == 200 + 2 * kInner + 2 * kPad,
+          "um cartão: margens do painel");
+    const Layout wrap = layoutCards({300, 300, 300}, 100, 700);
+    check(wrap.cards[2].y > wrap.cards[0].y && wrap.cards[1].y == wrap.cards[0].y,
+          "terceiro cartão passa para a segunda linha");
+    check(wrap.cards[2].x > wrap.cards[0].x, "linha incompleta fica centrada");
+    check(pickIcon({16, 16}, 48).empty(), "ícone com dados em falta é ignorado");
+    std::vector<unsigned long> two(2 + 1 + 2 + 4, 0);
+    two[0] = 1; two[1] = 1; two[3] = 2; two[4] = 2;
+    check(pickIcon(two, 2).size() == 6, "escolhe o ícone que chega ao tamanho pedido");
+    printf("switcher selftest: %d falhas\n", fails);
+    return fails ? 1 : 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool reverse = false;
+    const char* dumpPath = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--selftest")) return selftest();
+        if (!strcmp(argv[i], "--reverse")) reverse = true;
+        if (!strcmp(argv[i], "--dump") && i + 1 < argc) dumpPath = argv[++i];
+    }
+    dpy = XOpenDisplay(nullptr);
+    if (!dpy) { fprintf(stderr, "nigor-switcher: sem display\n"); return 1; }
+    scr = DefaultScreen(dpy);
+    root = RootWindow(dpy, scr);
+    XSetErrorHandler(ignoreErrors);
+
+    // Uma só instância: um segundo Alt+Tab enquanto esta vive é tratado por ela.
+    const Atom lock = XInternAtom(dpy, "_NIGOR_SWITCHER", False);
+    if (!dumpPath && XGetSelectionOwner(dpy, lock) != None) return 0;
+
+    collect();
+    if (items.empty()) return 0;
+    const int n = (int)items.size();
+    // Shift premido conta como --reverse: o atalho pode chegar pelo mesmo comando.
+    reverse = reverse || anyDown({XK_Shift_L, XK_Shift_R});
+    sel = n == 1 ? 0 : reverse ? n - 1 : 1;
+
+    const bool light = nigor_appearance::light();
+    cPanel = ember::color(dpy, light ? "#F8F4F6" : ember::surface);
+    cCard = cPanel;
+    cCardSel = ember::color(dpy, light ? "#EADFE5" : ember::raised);
+    cRing = ember::color(dpy, light ? "#8F294C" : ember::fire);
+    cText = ember::color(dpy, light ? "#251B20" : ember::text);
+    cMuted = ember::color(dpy, light ? "#5E4E57" : ember::muted);
+    cThumbBg = ember::color(dpy, light ? "#E4D8DE" : ember::background);
+    const std::string fs = nigor_appearance::setting("appearance", "font_size");
+    font = ember::font(dpy, fs.empty() ? 12 : atoi(fs.c_str()));
+
+    const auto mon = nigor_display::primary(dpy);
+    computeLayout(mon);
+    if (dumpPath) return dump(dumpPath);
+
+    // Toque rápido: Alt já foi largado, troca sem mostrar nada.
+    if (!altDown()) return activate();
+
+    XSetWindowAttributes sa{};
+    sa.override_redirect = True;
+    sa.background_pixel = cPanel;
+    sa.event_mask = KeyPressMask | KeyReleaseMask | ButtonPressMask | ExposureMask;
+    Window win = XCreateWindow(dpy, root, mon.x + (mon.w - lay.width) / 2,
+                               mon.y + (mon.h - lay.height) / 2, lay.width, lay.height, 0,
+                               CopyFromParent, InputOutput, CopyFromParent,
+                               CWOverrideRedirect | CWBackPixel | CWEventMask, &sa);
+    XSetSelectionOwner(dpy, lock, win, CurrentTime);
+    Pixmap mask = XCreatePixmap(dpy, win, lay.width, lay.height, 1);
+    GC mgc = XCreateGC(dpy, mask, 0, nullptr);
+    XSetForeground(dpy, mgc, 0);
+    XFillRectangle(dpy, mask, mgc, 0, 0, lay.width, lay.height);
+    ember::rounded(dpy, mask, mgc, 0, 0, lay.width, lay.height, 14, 1);
+    XShapeCombineMask(dpy, win, ShapeBounding, 0, 0, mask, ShapeSet);
+    XFreeGC(dpy, mgc);
+    XFreePixmap(dpy, mask);
+    XMapRaised(dpy, win);
+    XSync(dpy, False);
+
+    // O atalho do nigor-hotkeys ainda segura o teclado enquanto Tab está em
+    // baixo: insiste até o conseguir (ou até Alt ser largado).
+    for (int tries = 0;; ++tries) {
+        if (XGrabKeyboard(dpy, win, True, GrabModeAsync, GrabModeAsync, CurrentTime) == GrabSuccess)
+            break;
+        if (!altDown() || tries > 600) return activate();
+        usleep(5000);
+    }
+    XGrabPointer(dpy, win, False, ButtonPressMask, GrabModeAsync, GrabModeAsync, None, None,
+                 CurrentTime);
+    if (!altDown()) return activate();
+
+    Pixmap buf = XCreatePixmap(dpy, win, lay.width, lay.height, DefaultDepth(dpy, scr));
+    GC gc = XCreateGC(dpy, win, 0, nullptr);
+    bool dirty = true;
+    for (;;) {
+        if (dirty && !XPending(dpy)) {
+            draw(buf);
+            XCopyArea(dpy, buf, win, gc, 0, 0, lay.width, lay.height, 0, 0);
+            XFlush(dpy);
+            dirty = false;
+        }
+        XEvent ev;
+        XNextEvent(dpy, &ev);
+        if (ev.type == Expose) {
+            dirty = true;
+        } else if (ev.type == KeyPress) {
+            const KeySym ks = XLookupKeysym(&ev.xkey, 0);
+            int step = 0;
+            if (ks == XK_Tab || ks == XK_ISO_Left_Tab) step = (ev.xkey.state & ShiftMask) ? -1 : 1;
+            else if (ks == XK_Right || ks == XK_Down) step = 1;
+            else if (ks == XK_Left || ks == XK_Up) step = -1;
+            else if (ks == XK_Return) return activate();
+            else if (ks == XK_Escape) return 0;
+            if (step) { sel = (sel + step + n) % n; dirty = true; }
+        } else if (ev.type == KeyRelease) {
+            const KeySym ks = XLookupKeysym(&ev.xkey, 0);
+            if (ks == XK_Alt_L || ks == XK_Alt_R || ks == XK_Meta_L) return activate();
+        } else if (ev.type == ButtonPress) {
+            const int cardH = kHeader + thumbH + 2 * kInner;
+            for (int i = 0; i < n; ++i) {
+                const Card& c = lay.cards[i];
+                if (ev.xbutton.x >= c.x && ev.xbutton.x < c.x + c.w && ev.xbutton.y >= c.y &&
+                    ev.xbutton.y < c.y + cardH) {
+                    sel = i;
+                    return activate();
+                }
+            }
+            return 0;  // clique fora dos cartões cancela
+        }
+    }
+}

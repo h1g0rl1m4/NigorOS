@@ -1,0 +1,15 @@
+#!/bin/sh
+# Ponto de entrada gráfico sem privilégios. O motor aprovado é instalado pelo
+# build futuro; nunca encaminhar argumentos recebidos por este wrapper.
+if [ "$#" -ne 0 ]; then
+    printf '%s\n' 'Este lançador não aceita argumentos.' >&2
+    exit 2
+fi
+
+# O motor é responsável por seleção, confirmação e leitura segura da password.
+# --interactive tem de ser implementado pelo motor aprovado; o motor antigo
+# rejeita esta opção, em vez de iniciar a instalação sem inventário.
+exec /usr/bin/xterm -hold -title 'NigorOS | Instalar' \
+    -bg '#211d29' -fg '#f4eaf0' -cr '#eea0ad' \
+    -xrm 'XTerm*highlightColor: #722f37' \
+    -e /usr/bin/sudo -- /nigor/bin/nigor-install --interactive

@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# nigor-screenshot — Captura de ecrã leve para o NigorOS (Arch Linux + X11)
+# Uso: nigor-screenshot [full|region]
+#
+# Destino fixo: ~/Pictures/NigorOS
+# Não aceita caminhos externos, não requer sudo e não inicia processos residentes.
+
+set -uo pipefail
+
+usage() {
+    printf 'Uso: %s <full|region>\n' "${0##*/}" >&2
+}
+
+err() {
+    printf 'nigor-screenshot: erro: %s\n' "$*" >&2
+}
+
+info() {
+    printf 'nigor-screenshot: %s\n' "$*"
+}
+
+# Notificação discreta apenas se já existir um servidor de notificações ativo na sessão.
+# Evita que notify-send bloqueie ou ative serviços por D-Bus quando não há daemon a correr.
+notify_discreet() {
+    local title="$1" body="$2"
+    command -v notify-send >/dev/null 2>&1 || return 0
+    if pgrep -u "$(id -u)" -f '(dunst|mako|xfce4-notifyd|notification-daemon|lxqt-notificationd|deadd-notification-center)' >/dev/null 2>&1; then
+        notify-send -a "NigorOS" -u low -t 2500 "$title" "$body" >/dev/null 2>&1 || true
+    fi
+}
+
+if [ "$#" -ne 1 ]; then
+    usage
+    exit 2
+fi
+
+MODE="$1"
+case "$MODE" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    full|region)
+        ;;
+    *)
+        err "argumento inválido: '$MODE' (esperado 'full' ou 'region')"
+        usage
+        exit 2
+        ;;
+esac
+
+if [ -z "${DISPLAY:-}" ]; then
+    err "DISPLAY não está definido (sessão X11 indisponível)"
+    exit 1
+fi
+
+if ! command -v scrot >/dev/null 2>&1; then
+    err "scrot não está instalado (instale com: sudo pacman -S scrot)"
+    exit 127
+fi
+
+USER_HOME="${HOME:-}"
+if [ -z "$USER_HOME" ] && command -v getent >/dev/null 2>&1; then
+    USER_HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"
+fi
+if [ -z "$USER_HOME" ] || [ ! -d "$USER_HOME" ]; then
+    err "diretório HOME inválido ou indisponível"
+    exit 1
+fi
+
+# Destino estritamente fixo em ~/Pictures/NigorOS (sem aceitar caminhos externos)
+DEST_DIR="$USER_HOME/Pictures/NigorOS"
+if [ -L "$DEST_DIR" ]; then
+    err "o destino '$DEST_DIR' não pode ser uma ligação simbólica"
+    exit 1
+fi
+if ! mkdir -p -- "$DEST_DIR" 2>/dev/null; then
+    err "não foi possível criar a pasta de destino '$DEST_DIR'"
+    exit 1
+fi
+if [ ! -d "$DEST_DIR" ] || [ ! -w "$DEST_DIR" ]; then
+    err "sem permissão de escrita em '$DEST_DIR'"
+    exit 1
+fi
+
+# Reserva atómica do ficheiro de destino com data, hora e resolução de colisões
+TS="$(date '+%Y%m%d_%H%M%S')"
+BASE="screenshot_${TS}"
+OUT_FILE=""
+
+reserve_output_file() {
+    local candidate="$DEST_DIR/${BASE}.png"
+    if ( set -C; : > "$candidate" ) 2>/dev/null; then
+        OUT_FILE="$candidate"
+        return 0
+    fi
+    local seq=1
+    while [ "$seq" -le 9999 ]; do
+        printf -v candidate '%s/%s_%03d.png' "$DEST_DIR" "$BASE" "$seq"
+        if ( set -C; : > "$candidate" ) 2>/dev/null; then
+            OUT_FILE="$candidate"
+            return 0
+        fi
+        seq=$((seq + 1))
+    done
+    return 1
+}
+
+if ! reserve_output_file; then
+    err "não foi possível reservar um nome único em '$DEST_DIR'"
+    exit 1
+fi
+
+cleanup_empty() {
+    if [ -n "${OUT_FILE:-}" ] && [ -f "$OUT_FILE" ] && [ ! -s "$OUT_FILE" ]; then
+        rm -f -- "$OUT_FILE" 2>/dev/null || true
+    fi
+}
+trap cleanup_empty EXIT INT TERM HUP
+
+SCROT_ERR=""
+SCROT_RC=0
+
+if [ "$MODE" = "full" ]; then
+    SCROT_ERR="$(scrot --silent --overwrite --file "$OUT_FILE" 2>&1)" || SCROT_RC=$?
+else
+    # -f congela o ecrã durante a seleção; -i permite cancelar com Escape sem efeitos colaterais
+    SCROT_ERR="$(scrot --silent --select --freeze --ignorekeyboard --line mode=edge,width=2 --overwrite --file "$OUT_FILE" 2>&1)" || SCROT_RC=$?
+fi
+
+if [ "$SCROT_RC" -ne 0 ]; then
+    cleanup_empty
+    case "$SCROT_ERR" in
+        *[Cc]ancel*|*[Aa]bort*|*"selection was cancelled"*|*"Selection was cancelled"*)
+            info "seleção cancelada"
+            exit 130
+            ;;
+    esac
+    if [ "$MODE" = "region" ] && [ -z "$SCROT_ERR" ]; then
+        info "seleção cancelada"
+        exit 130
+    fi
+    err "falha ao capturar o ecrã (código $SCROT_RC)${SCROT_ERR:+: $SCROT_ERR}"
+    exit 1
+fi
+
+if [ ! -s "$OUT_FILE" ]; then
+    cleanup_empty
+    err "a captura não produziu um ficheiro válido em '$OUT_FILE'"
+    exit 1
+fi
+
+info "guardada em $OUT_FILE"
+notify_discreet "Captura de ecrã guardada" "${OUT_FILE##*/}"
+exit 0

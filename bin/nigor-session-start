@@ -1,0 +1,214 @@
+#!/bin/bash
+# nigor-session-start — Inicia o ambiente NigorOS apos autenticacao no nigor-login
+
+USER_HOME="${HOME:-/home/$(id -un)}"
+export HOME="$USER_HOME"
+export PATH="/nigor/bin:$USER_HOME/.local/bin:$USER_HOME:$PATH"
+
+# A sessao e iniciada pelo greeter proprio, nao por um display manager.
+# Define os diretorios XDG que launchers e jogos esperam encontrar.
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+export XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-x11}"
+export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-nigoros}"
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-NigorOS}"
+export DESKTOP_SESSION="${DESKTOP_SESSION:-nigoros}"
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" 2>/dev/null || true
+
+# Regista a linha temporal da sessao no mesmo log usado pelo launcher do browser.
+NIGOR_BROWSER_STARTUP_LOG="${NIGOR_BROWSER_STARTUP_LOG:-$XDG_STATE_HOME/nigor/browser-startup.log}"
+if ! mkdir -p "${NIGOR_BROWSER_STARTUP_LOG%/*}" 2>/dev/null; then
+    NIGOR_BROWSER_STARTUP_LOG="/tmp/nigor-browser-startup-$(id -u).log"
+fi
+(umask 077; : >> "$NIGOR_BROWSER_STARTUP_LOG") 2>/dev/null || true
+export NIGOR_BROWSER_STARTUP_LOG
+
+nigor_startup_log() {
+    printf '%s session_pid=%s event=%s\n' \
+        "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$$" "$*" \
+        >> "$NIGOR_BROWSER_STARTUP_LOG" 2>/dev/null || true
+}
+nigor_startup_log "session_start user=$(id -un) uid=$(id -u) display=${DISPLAY:-unset}"
+
+# Disponibiliza as fontes bitmap usadas pelos componentes X11 (font_size).
+# O pacote pode ser instalado depois do servidor X iniciar, por isso o rehash
+# explícito evita que a sessão dependa de um reboot para as reconhecer.
+if command -v xset >/dev/null 2>&1; then
+    xset +fp /usr/share/fonts/misc >/dev/null 2>&1 || true
+    xset fp rehash >/dev/null 2>&1 || true
+fi
+
+# Sem isto o X mostra o cursor em "X" sobre o desktop e as molduras.
+xsetroot -cursor_name left_ptr 2>/dev/null || true
+
+# Agente de autenticacao polkit: permite que instaladores graficos
+# (gnome-packagekit) peçam administracao dentro da sessao.
+# O agente e opcional e nunca impede o resto da sessao de arrancar.
+POLKIT_AGENT=/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1
+if [ -x "$POLKIT_AGENT" ] &&
+   ! pgrep -u "$(id -u)" -f polkit-gnome-authentication-agent >/dev/null 2>&1; then
+    setsid "$POLKIT_AGENT" >/dev/null 2>&1 < /dev/null &
+fi
+
+# Arranca um componente preferindo o systemd --user (que o reinicia se cair)
+# e caindo no lancamento direto quando o servico nao existe ou nao arranca.
+# Sem este fallback, um servico em falta deixa a barra de tarefas sem arrancar.
+nigor_start_component() {
+    local svc="$1" proc="$2" bin="$3" log="$4"
+    local uid
+    uid="$(id -u)"
+    nigor_startup_log "component_check name=$proc service=$svc"
+
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+        systemctl --user import-environment \
+            HOME PATH DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS \
+            XENVIRONMENT NIGOR_THEME NIGOR_ACCENT \
+            XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_RUNTIME_DIR \
+            NIGOR_BROWSER_STARTUP_LOG XDG_SESSION_TYPE XDG_SESSION_DESKTOP XDG_CURRENT_DESKTOP \
+            DESKTOP_SESSION >/dev/null 2>&1 || true
+        if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+            dbus-update-activation-environment --systemd \
+                HOME PATH DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS \
+                XENVIRONMENT NIGOR_THEME NIGOR_ACCENT \
+                XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR \
+                XDG_SESSION_TYPE XDG_SESSION_DESKTOP XDG_CURRENT_DESKTOP \
+                DESKTOP_SESSION >/dev/null 2>&1 || true
+        fi
+        systemctl --user start "$svc" >/dev/null 2>&1 || true
+    fi
+    sleep 0.5
+
+    # Se o servico ficou ativo, ou se o processo ja existe, nao duplicar.
+    if command -v systemctl >/dev/null 2>&1 &&
+       systemctl --user is-active --quiet "$svc" >/dev/null 2>&1; then
+        nigor_startup_log "component_already_active name=$proc service=$svc"
+        return 0
+    fi
+    if pgrep -u "$uid" -x "$proc" >/dev/null 2>&1; then
+        nigor_startup_log "component_already_running name=$proc"
+        return 0
+    fi
+
+    if [ -x "$bin" ]; then
+        setsid "$bin" >"$log" 2>&1 < /dev/null &
+        nigor_startup_log "component_spawned name=$proc pid=$!"
+        return 0
+    fi
+    nigor_startup_log "component_missing name=$proc path=$bin"
+    return 1
+}
+
+# 0.5. Resolucao adaptativa ao ecra (aplica o modo preferido do monitor)
+# Em VirtualBox o resize da janela é ditado pelo host: o VBoxClient (se
+# instalado) trata dele e o watcher abaixo cede-lhe o passo.
+VBOX_BIN=""
+if [ -x /usr/bin/VBoxClient ]; then
+    VBOX_BIN=/usr/bin/VBoxClient
+elif [ -x "$USER_HOME/.local/lib/nigor-vboxclient/VBoxClient" ]; then
+    VBOX_BIN="$USER_HOME/.local/lib/nigor-vboxclient/VBoxClient"
+fi
+if [ -n "$VBOX_BIN" ]; then
+    "$VBOX_BIN" --vmsvga >/dev/null 2>&1 || true
+fi
+RES_BIN=""
+if [ -x /nigor/bin/nigor-resolution ]; then
+    RES_BIN=/nigor/bin/nigor-resolution
+elif [ -x "$USER_HOME/nigor-resolution" ]; then
+    RES_BIN="$USER_HOME/nigor-resolution"
+fi
+if [ -n "$RES_BIN" ]; then
+    "$RES_BIN" >/dev/null 2>&1
+    # watcher: readapta quando o ecrã muda (monitor trocado, hotplug)
+    nohup "$RES_BIN" watch 1 >/dev/null 2>&1 &
+fi
+# (wm-sync removido: o nigor-wm v2 tem reflow nativo; manter ambos duplica controlo)
+sleep 0.5
+
+# 0.5. Inicializar áudio de forma adaptativa (VM ou hardware nativo).
+# O helper é opcional e nunca impede o resto da sessão de arrancar.
+AUD_BIN=""
+if [ -x /nigor/bin/nigor-audio ]; then
+    AUD_BIN=/nigor/bin/nigor-audio
+elif [ -x "$USER_HOME/nigor-audio" ]; then
+    AUD_BIN="$USER_HOME/nigor-audio"
+fi
+if [ -n "$AUD_BIN" ]; then
+    # watch inclui o arranque inicial e vigia a stack toda a sessão
+    nohup "$AUD_BIN" watch >/dev/null 2>&1 &
+fi
+
+# Aplicar o tema da sessão antes de iniciar as aplicações.
+if [ -x /nigor/bin/nigor-theme-sync ]; then
+    /nigor/bin/nigor-theme-sync apply >/dev/null 2>&1 || true
+    eval "$(/nigor/bin/nigor-theme-sync env 2>/dev/null)" || true
+fi
+
+# 0. Iniciar Compositor para eliminar flickering e rastros pretos (zero-tearing)
+# Sem VSync: evita que o compositor espere pelo próximo frame durante
+# arrastos rápidos, algo especialmente perceptível dentro da VirtualBox.
+picom -b --backend xrender --vsync --no-fading-openclose 2>/dev/null || picom -b --no-vsync 2>/dev/null || true
+
+# 1. Carregar papel de parede configurado
+if [ -x /nigor/bin/nigor-wallpaper-init ]; then
+    /nigor/bin/nigor-wallpaper-init &
+elif [ -x "$USER_HOME/nigor-wallpaper-init" ]; then
+    "$USER_HOME/nigor-wallpaper-init" &
+fi
+
+# 2. Iniciar Desktop (Icones e fundo)
+if [ -x /nigor/bin/nigor-desktop ]; then
+    /nigor/bin/nigor-desktop &
+    nigor_startup_log "component_spawned name=nigor-desktop pid=$!"
+elif [ -x "$USER_HOME/nigor-desktop" ]; then
+    "$USER_HOME/nigor-desktop" &
+    nigor_startup_log "component_spawned name=nigor-desktop pid=$!"
+else
+    nigor_startup_log "component_missing name=nigor-desktop"
+fi
+sleep 0.5
+nigor_startup_log "desktop_initial_delay_complete"
+
+# 3. Iniciar Gerenciador de Janelas (nigor-wm)
+if [ -x /nigor/bin/nigor-wm ]; then
+    /nigor/bin/nigor-wm &
+    nigor_startup_log "component_spawned name=nigor-wm pid=$!"
+elif [ -x "$USER_HOME/nigor-wm" ]; then
+    "$USER_HOME/nigor-wm" &
+    nigor_startup_log "component_spawned name=nigor-wm pid=$!"
+else
+    nigor_startup_log "component_missing name=nigor-wm"
+fi
+sleep 0.5
+nigor_startup_log "wm_initial_delay_complete"
+
+# 4. Iniciar Barra de Tarefas (nigor-bar)
+nigor_start_component nigor-bar.service nigor-bar /nigor/bin/nigor-bar /tmp/nigor-bar.log
+sleep 0.5
+
+# 5. Atalhos de teclado globais (nigor-hotkeys)
+# E um daemon separado (e nao codigo dentro do nigor-wm) de proposito: o WM nao
+# pode ser reiniciado sem destruir as janelas abertas, os atalhos podem.
+nigor_start_component nigor-hotkeys.service nigor-hotkeys /nigor/bin/nigor-hotkeys /tmp/nigor-hotkeys.log
+sleep 0.3
+
+# 5.5. Janelas "gelatina" ao arrastar. Fica sempre a correr e so atua quando
+# [window_manager] wobbly=true (Definicoes > Janelas); parado nao gasta nada.
+if [ -x /nigor/bin/nigor-wobbly ]; then
+    /nigor/bin/nigor-wobbly >/tmp/nigor-wobbly.log 2>&1 &
+    nigor_startup_log "component_spawned name=nigor-wobbly pid=$!"
+fi
+
+# O menu Iniciar e one-shot: lanca-se a pedido (barra/botao, clique direito no desktop).
+# (removido lancamento persistente do nigor-menu como daemon)
+
+# 6. Terminal inicial do usuario
+xterm -geometry 100x30+50+75 &
+nigor_startup_log "component_spawned name=xterm pid=$!"
+
+# Manter a sessao ativa aguardando processos
+nigor_startup_log "session_waiting_for_children"
+wait
+nigor_startup_log "session_wait_returned"

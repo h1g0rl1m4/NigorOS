@@ -1,0 +1,44 @@
+# NigorOS — compila os componentes cujo código-fonte foi verificado contra o
+# binário instalado. Uso, a partir de /nigor (ou da cópia que vai para a ISO):
+#   make            compila para bin/
+#   make check      corre os self-tests (não abrem janelas)
+#   make limpar     apaga as cópias de segurança (*~) antes de gerar a ISO
+# Os restantes binários de bin/ (hotkeys, menu, settings, mixer, network, ...)
+# NÃO são reconstruídos aqui: o fonte de alguns não corresponde ao binário.
+CXX      ?= g++
+CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra
+OUT      ?= bin
+X11      := -lX11 -lXext -lXrandr
+UI       := $(wildcard src/ui/*.h)
+NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
+BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly)
+
+all: $(BINS)
+
+$(OUT)/nigor-wm: src/wm/wm.cpp $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
+$(OUT)/nigor-desktop: src/desktop/desktop.cpp $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
+$(OUT)/nigor-login: src/login/main.cpp
+	$(CXX) $(CXXFLAGS) $< -o $@ -lX11 -lpam
+$(OUT)/nigor-switcher: src/switcher/switcher.cpp $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11) -lXrender
+$(OUT)/nigor-settings: src/settings/settings.cpp $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
+$(OUT)/nigor-wobbly: src/wobbly/wobbly.cpp src/ui/appearance.h
+	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ -lX11 -lXext -lXcomposite -lGL
+$(OUT)/nigor-bar: src/bar/taskbar.cpp $(NET) $(UI) $(wildcard src/network/*.h)
+	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $$(pkg-config --cflags libnm libpulse) \
+	    src/bar/taskbar.cpp $(NET) -o $@ $$(pkg-config --libs libnm libpulse zlib) $(X11)
+
+check: all
+	$(OUT)/nigor-wm --selftest | tail -1
+	$(OUT)/nigor-switcher --selftest | tail -1
+	$(OUT)/nigor-bar --selftest | tail -1
+	$(OUT)/nigor-wobbly --selftest | tail -1
+	NIGOR_SETTINGS_TEST=1 $(OUT)/nigor-settings --selftest | tail -1
+
+limpar:
+	rm -f bin/*~ etc/nigor/*~
+
+.PHONY: all check limpar

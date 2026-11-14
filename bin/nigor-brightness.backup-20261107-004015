@@ -1,0 +1,46 @@
+#!/bin/bash
+# Controlo fisico de brilho do NigorOS.
+set -euo pipefail
+
+dev="amdgpu_bl1"
+step="${NIGOR_BRIGHTNESS_STEP:-0.1}"
+
+if ! command -v brightnessctl >/dev/null 2>&1 ||
+   [ ! -d "/sys/class/backlight/$dev" ]; then
+    exec /nigor/bin/nigor-brightness.xrandr-backup "$@"
+fi
+
+pct="$(awk -v s="$step" 'BEGIN {
+    n=int(s*100+0.5)
+    if(n<1)n=1
+    if(n>100)n=100
+    print n
+}')"
+
+case "${1:-}" in
+    up)
+        brightnessctl -q -d "$dev" set "+${pct}%"
+        ;;
+    down)
+        brightnessctl -q -d "$dev" set "${pct}%-"
+        ;;
+    get)
+        cur="$(brightnessctl -d "$dev" get)"
+        max="$(brightnessctl -d "$dev" max)"
+        awk -v c="$cur" -v m="$max" \
+            'BEGIN {if(m>0) printf "%.2f\n",c/m}'
+        ;;
+    set)
+        [ $# -ge 2 ] || exit 2
+        value="$(awk -v v="$2" 'BEGIN {
+            if(v<0.05)v=0.05
+            if(v>1)v=1
+            printf "%d%%",int(v*100+0.5)
+        }')"
+        brightnessctl -q -d "$dev" set "$value"
+        ;;
+    *)
+        echo "Uso: nigor-brightness up|down|get|set VALOR" >&2
+        exit 2
+        ;;
+esac

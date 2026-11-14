@@ -1,0 +1,1122 @@
+#!/bin/bash
+# nigor-install 0.2.0 — candidato P0 (diretório isolado, não é o canónico).
+#
+# Uso:
+#   sudo ./nigor-install --interactive
+#   sudo ./nigor-install --disk /dev/nvme0n1 --firmware uefi
+#        ./nigor-install --disk /dev/nvme0n1 --dry-run
+#
+# Mudanças P0 face à 0.1.0 instalada:
+#   - --interactive: inventário sem seleção por omissão (disco inteiro,
+#     partições, modelo/serial/WWN/tamanho/removível e origem live);
+#   - reconhece só discos inteiros (TYPE=disk), canonicaliza symlinks e deriva
+#     as partições do kernel (não por concatenação de nome);
+#   - proteção da origem live resolvida por device/loop -> disco pai, e recusa
+#     escrever quando a origem é desconhecida (fail closed);
+#   - confirmação escrita com a identidade do disco e password lida de
+#     /dev/tty (nunca argv/env/log); --yes foi removido;
+#   - revalida identidade, topologia, mounts, swap e holders imediatamente
+#     antes da primeira escrita;
+#   - lock global, log real (0600) e códigos de saída distintos para falhas
+#     antes/depois de começar a escrever; SIGHUP/TERM/INT tratados.
+#
+# Códigos de saída:
+#   0   instalado
+#   2   uso/validação/recusa antes de escrever (nada foi alterado)
+#   3   alvo inseguro: live, montado, swap/holder, identidade mudou (nada escrito)
+#   4   falha depois de começar a escrever (disco possivelmente parcial)
+#   130 interrompido antes de escrever
+#
+# Fora de escopo (inalterado): LUKS, Btrfs/snapshots, dual boot, Secure Boot,
+# swap, RAID. A conta `nigor` e os caminhos fixos do payload são preservados.
+
+set -Eeuo pipefail
+umask 022
+
+readonly VERSION="0.2.0"
+readonly ROOT_SRC="/run/archiso/airootfs"
+readonly MNT="/mnt/nigor-install"
+readonly LOG="/var/log/nigor-install.log"
+readonly LOCK="/run/nigor-install.lock"
+readonly MIN_BYTES=$((8 * 1024 * 1024 * 1024))
+
+DISK=""
+REAL=""
+FIRMWARE="auto"
+HOSTNAME_T="nigoros"
+TZ_T="UTC"
+LOCALE_T="en_US.UTF-8"
+ESP_MIB=1024
+DRY=0
+INTERACTIVE=0
+KEEP_AUTOLOGIN=0
+DESTRUCTIVE=0
+ABORT=0
+LOCK_HELD=0
+LOG_READY=0
+MNT_CREATED=0
+ROOT_MOUNTED=0
+ROOT_MOUNT_SRC=""
+PW1=""
+PW2=""
+TTY_STATE=""
+SNAP=""
+LIVE_STATE="absent"
+LIVE_DISK=""
+CLEANUP_MOUNTS=()
+
+usage() {
+    cat <<'EOF'
+nigor-install — instala o NigorOS no disco indicado (candidato 0.2.0).
+
+Opções:
+  --interactive       lista discos e pede a escolha (sem omissão; Enter cancela)
+  --disk DEV          disco alvo, ex. /dev/vda, /dev/nvme0n1 (obrigatório fora de --interactive)
+  --firmware MODE     auto (padrão) | bios | uefi
+  --hostname NAME     hostname do sistema instalado (padrão: nigoros)
+  --timezone TZ       ex. Europe/Lisbon (padrão: UTC)
+  --locale LOCALE     ex. pt_PT.UTF-8 (padrão: en_US.UTF-8)
+  --esp-mib N         tamanho da ESP em MiB, só UEFI (padrão: 1024)
+  --keep-autologin    mantém autologin no tty1 (padrão: login manual)
+  --dry-run           mostra inventário/plano e sai, sem tocar no disco
+  -h, --help          esta ajuda
+
+Confirmação e password são pedidas no terminal (/dev/tty). Não existe --yes.
+O disco inteiro é apagado; a conta instalada é `nigor` (uid 1000, wheel/sudo)
+e root fica bloqueado.
+
+Saída: 0 ok · 2 uso/pré-voo · 3 alvo inseguro (nada escrito) ·
+        4 falha após início da escrita · 130 interrompido antes de escrever
+EOF
+}
+
+log()  { printf '[nigor-install %s] %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
+warn() { log "AVISO: $*"; }
+die()  { local msg="$1" rc="${2:-2}"; log "ERRO: $msg"; trap - ERR; exit "$rc"; }
+postwipe_die() {
+    log "ERRO APÓS INÍCIO DA ESCRITA: $*"
+    log "o disco ${REAL:-$DISK} pode ter ficado parcialmente alterado; NÃO reinicies para ele."
+    log "diagnóstico: $LOG"
+    trap - ERR
+    exit 4
+}
+mark() { printf 'NIGOR:PHASE:%s:%s\n' "$1" "$2" >&2; }
+
+# ------------------------------------------------------------------ utilidades
+canon() { readlink -f -- "$1" 2>/dev/null || printf '%s' "$1"; }
+disk_type()  { lsblk -dno TYPE   -- "$1" 2>/dev/null | head -1; }
+disk_field() { lsblk -dno "$1"   -- "$2" 2>/dev/null | head -1 | sed 's/[[:space:]]*$//'; }
+disk_size()  { lsblk -bdno SIZE  -- "$1" 2>/dev/null | head -1; }
+
+# Partições reais do kernel, sem adivinhar sufixos (nvme, mmc, symlinks).
+partitions() {
+    lsblk -nro PATH,TYPE,PARTN -- "$1" 2>/dev/null |
+        awk '$2 == "part" { print $1 "\t" $3 }'
+}
+part_path() {
+    partitions "$1" | awk -F'\t' -v n="$2" '$2 == n { print $1; exit }'
+}
+# As três funções distinguem "não há" de "não consegui ler": devolvem 1 em
+# falha de probe e o chamador recusa (nunca tratar vazio como seguro).
+mounted_lines() {
+    local out
+    out="$(lsblk -nro PATH,MOUNTPOINT -- "$1" 2>/dev/null)" || return 1
+    printf '%s\n' "$out" | awk '$2 != "" { print $1 " -> " $2 }' | paste -sd'; ' -
+}
+swap_lines() {
+    local out dev
+    out="$(swapon --show=NAME --noheadings 2>/dev/null)" || return 1
+    while IFS= read -r dev; do
+        [ -n "$dev" ] || continue
+        [ "$dev" = "$1" ] && printf '%s ' "$dev"
+        case "$dev" in "$1"*) printf '%s ' "$dev" ;; esac
+    done <<< "$out"
+}
+holder_types() {
+    local out
+    out="$(lsblk -nro TYPE -- "$1" 2>/dev/null)" || return 1
+    # awk (não grep) para um disco sem holders devolver 0 e vazio; um grep -v
+    # sem correspondências devolveria 1 e, com pipefail, recusaria discos sãos.
+    printf '%s\n' "$out" |
+        awk 'NF && $1 !~ /^(disk|part)$/ { print }' |
+        sort -u | paste -sd',' -
+}
+
+# A sequência do disco é obrigatória: vazia, não numérica ou falha de leitura
+# invalidam o snapshot (nunca imprimir 0 e aceitar).
+disk_seq() {
+    local seq
+    seq="$(lsblk -dno DISK-SEQ -- "$1" 2>/dev/null)" || return 1
+    seq="$(printf '%s' "$seq" | tr -d '[:space:]')"
+    [[ "$seq" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "$seq"
+}
+
+# Bytes de uma partição GPT a partir dos LBAs do sgdisk e do sector lógico
+# real (4Kn = 4096). Função pura para poder ser testada sem disco.
+gpt_bytes() {
+    local first="$1" last="$2" ss="$3"
+    [[ "$first" =~ ^[0-9]+$ && "$last" =~ ^[0-9]+$ && "$ss" =~ ^[0-9]+$ ]] || return 1
+    [ "$last" -ge "$first" ] || return 1
+    printf '%s' "$(( (last - first + 1) * ss ))"
+}
+
+# Disco que sustenta a sessão live. Echo: caminho | unknown | (vazio se ausente).
+detect_live_disk() {
+    local src back dir mnt src2 parent
+    if ! findmnt -no SOURCE --mountpoint /run/archiso/bootmnt >/dev/null 2>&1; then
+        if [ -d "$ROOT_SRC" ]; then printf 'unknown'; fi
+        return 0
+    fi
+    src="$(findmnt -no SOURCE --mountpoint /run/archiso/bootmnt 2>/dev/null || true)"
+    [ -n "$src" ] || { printf 'unknown'; return 0; }
+    src="$(canon "$src")"
+    # O ISO pode vir de um loop (arquivo numa partição): resolver antes do
+    # teste -b, senão o loop cai como "desconhecido". Sem resolução -> recusa.
+    if [[ "$src" == /dev/loop* ]]; then
+        back="$(losetup -nO BACK-FILE -- "$src" 2>/dev/null || true)"
+        [ -n "$back" ] || { printf 'unknown'; return 0; }
+        dir="$(dirname -- "$back")"
+        mnt="$(findmnt -no SOURCE -T -- "$dir" 2>/dev/null || true)"
+        [ -n "$mnt" ] || { printf 'unknown'; return 0; }
+        src2="$(canon "$mnt")"
+        if [ -b "$src2" ]; then
+            case "$(disk_type "$src2")" in
+                disk) printf '%s' "$src2"; return 0 ;;
+                part)
+                    parent="$(lsblk -no PKNAME -- "$src2" 2>/dev/null | head -1)"
+                    [ -n "$parent" ] && { printf '/dev/%s' "$parent"; return 0; }
+                    ;;
+            esac
+        fi
+        printf 'unknown'; return 0
+    fi
+    if [ -b "$src" ]; then
+        case "$(disk_type "$src")" in
+            disk) printf '%s' "$src"; return 0 ;;
+            part)
+                parent="$(lsblk -no PKNAME -- "$src" 2>/dev/null | head -1)"
+                [ -n "$parent" ] && { printf '/dev/%s' "$parent"; return 0; }
+                ;;
+            rom) printf '%s' "$src"; return 0 ;;
+        esac
+        printf 'unknown'; return 0
+    fi
+    printf 'unknown'
+}
+
+refresh_live_state() {
+    local d
+    d="$(detect_live_disk)"
+    case "$d" in
+        unknown) LIVE_STATE="unknown"; LIVE_DISK="" ;;
+        "")      LIVE_STATE="absent";  LIVE_DISK="" ;;
+        *)       LIVE_STATE="ok";      LIVE_DISK="$d" ;;
+    esac
+}
+
+unsafe_reason() {
+    local d="$1" size mnt sw hold
+    [ -b "$d" ] || { printf 'não é um dispositivo de bloco'; return; }
+    [ "$(disk_type "$d")" = "disk" ] || { printf 'não é um disco inteiro (TYPE=disk)'; return; }
+    size="$(disk_size "$d")"
+    [[ "$size" =~ ^[0-9]+$ ]] || { printf 'tamanho ilegível'; return; }
+    [ "$size" -ge "$MIN_BYTES" ] || { printf 'disco pequeno (%s MiB; mínimo 8 GiB)' "$((size / 1024 / 1024))"; return; }
+    [ "$(disk_field RO "$d")" != "1" ] || { printf 'disco só de leitura'; return; }
+    stable_identity "$d" >/dev/null || { printf 'sem SERIAL/WWN: identidade do disco não verificável'; return; }
+    disk_seq "$d" >/dev/null || { printf 'DISK-SEQ ausente ou não numérica'; return; }
+    refresh_live_state
+    [ "$LIVE_STATE" != "unknown" ] || { printf 'origem live desconhecida (recuso escrever sem saber de onde arranquei)'; return; }
+    if [ "$LIVE_STATE" = "ok" ] && [ "$LIVE_DISK" = "$d" ]; then
+        printf 'é o disco que sustenta a sessão live (%s)' "$LIVE_DISK"; return
+    fi
+    if ! mnt="$(mounted_lines "$d")"; then printf 'falha ao ler mounts do disco'; return; fi
+    [ -z "$mnt" ] || { printf 'partições montadas: %s' "$mnt"; return; }
+    if ! sw="$(swap_lines "$d")"; then printf 'falha ao ler swap'; return; fi
+    [ -z "$sw" ] || { printf 'swap ativa: %s' "$sw"; return; }
+    if ! hold="$(holder_types "$d")"; then printf 'falha ao ler holders'; return; fi
+    [ -z "$hold" ] || { printf 'holders ativos (%s)' "$hold"; return; }
+}
+
+snapshot() {
+    local d="$1" topo seq
+    topo="$(lsblk -nro PATH,SIZE,TYPE,FSTYPE,UUID,PARTN -- "$d" 2>/dev/null)" || return 1
+    seq="$(disk_seq "$d")" || return 1
+    printf 'path=%s\nsize=%s\nmodel=%s\nserial=%s\nwwn=%s\nrm=%s\ntran=%s\nro=%s\ndisk-seq=%s\ntopology:\n%s\n' \
+        "$d" "$(disk_size "$d")" "$(disk_field MODEL "$d")" "$(disk_field SERIAL "$d")" \
+        "$(disk_field WWN "$d")" "$(disk_field RM "$d")" "$(disk_field TRAN "$d")" \
+        "$(disk_field RO "$d")" "$seq" "$topo"
+}
+
+stable_identity() {
+    local d="$1" s w
+    s="$(disk_field SERIAL "$d")"
+    w="$(disk_field WWN "$d")"
+    if [ -n "$s" ] && [ "$s" != "?" ]; then printf 'serial:%s' "$s"; return 0; fi
+    if [ -n "$w" ] && [ "$w" != "?" ]; then printf 'wwn:%s' "$w"; return 0; fi
+    return 1
+}
+
+confirm_token() {
+    local id
+    if id="$(stable_identity "$REAL")"; then printf '%s' "${id#*:}"; else printf '%s' "$REAL"; fi
+}
+
+# Bloqueia root/nigor no shadow do alvo. Usado logo após o rsync (a origem
+# live tem hashes vazios) e em qualquer saída de erro: um alvo a meio nunca
+# pode ficar com conta vazia. Não escreve hashes no stdout/log.
+account_locked() {
+    local hash="$1"
+    [ -n "$hash" ] || return 1
+    case "$hash" in '!'*|'*'*) return 0 ;; *) return 1 ;; esac
+}
+
+lock_shadow_accounts() {
+    local root="$1" f u tmp
+    f="$root/etc/shadow"
+    [ -f "$f" ] || return 0
+    for u in root nigor; do
+        grep -q "^$u:" "$f" || continue
+        tmp="$(mktemp "${f}.XXXXXX")" || return 1
+        if ! awk -F: -v OFS=: -v u="$u" '
+                $1 == u && $2 !~ /^[!*]/ { $2 = "!" $2 }
+                { print }
+            ' "$f" > "$tmp"; then
+            rm -f "$tmp"; return 1
+        fi
+        chmod 600 "$tmp" && chown 0:0 "$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+    done
+    return 0
+}
+
+validate_hostname() {
+    [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
+}
+validate_timezone() {
+    [[ "$1" =~ ^[A-Za-z0-9_+/-]+$ ]] || return 1
+    [[ "$1" != *..* ]] || return 1
+    [ -f "$ROOT_SRC/usr/share/zoneinfo/$1" ]
+}
+validate_locale() {
+    [[ "$1" =~ ^[a-z]{2,3}_[A-Z]{2}\.UTF-8$ ]] || return 1
+    local esc="${1//./\\.}"
+    grep -qE "^#?[[:space:]]*${esc}[[:space:]]+UTF-8" "$ROOT_SRC/etc/locale.gen" 2>/dev/null
+}
+
+require_tools() {
+    local t
+    for t in lsblk findmnt readlink awk sed grep sort tr head tail tee paste losetup \
+             mktemp chmod chown mv rm mkdir seq sync mount umount mountpoint; do
+        command -v "$t" >/dev/null 2>&1 || die "ferramenta ausente: $t"
+    done
+    [ "$DRY" -eq 1 ] && return 0
+    for t in flock wipefs sgdisk partprobe partx blockdev udevadm mkfs.vfat mkfs.ext4 rsync blkid arch-chroot du swapon; do
+        command -v "$t" >/dev/null 2>&1 || die "ferramenta ausente: $t"
+    done
+}
+
+require_origin() {
+    local fstype opts
+    [ -e "$ROOT_SRC/etc/os-release" ] || die "$ROOT_SRC não parece uma sessão live do NigorOS"
+    # ID exacto: "nigoros-test" não pode passar por prefixo.
+    if ! grep -qx 'ID=nigoros' "$ROOT_SRC/etc/os-release" 2>/dev/null; then
+        if [ "$DRY" -eq 1 ]; then warn "os-release da origem não declara ID=nigoros"
+        else die "a origem não declara ID=nigoros; recuso instalar" 3; fi
+    fi
+    # A origem tem de ser a raiz squashfs montada read-only, não uma cópia
+    # gravável com o mesmo os-release.
+    fstype="$(findmnt -no FSTYPE -T "$ROOT_SRC" 2>/dev/null || true)"
+    opts="$(findmnt -no OPTIONS -T "$ROOT_SRC" 2>/dev/null || true)"
+    if [ "$fstype" != squashfs ] || ! printf '%s' "$opts" | tr ',' '\n' | grep -qx ro; then
+        if [ "$DRY" -eq 1 ]; then warn "origem não é squashfs read-only ($fstype/$opts)"
+        else die "a origem live não é squashfs montado ro; recuso instalar" 3; fi
+    fi
+    [ "$DRY" -eq 1 ] && return 0
+    local t
+    for t in usr/bin/grub-install usr/bin/grub-mkconfig usr/bin/mkinitcpio usr/bin/visudo \
+             usr/bin/chpasswd usr/bin/getent usr/bin/passwd usr/bin/locale-gen \
+             usr/bin/useradd usr/bin/systemctl usr/bin/udevadm; do
+        [ -x "$ROOT_SRC/$t" ] || die "ferramenta ausente na origem: /$t"
+    done
+}
+
+esp_bytes() {
+    if [ "$FIRMWARE" = "uefi" ]; then printf '%s' "$((ESP_MIB * 1024 * 1024))"; else printf '%s' "$((1024 * 1024))"; fi
+}
+
+check_esp_fits() {
+    local bytes; bytes="$(esp_bytes)"
+    [ "$bytes" -le "$(( $(disk_size "$REAL") - 1024 * 1024 * 1024 ))" ] ||
+        die "ESP de ${ESP_MIB} MiB não cabe em $REAL"
+}
+
+# UEFI/BIOS precisa de estar operacional ANTES do wipe: sem efivars graváveis
+# ou sem o módulo GRUB certo, o disco ficaria apagado e não arrancaria.
+check_firmware_support() {
+    local err=""
+    if [ "$FIRMWARE" = "uefi" ]; then
+        [ -d /sys/firmware/efi ] || err="/sys/firmware/efi ausente"
+        [ -n "$err" ] || [ "$(findmnt -no FSTYPE -T /sys/firmware/efi/efivars 2>/dev/null)" = efivarfs ] ||
+            err="efivars não está em efivarfs"
+        [ -n "$err" ] || [ -w /sys/firmware/efi/efivars ] || err="efivars não é gravável"
+        [ -n "$err" ] || [ -d "$ROOT_SRC/usr/lib/grub/x86_64-efi" ] || err="GRUB x86_64-efi ausente na origem"
+    else
+        [ -d "$ROOT_SRC/usr/lib/grub/i386-pc" ] || err="GRUB i386-pc ausente na origem"
+    fi
+    [ -z "$err" ] || { if [ "$DRY" -eq 1 ]; then warn "firmware $FIRMWARE: $err"; else die "firmware $FIRMWARE inviável: $err" 3; fi; }
+}
+
+check_space_for_copy() {
+    local src_bytes root_bytes
+    src_bytes="$(du -sx -B1 "$ROOT_SRC" 2>/dev/null | awk '{print $1}')"
+    [[ "$src_bytes" =~ ^[0-9]+$ ]] || die "não consegui medir a origem"
+    root_bytes=$(( $(disk_size "$REAL") - $(esp_bytes) - 1024 * 1024 ))
+    [ "$root_bytes" -gt $(( src_bytes + src_bytes / 20 + 512 * 1024 * 1024 )) ] ||
+        die "espaço insuficiente no alvo: origem ${src_bytes} B, raiz ${root_bytes} B"
+}
+
+acquire_lock() {
+    command -v flock >/dev/null 2>&1 || die "flock ausente"
+    exec 9>"$LOCK" || die "não consegui abrir $LOCK"
+    flock -n 9 || die "outra instalação em curso (lock $LOCK)" 3
+    LOCK_HELD=1
+}
+
+setup_log() {
+    mkdir -p "$(dirname "$LOG")" 2>/dev/null || die "não consegui criar $(dirname "$LOG")"
+    : >> "$LOG" || die "não consegui escrever $LOG"
+    chmod 600 "$LOG" 2>/dev/null || true
+    exec > >(tee -a "$LOG") 2>&1
+    LOG_READY=1
+}
+
+cleanup() {
+    local rc=$?
+    if ! tty_state_restore; then
+        log "AVISO: não consegui repor o estado do terminal"
+    fi
+    # O argumento opcional existe para a fixture de teste; o trap EXIT chama
+    # sem argumentos e usa $MNT.
+    local root_dir="${1:-$MNT}" i m cur
+    # Só bloqueia contas se houve erro, a raiz foi montada por esta execução e
+    # ainda está montada. Um MNT preexistente (mesmo com shadow) nunca é tocado.
+    if [ "$rc" -ne 0 ] && [ "$ROOT_MOUNTED" -eq 1 ] &&
+       mountpoint -q "$root_dir" 2>/dev/null; then
+        cur="$(findmnt -no SOURCE --mountpoint "$root_dir" 2>/dev/null || true)"
+        if [ -n "$cur" ] && [ "$(canon "$cur")" = "$(canon "$ROOT_MOUNT_SRC")" ]; then
+            lock_shadow_accounts "$root_dir" 2>/dev/null || true
+        fi
+    fi
+    # Só desmonta o que esta execução montou: um --dry-run ou um erro antes
+    # do mount não pode desmontar um mount alheio em $MNT. A ordem é inversa
+    # (ESP antes da raiz), senão o umount da raiz falha com a ESP dentro.
+    i=$(( ${#CLEANUP_MOUNTS[@]} - 1 ))
+    while [ "$i" -ge 0 ]; do
+        m="${CLEANUP_MOUNTS[$i]}"
+        if [ -n "$m" ] && mountpoint -q "$m" 2>/dev/null; then
+            umount "$m" 2>/dev/null || true
+        fi
+        i=$((i - 1))
+    done
+    # Só remove o diretório que esta execução criou.
+    if [ "$MNT_CREATED" -eq 1 ] && ! mountpoint -q "$root_dir" 2>/dev/null; then
+        rmdir "$root_dir" 2>/dev/null || true
+    fi
+    return "$rc"
+}
+
+on_signal() {
+    local sig="$1"
+    # A reposição do TTY fica no trap EXIT (cleanup): o read interrompido
+    # ainda pode repor o seu próprio estado depois deste handler.
+    if [ "$DESTRUCTIVE" -eq 0 ]; then
+        log "interrompido ($sig) antes de escrever; nada foi alterado"
+        exit 130
+    fi
+    ABORT=1
+    log "sinal $sig recebido durante a escrita: termino o passo atual e paro"
+}
+
+check_abort() {
+    [ "$ABORT" -eq 0 ] || postwipe_die "interrompido por sinal"
+}
+
+on_err() {
+    local rc=$?
+    if ! tty_state_restore; then
+        warn "não consegui repor o estado do terminal"
+    fi
+    if [ "$DESTRUCTIVE" -eq 1 ]; then
+        postwipe_die "falha inesperada (rc=$rc)"
+    fi
+    log "ERRO (rc=$rc) antes de escrever"
+    exit 2
+}
+
+# ------------------------------------------------------------------- inventário
+list_disks() {
+    local path type size model serial wwn rm tran ro live parts
+    local i=0
+    printf 'Discos inteiros detetados (nenhum é escolhido por omissão):\n\n'
+    while IFS= read -r path; do
+        [ -b "$path" ] || continue
+        type="$(disk_type "$path")"
+        [ "$type" = "disk" ] || continue
+        i=$((i + 1))
+        size="$(lsblk -dnro SIZE -- "$path" 2>/dev/null | head -1)"
+        model="$(disk_field MODEL "$path")"
+        serial="$(disk_field SERIAL "$path")"
+        wwn="$(disk_field WWN "$path")"
+        rm="$(disk_field RM "$path")"
+        tran="$(disk_field TRAN "$path")"
+        ro="$(disk_field RO "$path")"
+        live=""
+        [ "$LIVE_STATE" = "ok" ] && [ "$LIVE_DISK" = "$path" ] && live="  [LIVE — não instalar aqui]"
+        printf '%d) %s  %s  %s  serial=%s  %s%s%s\n' \
+            "$i" "$path" "${size:-?}" "${model:-modelo ?}" "${serial:-—}" \
+            "$([ "$rm" = 1 ] && echo removível || echo interno)" \
+            "${tran:+ · $tran}" "$live"
+        parts="$(lsblk -nro PATH,SIZE,FSTYPE,LABEL,MOUNTPOINT -- "$path" 2>/dev/null | sed 1d)"
+        if [ -n "$parts" ]; then
+            printf '%s\n' "$parts" | sed 's/^/     /'
+        else
+            printf '     (sem partições)\n'
+        fi
+        if [ "$ro" = 1 ]; then printf '     (só de leitura)\n'; fi
+        printf '\n'
+        DISKS+=("$path")
+    done < <(lsblk -dnro PATH,TYPE 2>/dev/null | awk '$2 == "disk" { print $1 }' | sort)
+    printf 'Total: %d disco(s).\n' "${#DISKS[@]}"
+}
+
+choose_disk() {
+    local sel n=${#DISKS[@]}
+    [ "$n" -gt 0 ] || die "nenhum disco inteiro encontrado"
+    printf 'Escolhe o disco [1-%d] (Enter cancela): ' "$n"
+    if ! IFS= read -r sel < /dev/tty; then die "entrada terminada; cancelado"; fi
+    [ -n "$sel" ] || { log "cancelado; nada foi alterado"; exit 0; }
+    [[ "$sel" =~ ^[0-9]+$ ]] || die "escolha inválida: $sel"
+    [ "$sel" -ge 1 ] && [ "$sel" -le "$n" ] || die "escolha fora do intervalo: $sel"
+    DISK="${DISKS[$((sel - 1))]}"
+    REAL="$(canon "$DISK")"
+}
+
+show_plan() {
+    local token
+    token="$(confirm_token)"
+    printf '\n=== Plano de instalação (candidato %s) ===\n' "$VERSION"
+    printf 'disco      : %s  %s  %s  (%s GiB)\n' "$REAL" \
+        "$(disk_field MODEL "$REAL" | sed 's/^$/modelo ?/')" \
+        "$(disk_field SERIAL "$REAL" | sed 's/^$/serial —/')" \
+        "$(( $(disk_size "$REAL") / 1024 / 1024 / 1024 ))"
+    printf 'wwn        : %s\ntransporte : %s  removível: %s  ro: %s\n' \
+        "$(disk_field WWN "$REAL" | sed 's/^$/—/')" \
+        "$(disk_field TRAN "$REAL" | sed 's/^$/—/')" \
+        "$(disk_field RM "$REAL" | sed 's/^$/0/')" "$(disk_field RO "$REAL" | sed 's/^$/0/')"
+    printf 'origem live: %s\n' \
+        "$([ "$LIVE_STATE" = ok ] && echo "$LIVE_DISK" || echo "$LIVE_STATE")"
+    printf 'firmware   : %s\nhostname   : %s\ntz         : %s\nlocale     : %s\nautologin  : %s\n' \
+        "$FIRMWARE" "$HOSTNAME_T" "$TZ_T" "$LOCALE_T" \
+        "$([ "$KEEP_AUTOLOGIN" -eq 1 ] && echo sim || echo não)"
+    printf 'partições atuais (serão apagadas):\n'
+    local parts; parts="$(lsblk -nro PATH,SIZE,FSTYPE,LABEL,MOUNTPOINT -- "$REAL" 2>/dev/null | sed 1d)"
+    [ -n "$parts" ] && printf '%s\n' "$parts" | sed 's/^/  /' || printf '  (sem partições)\n'
+    printf 'layout novo:\n'
+    if [ "$FIRMWARE" = "uefi" ]; then
+        printf '  1  ESP   FAT32  %s MiB   (ef00)\n  2  raiz  ext4   resto  (8300)\n' "$ESP_MIB"
+    else
+        printf '  1  BIOS boot  1 MiB  (ef02)\n  2  raiz  ext4  resto  (8300)\n'
+    fi
+    printf 'conta      : nigor (uid 1000, wheel + sudo), root bloqueado\n'
+    printf 'log        : %s\n' "$LOG"
+    if [ "$(disk_field RM "$REAL")" = "1" ]; then
+        warn "o alvo é removível; se for o pendrive da ISO, cancela agora."
+    fi
+    if ! stable_identity "$REAL" >/dev/null; then
+        warn "sem SERIAL/WWN: execute não será permitido (só dry-run)."
+    fi
+    printf '\nConfirmação: escreve  ESCREVER %s  para continuar: ' "$token"
+}
+
+# O eco é desligado antes de cada prompt, não apenas dentro do read -s:
+# entre o fim de uma leitura e o início da seguinte o terminal volta a ter
+# ECHO ligado, e uma resposta rápida podia ser ecoada nessa janela.
+tty_state_save() {
+    local state
+    [ -z "$TTY_STATE" ] || return 0
+    state="$(stty -g < /dev/tty 2>/dev/null)" || return 1
+    [ -n "$state" ] || return 1
+    # Guardar antes de desligar: se o -echo falhar, o estado fica retido
+    # para o cleanup poder repor; não se descarta o estado guardado.
+    TTY_STATE="$state"
+    stty -echo < /dev/tty 2>/dev/null
+}
+
+tty_state_restore() {
+    local state="$TTY_STATE"
+    [ -n "$state" ] || return 0
+    if stty "$state" < /dev/tty 2>/dev/null; then
+        TTY_STATE=""
+        return 0
+    fi
+    # Falha de reposição é reportada ao chamador; o estado fica retido para
+    # uma nova tentativa (cleanup).
+    return 1
+}
+
+read_password() {
+    local p1 p2
+    if ! tty_state_save; then
+        die "não consegui desligar o eco do terminal"
+    fi
+    while :; do
+        printf 'Password para o utilizador nigor (mínimo 8): '
+        if ! IFS= read -rs p1 < /dev/tty; then
+            if ! tty_state_restore; then
+                warn "não consegui repor o estado do terminal"
+            fi
+            die "leitura da password falhou"
+        fi
+        printf '\nRepete a password: '
+        if ! IFS= read -rs p2 < /dev/tty; then
+            if ! tty_state_restore; then
+                warn "não consegui repor o estado do terminal"
+            fi
+            die "leitura da password falhou"
+        fi
+        printf '\n'
+        [ "${#p1}" -ge 8 ] || { warn "mínimo 8 caracteres"; continue; }
+        # O ecrã de login gráfico só aceita ASCII imprimível; uma password com
+        # acentos ficaria impossível de escrever lá.
+        case "$p1" in *[!\ -~]*) warn "usa só letras sem acento, números e símbolos ASCII"; continue ;; esac
+        [ "$p1" = "$p2" ] || { warn "as passwords não coincidem"; continue; }
+        PW1="$p1"; PW2="$p2"
+        if ! tty_state_restore; then
+            die "não consegui repor o estado do terminal"
+        fi
+        return 0
+    done
+}
+
+confirm_target() {
+    local token answer
+    token="$(confirm_token)"
+    if ! IFS= read -r answer < /dev/tty; then die "confirmação não lida; abortado"; fi
+    [ "$answer" = "ESCREVER $token" ] || die "confirmação não coincide; abortado"
+    log "confirmado pelo utilizador: $REAL"
+}
+
+revalidate() {
+    local now reason
+    refresh_live_state
+    [ "$LIVE_STATE" != "unknown" ] || die "origem live desconhecida; recuso escrever" 3
+    reason="$(unsafe_reason "$REAL")"
+    [ -z "$reason" ] || die "alvo deixou de ser seguro: $reason" 3
+    now="$(snapshot "$REAL")" || die "não consegui reler o disco" 3
+    [ "$now" = "$SNAP" ] || die "identidade/topologia do disco mudou desde o plano; recomeça" 3
+    check_firmware_support
+}
+
+# Última barreira, o mais perto possível do wipe: estado live, mounts/swap/
+# holders e identidade rereados imediatamente antes de DESTRUCTIVE=1.
+final_guard() {
+    local reason now
+    refresh_live_state
+    [ "$LIVE_STATE" != "unknown" ] || die "origem live desconhecida; recuso escrever" 3
+    reason="$(unsafe_reason "$REAL")"
+    [ -z "$reason" ] || die "alvo deixou de ser seguro: $reason" 3
+    now="$(snapshot "$REAL")" || die "não consegui reler o disco" 3
+    [ "$now" = "$SNAP" ] || die "identidade/topologia do disco mudou; recomeça" 3
+    check_firmware_support
+}
+
+# ------------------------------------------------------------------- execução
+configure_system() {
+    export NIGOR_HOSTNAME="$HOSTNAME_T" NIGOR_TZ="$TZ_T" NIGOR_LOCALE="$LOCALE_T"
+    export NIGOR_FIRMWARE="$FIRMWARE" NIGOR_DISK="$REAL" NIGOR_KEEP_AUTOLOGIN="$KEEP_AUTOLOGIN"
+
+    arch-chroot "$MNT" /bin/bash -s <<'EOS' || postwipe_die "configuração no chroot falhou"
+set -Eeuo pipefail
+
+printf '%s\n' "$NIGOR_HOSTNAME" > /etc/hostname
+printf '127.0.0.1 localhost\n::1 localhost\n127.0.1.1 %s.localdomain %s\n' \
+    "$NIGOR_HOSTNAME" "$NIGOR_HOSTNAME" > /etc/hosts
+
+ln -sf "/usr/share/zoneinfo/$NIGOR_TZ" /etc/localtime
+hwclock --systohc 2>/dev/null || true
+
+if [ -f /etc/locale.gen ]; then
+    if grep -qE "^#?[[:space:]]*${NIGOR_LOCALE} UTF-8" /etc/locale.gen; then
+        sed -i "s/^#\\?[[:space:]]*${NIGOR_LOCALE} UTF-8/${NIGOR_LOCALE} UTF-8/" /etc/locale.gen
+        locale-gen
+    fi
+fi
+printf 'LANG=%s\n' "$NIGOR_LOCALE" > /etc/locale.conf
+
+# Identidade: o sistema instalado não é a sessão live.
+rm -f /etc/os-release
+cat > /etc/os-release <<'OSR'
+NAME="NigorOS"
+PRETTY_NAME="NigorOS 1.0 PAP"
+ID=nigoros
+ID_LIKE=arch
+VERSION="1.0-pap"
+VERSION_ID=1.0
+VERSION_CODENAME="pap"
+ANSI_COLOR="1;31"
+OSR
+rm -f /etc/motd
+
+# Resíduos do live que não pertencem ao sistema instalado.
+rm -rf /boot/syslinux
+rm -f /etc/systemd/system/choose-mirror.service \
+      /etc/systemd/system/livecd-talk.service \
+      /etc/systemd/system/pacman-init.service
+rm -f /etc/systemd/system/multi-user.target.wants/choose-mirror.service \
+      /etc/systemd/system/multi-user.target.wants/livecd-talk.service \
+      /etc/systemd/system/multi-user.target.wants/pacman-init.service
+
+# Um único gestor de rede: o payload usa NetworkManager. A ISO r11 tem o
+# socket em sockets.target.wants, o wait-online e o alias dbus; remover só do
+# multi-user não chega. Mascarar/mascarar por symlink é verificável offline.
+for u in systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service; do
+    rm -f "/etc/systemd/system/sockets.target.wants/$u" \
+          "/etc/systemd/system/multi-user.target.wants/$u" \
+          "/etc/systemd/system/$u"
+    ln -sfn /dev/null "/etc/systemd/system/$u"
+    [ "$(readlink -f "/etc/systemd/system/$u")" = /dev/null ] || {
+        echo "mask de $u falhou" >&2; exit 1
+    }
+done
+rm -f /etc/systemd/system/dbus-org.freedesktop.network1.service
+rm -rf /etc/systemd/system/systemd-networkd-wait-online.service.d
+rm -f /etc/ssh/sshd_config.d/10-archiso.conf
+
+if [ ! -f /boot/vmlinuz-linux ]; then
+    kv="$(ls -1 /usr/lib/modules 2>/dev/null | sort -V | tail -1)"
+    if [ -z "$kv" ] || [ ! -f "/usr/lib/modules/$kv/vmlinuz" ]; then
+        echo "kernel do pacote linux ausente em /usr/lib/modules" >&2; exit 1
+    fi
+    cp "/usr/lib/modules/$kv/vmlinuz" /boot/vmlinuz-linux
+fi
+
+cat > /etc/mkinitcpio.d/linux.preset <<'PRESET'
+ALL_config="/etc/mkinitcpio.conf"
+ALL_kver="/boot/vmlinuz-linux"
+PRESETS=('default' 'fallback')
+default_image="/boot/initramfs-linux.img"
+fallback_image="/boot/initramfs-linux-fallback.img"
+fallback_options="-S autodetect"
+PRESET
+
+if grep -q 'archiso' /etc/mkinitcpio.conf; then
+    echo "HOOKS ainda contém archiso em /etc/mkinitcpio.conf" >&2; exit 1
+fi
+[ -f /etc/vconsole.conf ] || printf 'KEYMAP=us\nFONT=\n' > /etc/vconsole.conf
+mkinitcpio -P
+
+rm -f /etc/sudoers.d/10-nigor-live
+mkdir -p /etc/sudoers.d
+printf '%%wheel ALL=(ALL:ALL) ALL\n' > /etc/sudoers.d/10-nigor-wheel
+chmod 0440 /etc/sudoers.d/10-nigor-wheel
+visudo -cf /etc/sudoers.d/10-nigor-wheel >/dev/null
+
+id -u nigor >/dev/null 2>&1 || useradd -m -u 1000 -G wheel -s /bin/bash nigor
+usermod -aG wheel nigor
+usermod -c "NigorOS" nigor
+# NUNCA usermod -U: na origem live o hash pode estar vazio. A conta fica
+# bloqueada até set_password definir uma password válida.
+passwd -l root >/dev/null
+passwd -l nigor >/dev/null 2>&1 || true
+
+if [ "$NIGOR_KEEP_AUTOLOGIN" != "1" ]; then
+    rm -f /etc/systemd/system/getty@tty1.service.d/autologin.conf
+    rmdir /etc/systemd/system/getty@tty1.service.d 2>/dev/null || true
+fi
+
+systemd-machine-id-setup >/dev/null 2>&1 || true
+systemctl enable NetworkManager >/dev/null 2>&1 || true
+
+# O GRUB fica para install_bootloader(), depois da password válida: tornar
+# o alvo bootável é o último passo.
+EOS
+}
+
+set_password() {
+    local hash
+    printf 'nigor:%s\n' "$PW1" | arch-chroot "$MNT" chpasswd || postwipe_die "chpasswd falhou"
+    hash="$(arch-chroot "$MNT" getent shadow nigor 2>/dev/null | awk -F: '{print $2}')"
+    [[ "$hash" == \$* ]] || postwipe_die "hash da password não foi definido"
+    [[ "$hash" != !* ]] || postwipe_die "conta nigor ficou bloqueada após chpasswd"
+    unset PW1 PW2
+}
+
+install_bootloader() {
+    export NIGOR_FIRMWARE="$FIRMWARE" NIGOR_DISK="$REAL"
+    arch-chroot "$MNT" /bin/bash -s <<'EOS' || postwipe_die "bootloader falhou"
+set -Eeuo pipefail
+if [ -f /etc/default/grub ]; then
+    sed -i 's/^GRUB_DISTRIBUTOR=.*/GRUB_DISTRIBUTOR="NigorOS"/' /etc/default/grub
+    # Nunca procurar outros sistemas (Windows) no alvo.
+    if grep -q '^GRUB_DISABLE_OS_PROBER=' /etc/default/grub; then
+        sed -i 's/^GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=true/' /etc/default/grub
+    else
+        printf 'GRUB_DISABLE_OS_PROBER=true\n' >> /etc/default/grub
+    fi
+fi
+
+if [ "$NIGOR_FIRMWARE" = "uefi" ]; then
+    grub-install --target=x86_64-efi --efi-directory=/boot/efi \
+        --bootloader-id=NIGOROS --recheck
+else
+    grub-install --target=i386-pc --recheck "$NIGOR_DISK"
+fi
+grep -qx 'GRUB_DISABLE_OS_PROBER=true' /etc/default/grub || { echo "os-prober não está desativado" >&2; exit 1; }
+grub-mkconfig -o /boot/grub/grub.cfg >/dev/null
+
+[ -s /boot/grub/grub.cfg ] || { echo "grub.cfg vazio" >&2; exit 1; }
+ls /boot/vmlinuz-* >/dev/null 2>&1 || { echo "kernel ausente em /boot" >&2; exit 1; }
+ls /boot/initramfs-*.img >/dev/null 2>&1 || { echo "initramfs ausente em /boot" >&2; exit 1; }
+if [ "$NIGOR_FIRMWARE" = "uefi" ]; then
+    [ -f /boot/efi/EFI/NIGOROS/grubx64.efi ] || { echo "grubx64.efi ausente na ESP" >&2; exit 1; }
+fi
+EOS
+}
+
+# Valida a tabela GPT e os nós antes de formatar. O sgdisk mostra LBAs no
+# sector lógico real do disco (blockdev --getss; 4096 em 4Kn), não em 512 B.
+validate_gpt_layout() {
+    local p1="$1" p2="$2" n node parent partn info first last bytes node_bytes
+    [ "$(partitions "$REAL" | wc -l | tr -d ' ')" -eq 2 ] ||
+        postwipe_die "a tabela não tem exactamente duas partições"
+    for n in 1 2; do
+        node="$(part_path "$REAL" "$n")"
+        [ -n "$node" ] || postwipe_die "partição $n ausente do kernel"
+        if [ "$n" -eq 1 ]; then [ "$node" = "$p1" ] || postwipe_die "nó 1 inesperado";
+        else [ "$node" = "$p2" ] || postwipe_die "nó 2 inesperado"; fi
+        [ "$(disk_type "$node")" = "part" ] || postwipe_die "$node não é partição"
+        parent="$(lsblk -no PKNAME "$node" 2>/dev/null | head -1)"
+        [ "$parent" = "$(basename "$REAL")" ] || postwipe_die "$node não pertence a $REAL"
+        partn="$(lsblk -no PARTN "$node" 2>/dev/null | head -1)"
+        [ "$partn" = "$n" ] || postwipe_die "$node tem PARTN=$partn (esperado $n)"
+        info="$(sgdisk -i "$n" "$REAL" 2>/dev/null)" || postwipe_die "sgdisk -i $n falhou"
+        first="$(printf '%s\n' "$info" | sed -n 's/^First sector: \([0-9][0-9]*\).*/\1/p')"
+        last="$(printf '%s\n' "$info" | sed -n 's/^Last sector: \([0-9][0-9]*\).*/\1/p')"
+        [[ "$first" =~ ^[0-9]+$ && "$last" =~ ^[0-9]+$ ]] ||
+            postwipe_die "setores ilegíveis na partição $n"
+        [ "$first" -ge 34 ] || postwipe_die "início inválido na partição $n"
+        [ "$last" -ge "$first" ] || postwipe_die "fim inválido na partição $n"
+        # LBAs do sgdisk são sectores lógicos reais (4Kn = 4096), não 512.
+        local ss
+        ss="$(blockdev --getss "$REAL" 2>/dev/null)"
+        [[ "$ss" =~ ^[0-9]+$ ]] || postwipe_die "sector lógico ilegível em $REAL"
+        bytes="$(gpt_bytes "$first" "$last" "$ss")" ||
+            postwipe_die "geometria inválida na partição $n"
+        node_bytes="$(lsblk -bno SIZE "$node" 2>/dev/null | tr -d ' ')"
+        [ "$node_bytes" = "$bytes" ] ||
+            postwipe_die "tamanho de $node não confere com a GPT ($node_bytes != $bytes)"
+        if [ "$n" -eq 1 ]; then
+            if [ "$FIRMWARE" = "uefi" ]; then
+                printf '%s' "$info" | grep -q 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' ||
+                    postwipe_die "tipo GPT da ESP errado"
+                printf '%s' "$info" | grep -q "Partition name: 'NIGOROS_ESP'" ||
+                    postwipe_die "nome da ESP errado"
+            else
+                printf '%s' "$info" | grep -q '21686148-6449-6E6F-744E-656564454649' ||
+                    postwipe_die "tipo GPT BIOS errado"
+                printf '%s' "$info" | grep -q "Partition name: 'NIGOROS_BIOS'" ||
+                    postwipe_die "nome da partição BIOS errado"
+            fi
+        else
+            printf '%s' "$info" | grep -q '0FC63DAF-8483-4772-8E79-3D69D8477DE4' ||
+                postwipe_die "tipo GPT da raiz errado"
+            printf '%s' "$info" | grep -q "Partition name: 'NIGOROS_ROOT'" ||
+                postwipe_die "nome da raiz errado"
+        fi
+    done
+    sgdisk -v "$REAL" >/dev/null 2>&1 || postwipe_die "sgdisk -v rejeitou a tabela"
+}
+
+install_disk() {
+    local p1 p2 entry
+    mark final-guard start
+    final_guard
+    # MNT só pode ser montado se estiver vazio e não for symlink/mount alheio.
+    if [ -L "$MNT" ]; then die "$MNT é symlink; recuso" 3; fi
+    if [ -e "$MNT" ] && [ ! -d "$MNT" ]; then die "$MNT existe e não é diretório; recuso" 3; fi
+    if mountpoint -q "$MNT"; then die "$MNT já está montado; recuso" 3; fi
+    if [ -d "$MNT" ]; then
+        entry="$(find "$MNT" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ||
+            die "não consegui ler $MNT; recuso" 3
+        [ -z "$entry" ] || die "$MNT não está vazio; recuso" 3
+    fi
+    mark final-guard ok
+    mark wipe start
+    DESTRUCTIVE=1
+    log "a apagar assinaturas e GPT em $REAL"
+    wipefs -a "$REAL" >/dev/null 2>&1 || postwipe_die "wipefs falhou"
+    check_abort
+    sgdisk --zap-all "$REAL" >/dev/null || postwipe_die "sgdisk --zap-all falhou"
+    check_abort
+
+    if [ "$FIRMWARE" = "uefi" ]; then
+        sgdisk -n 1:0:+"${ESP_MIB}"M -t 1:ef00 -c 1:NIGOROS_ESP "$REAL" >/dev/null ||
+            postwipe_die "criação da ESP falhou"
+    else
+        sgdisk -n 1:0:+1M -t 1:ef02 -c 1:NIGOROS_BIOS "$REAL" >/dev/null ||
+            postwipe_die "criação da partição BIOS falhou"
+    fi
+    sgdisk -n 2:0:0 -t 2:8300 -c 2:NIGOROS_ROOT "$REAL" >/dev/null ||
+        postwipe_die "criação da raiz falhou"
+    if ! partprobe "$REAL" >/dev/null 2>&1; then
+        partx -u "$REAL" >/dev/null 2>&1 ||
+            postwipe_die "releitura da tabela falhou (partprobe/partx)"
+    fi
+    udevadm settle --timeout=10 >/dev/null 2>&1 || postwipe_die "udevadm settle falhou"
+    check_abort
+
+    local i
+    for i in $(seq 1 40); do
+        p1="$(part_path "$REAL" 1)"
+        p2="$(part_path "$REAL" 2)"
+        [ -n "$p1" ] && [ -n "$p2" ] && break
+        udevadm settle --timeout=10 >/dev/null 2>&1 || postwipe_die "udevadm settle falhou"
+        sleep 0.25
+    done
+    [ -n "${p1:-}" ] && [ -n "${p2:-}" ] || postwipe_die "partições não apareceram após partprobe"
+    validate_gpt_layout "$p1" "$p2"
+    # A nova tabela pode auto-montar ou activar swap/holders: reconfirmar antes
+    # do mkfs, não só a geometria.
+    local post=""
+    post="$(unsafe_reason "$REAL")" || post="falha ao reler estado do disco"
+    [ -z "$post" ] || postwipe_die "alvo inseguro após criar a GPT: $post"
+    mark wipe ok
+
+    local root_part="$p2" esp_part=""
+    if [ "$FIRMWARE" = "uefi" ]; then
+        esp_part="$p1"
+        mkfs.vfat -F32 -n NIGOROS_EFI "$esp_part" >/dev/null || postwipe_die "mkfs.vfat falhou"
+    fi
+    mkfs.ext4 -F -L NIGOROS_ROOT "$root_part" >/dev/null || postwipe_die "mkfs.ext4 falhou"
+    check_abort
+
+    local root_uuid esp_uuid=""
+    root_uuid="$(blkid -s UUID -o value "$root_part")"
+    [ -n "$root_uuid" ] || postwipe_die "sem UUID para $root_part"
+    [ -n "$esp_part" ] && esp_uuid="$(blkid -s UUID -o value "$esp_part")"
+
+    if [ ! -d "$MNT" ]; then mkdir -p "$MNT" || postwipe_die "não consegui criar $MNT"; MNT_CREATED=1; fi
+    mount "$root_part" "$MNT" || postwipe_die "mount da raiz falhou"
+    ROOT_MOUNTED=1
+    ROOT_MOUNT_SRC="$root_part"
+    CLEANUP_MOUNTS+=("$MNT")
+    if [ -n "$esp_part" ]; then
+        mkdir -p "$MNT/boot/efi"
+        mount "$esp_part" "$MNT/boot/efi" || postwipe_die "mount da ESP falhou"
+        CLEANUP_MOUNTS+=("$MNT/boot/efi")
+    fi
+
+    mark copy start
+    log "a copiar a origem live para $root_part"
+    rsync -aHAX --numeric-ids --one-file-system \
+        --exclude '/proc/*' --exclude '/sys/*' --exclude '/dev/*' --exclude '/run/*' \
+        --exclude '/tmp/*' --exclude '/var/tmp/*' --exclude '/mnt/*' --exclude '/media/*' \
+        --exclude '/lost+found' --exclude '/var/log/*' --exclude '/etc/fstab' \
+        --exclude '/root/.bash_history' --exclude '/home/*/.bash_history' \
+        "$ROOT_SRC/" "$MNT/" || postwipe_die "rsync falhou"
+    check_abort
+    mark copy ok
+
+    # P0: a origem live tem hashes vazios e NOPASSWD/autologin. Bloquear
+    # imediatamente, antes de qualquer configuração e muito antes do GRUB.
+    [ -f "$MNT/etc/shadow" ] || postwipe_die "alvo sem /etc/shadow após a cópia"
+    lock_shadow_accounts "$MNT" || postwipe_die "não consegui bloquear root/nigor no alvo"
+    rm -f "$MNT/etc/sudoers.d/10-nigor-live"
+    rm -f "$MNT/etc/systemd/system/getty@tty1.service.d/autologin.conf"
+    rmdir "$MNT/etc/systemd/system/getty@tty1.service.d" 2>/dev/null || true
+
+    rm -f "$MNT"/etc/mkinitcpio.conf.d/archiso.conf \
+          "$MNT"/etc/mkinitcpio.d/archiso.preset \
+          "$MNT"/etc/systemd/system/multi-user.target.wants/mkinitcpio-archiso.service 2>/dev/null || true
+    rm -f "$MNT"/usr/lib/systemd/system/*archiso*.service 2>/dev/null || true
+    rm -f "$MNT"/etc/machine-id "$MNT"/var/lib/dbus/machine-id 2>/dev/null || true
+    rm -f "$MNT"/etc/ssh/ssh_host_* 2>/dev/null || true
+
+    local fstab
+    if [ -n "$esp_part" ]; then
+        fstab="UUID=$root_uuid  /          ext4  rw,relatime  0 1
+UUID=$esp_uuid  /boot/efi  vfat  rw,relatime,fmask=0077,dmask=0077,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro  0 2"
+    else
+        fstab="UUID=$root_uuid  /  ext4  rw,relatime  0 1"
+    fi
+    printf '%s\n' "$fstab" > "$MNT/etc/fstab"
+
+    mark configure start
+    log "a configurar o sistema instalado (chroot)"
+    configure_system
+    check_abort
+
+    # Password válida antes de tornar o disco bootável.
+    set_password
+    check_abort
+    install_bootloader
+    check_abort
+
+    log "a verificar o resultado"
+    [ "$(findmnt -no SOURCE "$MNT")" = "$root_part" ] || postwipe_die "a raiz montada não é $root_part"
+    grep -q "UUID=$root_uuid" "$MNT/etc/fstab" || postwipe_die "fstab sem UUID da raiz"
+    [ -f "$MNT/boot/grub/grub.cfg" ] || postwipe_die "grub.cfg ausente"
+    grep -q 'PRETTY_NAME="NigorOS 1.0 PAP"' "$MNT/etc/os-release" || postwipe_die "os-release não foi actualizado"
+    [ ! -e "$MNT/etc/systemd/system/getty@tty1.service.d/autologin.conf" ] || postwipe_die "autologin ainda presente"
+    [ ! -e "$MNT/etc/sudoers.d/10-nigor-live" ] || postwipe_die "sudoers live ainda presente"
+    [ ! -e "$MNT/etc/ssh/sshd_config.d/10-archiso.conf" ] ||
+        postwipe_die "override sshd do live ainda presente"
+    grep -qx 'GRUB_DISABLE_OS_PROBER=true' "$MNT/etc/default/grub" ||
+        postwipe_die "os-prober não está desativado no alvo"
+    [ -s "$MNT/etc/machine-id" ] || postwipe_die "machine-id ausente"
+    [ ! -e "$MNT/boot/syslinux" ] || postwipe_die "resíduo /boot/syslinux presente"
+    for u in systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service; do
+        [ "$(readlink -f "$MNT/etc/systemd/system/$u")" = "/dev/null" ] ||
+            postwipe_die "$u não está mascarado no alvo"
+    done
+    [ ! -e "$MNT/etc/systemd/system/dbus-org.freedesktop.network1.service" ] ||
+        postwipe_die "alias dbus do networkd ainda presente"
+    local nh rh
+    nh="$(awk -F: '$1 == "nigor" { print $2 }' "$MNT/etc/shadow")"
+    rh="$(awk -F: '$1 == "root" { print $2 }' "$MNT/etc/shadow")"
+    [[ "$nh" == \$* ]] || postwipe_die "password de nigor sem hash válido"
+    case "$nh" in '!'*) postwipe_die "conta nigor ficou bloqueada após a instalação";; esac
+    account_locked "$rh" || postwipe_die "root não está bloqueado"
+    if [ "$FIRMWARE" = "uefi" ]; then
+        [ -f "$MNT/boot/efi/EFI/NIGOROS/grubx64.efi" ] || postwipe_die "GRUB ausente na ESP"
+    fi
+
+    mkdir -p "$MNT/var/log"
+    cp -f "$LOG" "$MNT/var/log/nigor-install.log" 2>/dev/null || true
+    chmod 600 "$MNT/var/log/nigor-install.log" 2>/dev/null || true
+    sync
+    if mountpoint -q "$MNT/boot/efi"; then umount "$MNT/boot/efi"; fi
+    umount "$MNT"
+    ROOT_MOUNTED=0
+    if [ "$MNT_CREATED" -eq 1 ]; then rmdir "$MNT" 2>/dev/null || true; fi
+    mark done ok
+
+    log "instalação concluída em $REAL ($FIRMWARE)"
+    cat <<EOF
+
+Pronto. Remove a ISO/pen e arranca do disco.
+
+  raiz      : UUID=$root_uuid (ext4)
+$( [ -n "$esp_part" ] && printf '  ESP       : UUID=%s (FAT32)\n' "$esp_uuid" )
+  bootloader: GRUB ($FIRMWARE)
+  conta     : nigor (password definida agora), root bloqueado, sudo via wheel
+  log       : /var/log/nigor-install.log (no sistema instalado)
+
+Se o firmware não arrancar sozinho, escolhe o disco na lista de boot.
+EOF
+}
+
+# ----------------------------------------------------------------------- main
+main() {
+    local arg
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --interactive) INTERACTIVE=1; shift ;;
+            --disk)        DISK="${2:-}"; shift 2 ;;
+            --firmware)    FIRMWARE="${2:-}"; shift 2 ;;
+            --hostname)    HOSTNAME_T="${2:-}"; shift 2 ;;
+            --timezone)    TZ_T="${2:-}"; shift 2 ;;
+            --locale)      LOCALE_T="${2:-}"; shift 2 ;;
+            --esp-mib)     ESP_MIB="${2:-}"; shift 2 ;;
+            --keep-autologin) KEEP_AUTOLOGIN=1; shift ;;
+            --dry-run)     DRY=1; shift ;;
+            --yes)         usage >&2; die "--yes foi removido: a confirmação escrita é obrigatória" ;;
+            -h|--help)     usage; exit 0 ;;
+            *)             usage >&2; die "opção desconhecida: $1" ;;
+        esac
+    done
+
+    [ -n "$DISK" ] || [ "$INTERACTIVE" -eq 1 ] || { usage >&2; die "--disk ou --interactive é obrigatório"; }
+    case "$FIRMWARE" in auto|bios|uefi) ;; *) die "--firmware deve ser auto, bios ou uefi" ;; esac
+    [[ "$ESP_MIB" =~ ^[0-9]+$ ]] || die "--esp-mib deve ser um número"
+    [ "$ESP_MIB" -ge 260 ] || die "--esp-mib mínimo é 260"
+    validate_hostname "$HOSTNAME_T" || die "hostname inválido: $HOSTNAME_T"
+    if [ "$DRY" -eq 0 ]; then
+        [ "$(id -u)" -eq 0 ] || die "correr com sudo (root é necessário para particionar)"
+        [ -r /dev/tty ] && [ -w /dev/tty ] || die "modo interactivo exige um terminal (/dev/tty)"
+    elif [ "$INTERACTIVE" -eq 1 ]; then
+        [ -r /dev/tty ] || die "--interactive --dry-run exige /dev/tty para escolher"
+    fi
+
+    require_tools
+    require_origin
+    validate_timezone "$TZ_T" || die "timezone inválida ou ausente: $TZ_T"
+    validate_locale "$LOCALE_T" || die "locale inválida ou ausente em /etc/locale.gen: $LOCALE_T"
+
+    if [ "$DRY" -eq 0 ]; then
+        setup_log
+        acquire_lock
+    fi
+    trap cleanup EXIT
+    trap 'on_signal INT' INT
+    trap 'on_signal TERM' TERM
+    trap 'on_signal HUP' HUP
+    trap on_err ERR
+
+    refresh_live_state
+    log "candidato $VERSION; origem live: $([ "$LIVE_STATE" = ok ] && echo "$LIVE_DISK" || echo "$LIVE_STATE")"
+
+    DISKS=()
+    if [ "$INTERACTIVE" -eq 1 ] && [ -z "$DISK" ]; then
+        list_disks
+        choose_disk
+    elif [ "$INTERACTIVE" -eq 1 ]; then
+        list_disks
+        REAL="$(canon "$DISK")"
+        log "disco indicado: $DISK"
+    else
+        REAL="$(canon "$DISK")"
+    fi
+
+    [ -b "$REAL" ] || die "disco inexistente ou não é bloco: ${DISK:-$REAL}"
+    [ "$(disk_type "$REAL")" = "disk" ] || die "$REAL não é um disco inteiro" 3
+
+    if [ "$FIRMWARE" = "auto" ]; then
+        if [ -d /sys/firmware/efi ]; then FIRMWARE="uefi"; else FIRMWARE="bios"; fi
+    fi
+    check_esp_fits
+    check_firmware_support
+
+    local reason
+    refresh_live_state
+    reason="$(unsafe_reason "$REAL")"
+    if [ -n "$reason" ]; then
+        if [ "$DRY" -eq 1 ]; then warn "alvo não instalável: $reason"; else die "alvo inseguro: $reason" 3; fi
+    fi
+    # Verificações caras ficam antes do plano; depois do plano só o barato.
+    if [ "$DRY" -eq 0 ]; then check_space_for_copy; fi
+
+    SNAP="$(snapshot "$REAL")" || die "não consegui ler identidade/geometria/sequência de $REAL" 3
+    show_plan
+    if [ "$DRY" -eq 1 ]; then
+        printf '\n'
+        log "dry-run: nada foi escrito em $REAL"
+        exit 0
+    fi
+
+    confirm_target
+    read_password
+
+    mark revalidate start
+    revalidate
+    mark revalidate ok
+
+    install_disk
+}
+
+# Permite testar funções sem executar a instalação.
+if [ "${NIGOR_INSTALL_LIB_ONLY:-0}" = "1" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
+main "$@"

@@ -1,0 +1,796 @@
+#include "../ui/display_geometry.h"
+#include "../ui/appearance.h"
+// nigor-settings — reconstrução comportamental (RE) de settings.cpp.
+// Mapa: buildPages/buildTheme/colorList/colorPopupRect/colorPopupHit/
+// drawAll/drawStr/hexColor/getLocalBin + rótulos UI extraídos do ELF.
+// Editor de configuração em camadas: lê sistema+utilizador, grava APENAS no
+// ficheiro do utilizador (sem sudo), com gravacao atomica e erros explicitos.
+// --selftest: round-trip headless de config (sem X). --probe: mapeia e sai.
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+#include <X11/Xutil.h>
+#include "ember.h"
+
+#include <cstdio>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <csignal>
+#include <dirent.h>
+#include <string>
+#include <vector>
+
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <ctime>
+#include <unistd.h>
+#include <limits.h>
+
+namespace {
+
+// ---- paleta (colorList do original + Flow) ----
+const char* kPalette[] = {
+    "#0e1016", "#12141c", "#171923", "#18202c", "#1f2632", "#292e3b",
+    "#344054", "#353b4b", "#4b5363", "#667085", "#9aa3b2", "#b8c0cc",
+    "#c7cedb", "#d8dee8", "#e6eaf0", "#eef2f7", "#f5f6f8", "#fafbfc",
+    "#ffffff", "#722f37", "#8f3d4a", "#9b4652", "#d16a86", "#e88ea6",
+    "#0a7a24", "#66bb6a", "#c62828", "#ef5350", "#8b0000", "#e0798a",
+};
+constexpr int nPalette = sizeof kPalette / sizeof kPalette[0];
+
+// ---- modelo de config ----
+struct KV { std::string sec, key, val; };
+std::vector<KV> conf;
+
+std::string getLocalBin() {
+    const char* loc = getenv("NIGOR_LOCAL");
+    return (loc && *loc) ? std::string(loc) + "/bin" : std::string("/nigor/bin");
+}
+std::string sysConfPath() {
+    const char* loc = getenv("NIGOR_LOCAL");
+    return (loc && *loc) ? std::string(loc) + "/etc/nigor/settings.conf"
+                         : std::string("/nigor/etc/nigor/settings.conf");
+}
+std::string userConfPath() {
+    const char* env = getenv("NIGOR_USER_CONF");
+    if (env && *env) return env;
+    const char* test = getenv("NIGOR_SETTINGS_TEST");
+    if (test && *test) return test;
+    std::string home = getenv("HOME") ? getenv("HOME") : "";
+    (void)home;
+    return nigor_appearance::userPath();
+}
+
+void parseInto(const std::string& path) {
+    FILE* f = fopen(path.c_str(), "r");
+    if (!f) return;
+    char line[256], sec[64] = "";
+    while (fgets(line, sizeof line, f)) {
+        char* p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        size_t n = strlen(p);
+        while (n && (p[n-1] == '\n' || p[n-1] == '\r')) p[--n] = 0;
+        if (!*p || *p == '#') continue;
+        if (*p == '[') {
+            char* e = strchr(p, ']');
+            if (e) { *e = 0; snprintf(sec, sizeof sec, "%s", p + 1); }
+            continue;
+        }
+        char* eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = 0;
+        KV kv;
+        kv.sec = sec;
+        kv.key = p;
+        kv.val = eq + 1;
+        for (auto& c : conf)
+            if (c.sec == kv.sec && c.key == kv.key) { c.val = kv.val; goto next; }
+        conf.push_back(kv);
+      next:;
+    }
+    fclose(f);
+}
+
+std::string& ref(const std::string& sec, const std::string& key) {
+    for (auto& c : conf)
+        if (c.sec == sec && c.key == key) return c.val;
+    conf.push_back({sec, key, ""});
+    return conf.back().val;
+}
+
+std::string get(const std::string& sec, const std::string& key,
+                const std::string& def = "") {
+    for (auto& c : conf)
+        if (c.sec == sec && c.key == key) return c.val;
+    return def;
+}
+
+bool makeDirectories(const std::string& path) {
+    if (path.empty()) { errno = EINVAL; return false; }
+    std::string current = path[0] == '/' ? "/" : "";
+    size_t pos = path[0] == '/' ? 1 : 0;
+    while (pos < path.size()) {
+        size_t end = path.find('/', pos);
+        if (end == std::string::npos) end = path.size();
+        if (end > pos) {
+            if (!current.empty() && current.back() != '/') current += '/';
+            current.append(path, pos, end - pos);
+            if (mkdir(current.c_str(), 0755) != 0 && errno != EEXIST)
+                return false;
+            struct stat st{};
+            if (stat(current.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+                return false;
+        }
+        pos = end + 1;
+    }
+    return true;
+}
+
+bool saveUser() {
+    const std::string path = userConfPath();
+    const size_t slash = path.rfind('/');
+    if (path.empty() || slash == std::string::npos || slash + 1 == path.size()) {
+        errno = EINVAL;
+        perror("nigor-settings: caminho de configuracao");
+        return false;
+    }
+    const std::string dir = slash == 0 ? "/" : path.substr(0, slash);
+    if (!makeDirectories(dir)) { perror("nigor-settings: mkdir"); return false; }
+
+    std::string tmp = path + ".tmpXXXXXX";
+    std::vector<char> temp(tmp.begin(), tmp.end());
+    temp.push_back('\0');
+    int fd = mkstemp(temp.data());
+    if (fd < 0) { perror("nigor-settings: mkstemp"); return false; }
+    FILE* f = fdopen(fd, "w");
+    if (!f) {
+        int saved = errno;
+        close(fd);
+        unlink(temp.data());
+        errno = saved;
+        perror("nigor-settings: fdopen");
+        return false;
+    }
+    bool ok = fprintf(f, "# NigorOS - configuracao do utilizador (override)\n"
+                         "# Gerado por nigor-settings.\n") >= 0;
+    std::string curSec;
+    for (auto& c : conf) {
+        if (c.sec != curSec) {
+            curSec = c.sec;
+            ok = ok && fprintf(f, "\n[%s]\n", c.sec.c_str()) >= 0;
+        }
+        ok = ok && fprintf(f, "%s=%s\n", c.key.c_str(), c.val.c_str()) >= 0;
+    }
+    if (fflush(f) != 0) ok = false;
+    if (ok && fsync(fd) != 0) ok = false;
+    if (fclose(f) != 0) ok = false;
+    if (ok && rename(temp.data(), path.c_str()) == 0) return true;
+    int saved = errno ? errno : EIO;
+    unlink(temp.data());
+    errno = saved;
+    perror("nigor-settings: falha ao salvar configuracao");
+    return false;
+}
+
+// ---- páginas/linhas ----
+enum Ctrl { TOGGLE, STEPPER, CHOICE, COLOR, ACTION, INFO };
+struct Row {
+    std::string label, hint, sec, key, unit;
+    std::vector<std::string> options;
+    int lo = 0, hi = 0, step = 1;
+    Ctrl type;
+};
+struct Page { std::string name, sub; std::vector<Row> rows; };
+std::vector<Page> pages;
+
+void buildPages() {
+    pages.clear();
+    {
+        Page p{"Personalizacao", "Tema, cores e fonte", {}};
+        p.rows.push_back({"Claro ou escuro", "tema", "appearance", "theme",
+                          "", {"dark", "light"}, 0, 0, 1, CHOICE});
+        p.rows.push_back({"Cor de destaque", "", "appearance", "accent_color",
+                          "", {}, 0, 0, 1, COLOR});
+        p.rows.push_back({"Tamanho da fonte", "em pontos", "appearance",
+                          "font_size", "", {}, 10, 16, 2, STEPPER});
+        pages.push_back(p);
+    }
+    {
+        Page p{"Area de trabalho", "Icones, grelha e wallpaper", {}};
+        p.rows.push_back({"Mostrar icones", "", "desktop", "show_icons", "",
+                          {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Mostrar grelha", "", "desktop", "show_grid", "",
+                          {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Icones", "px", "desktop", "icon_size", "", {}, 32,
+                          96, 8, STEPPER});
+        p.rows.push_back({"Cor das etiquetas", "", "desktop", "label_color",
+                          "", {}, 0, 0, 1, COLOR});
+        p.rows.push_back({"Imagem de fundo", "", "wallpaper", "path", "",
+                          {}, 0, 0, 1, ACTION});
+        p.rows.push_back({"Ajuste da imagem", "como a imagem preenche o ecra",
+                          "wallpaper", "mode", "",
+                          {"fill", "center", "tile", "max", "scale"}, 0, 0,
+                          1, CHOICE});
+        p.rows.push_back({"Cor de fallback", "", "wallpaper", "fallback_color",
+                          "", {}, 0, 0, 1, COLOR});
+        pages.push_back(p);
+    }
+    {
+        Page p{"Barra de tarefas", "Posicao e conteudo", {}};
+        p.rows.push_back({"Posicao da barra", "onde a barra fica no ecra",
+                          "taskbar", "position", "", {"bottom", "top"}, 0, 0,
+                          1, CHOICE});
+        p.rows.push_back({"Altura da barra", "em pixels", "taskbar", "height",
+                          "", {}, 22, 56, 2, STEPPER});
+        p.rows.push_back({"Mostrar relogio", "hora no canto da barra",
+                          "taskbar", "show_clock", "", {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Mostrar segundos", "", "taskbar", "show_seconds",
+                          "", {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Percentagem atual do processador", "", "taskbar",
+                          "show_cpu", "", {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Memoria usada/total", "", "taskbar", "show_ram",
+                          "", {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Mostrar nome do dispositivo", "", "taskbar",
+                          "show_hostname", "", {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Ocultar automaticamente", "", "taskbar",
+                          "auto_hide", "", {}, 0, 0, 1, TOGGLE});
+        pages.push_back(p);
+    }
+    {
+        Page p{"Janelas", "Molduras e barra de titulo", {}};
+        p.rows.push_back({"Altura da barra de titulo", "18-36 px",
+                          "window_manager", "titlebar_height", "", {}, 18, 36,
+                          2, STEPPER});
+        p.rows.push_back({"Espessura da moldura", "px", "window_manager",
+                          "border_width", "", {}, 0, 6, 1, STEPPER});
+        p.rows.push_back({"Cor da moldura ativa", "", "window_manager",
+                          "active_border_color", "", {}, 0, 0, 1, COLOR});
+        p.rows.push_back({"Cor da moldura inativa", "", "window_manager",
+                          "inactive_border_color", "", {}, 0, 0, 1, COLOR});
+        p.rows.push_back({"Janelas gelatina (wobbly)", "ondulam ao arrastar",
+                          "window_manager", "wobbly", "", {}, 0, 0, 1, TOGGLE});
+        pages.push_back(p);
+    }
+    {
+        Page p{"Sistema", "Informacao da sessao", {}};
+        char host[128] = "?";
+        gethostname(host, sizeof host);
+        p.rows.push_back({"Nome do dispositivo", host, "", "", "", {}, 0, 0,
+                          1, INFO});
+        p.rows.push_back({"Pagina inicial", "home do browser", "desktop",
+                          "homepage", "", {}, 0, 0, 1, INFO});
+        pages.push_back(p);
+    }
+}
+
+// ---- X11 ----
+Display* dpy = nullptr;
+Window win = 0;
+GC gc = 0;
+int scr = 0;
+unsigned long cBg, cSurface, cStrong, cBorder, cText, cMuted, cAccent;
+XFontStruct* font = nullptr;
+XFontStruct* titleFont = nullptr;
+int W = 820;
+int H = 520, scrollRows = 0;
+constexpr int NAVW = 190, ROWH = 40;
+int curPage = 0;
+int colorPopupRow = -1;
+long toastUntil = 0;
+long toastErrorUntil = 0;
+
+std::vector<std::pair<int, int>> rowHits;  // (page,row) por retângulo clicável
+
+unsigned long hexColor(const char* hex, unsigned long fb) {
+    XColor p{};
+    Colormap cm = DefaultColormap(dpy, scr);
+    if (XParseColor(dpy, cm, hex, &p) && XAllocColor(dpy, cm, &p))
+        return p.pixel;
+    return fb;
+}
+
+void drawStr(Pixmap buf, int x, int y, const std::string& s, unsigned long col) {
+    XSetForeground(dpy, gc, col);
+    XDrawString(dpy, buf, gc, x, y, s.c_str(), (int)s.size());
+}
+
+std::string valueLabel(const Row& r) {
+    std::string v = get(r.sec, r.key);
+    if (r.type == TOGGLE) return v == "true" ? "ON" : "OFF";
+    if (r.type == STEPPER) return v + " " + r.unit;
+    return v;
+}
+
+void applySettingsAppearance();
+bool saveAndApply(const std::string& sec, const std::string& key,
+                  const std::string& oldValue);
+bool toastApplyError = false;
+
+void drawAll() {
+    Pixmap buf = XCreatePixmap(dpy, win, W, H, DefaultDepth(dpy, scr));
+    XSetForeground(dpy, gc, cBg);
+    XFillRectangle(dpy, buf, gc, 0, 0, W, H);
+    // nav
+    XSetForeground(dpy, gc, cSurface);
+    XFillRectangle(dpy, buf, gc, 0, 0, NAVW, H);
+    XSetForeground(dpy,gc,cBorder);
+    XDrawLine(dpy,buf,gc,NAVW-1,0,NAVW-1,H);
+    int ny = 40;
+    const int navIcons[] = {1,2,4,6,5};
+    for (size_t i = 0; i < pages.size(); i++) {
+        if ((int)i == curPage) {
+            XSetForeground(dpy, gc, cStrong);
+            XFillRectangle(dpy, buf, gc, 0, ny - 18, NAVW, ROWH);
+            XSetForeground(dpy, gc, cAccent);
+            XFillRectangle(dpy, buf, gc, 0, ny - 18, 3, ROWH);
+        }
+        ember::icon(dpy,buf,gc,navIcons[i],14,ny-12,
+                    (int)i == curPage ? cAccent : cMuted);
+        drawStr(buf, 40, ny, pages[i].name,
+                (int)i == curPage ? cText : cMuted);
+        ny += ROWH;
+    }
+    ember::mark(dpy,buf,gc,18,H-65,cAccent);
+    drawStr(buf,42,H-51,"NigorOS",cText);
+    drawStr(buf,18,H-27,"Vinho. Brasa. Flow.",cMuted);
+    // header página
+    Page& pg = pages[curPage];
+    XSetFont(dpy,gc,titleFont->fid);
+    drawStr(buf, NAVW + 24, 34, pg.name, cText);
+    XSetFont(dpy,gc,font->fid);
+    drawStr(buf, NAVW + 24, 54, pg.sub, cMuted);
+    if(W>=760) { ember::rounded(dpy,buf,gc,W-166,20,142,28,8,cStrong);
+        drawStr(buf,W-154,39,"Seu espaco, seu jeito",cMuted); }
+    XSetForeground(dpy,gc,cAccent);
+    XFillRectangle(dpy,buf,gc,NAVW+24,65,32,3);
+    rowHits.clear();
+    int y = 84 - scrollRows * (ROWH + 8);
+    for (size_t ri = 0; ri < pg.rows.size(); ri++) {
+        Row& r = pg.rows[ri];
+        if(y < 76 || y+42 > H-48) { y += ROWH+8;continue; }
+        ember::rounded(dpy,buf,gc,NAVW+20,y,W-NAVW-40,42,8,cSurface);
+        drawStr(buf, NAVW + 32, y + 17, r.label, cText);
+        if (!r.hint.empty()) drawStr(buf, NAVW + 32, y + 33, r.hint, cMuted);
+        std::string val = valueLabel(r);
+        int cx = W - 200;
+        switch (r.type) {
+            case TOGGLE: {
+                bool on = get(r.sec, r.key) == "true";
+                ember::rounded(dpy,buf,gc,cx,y+8,44,22,11,on?cAccent:cBorder);
+                ember::rounded(dpy,buf,gc,on?cx+24:cx+3,y+11,17,16,8,cText);
+                drawStr(buf,cx+58,y+24,on?"Ativo":"Desativado",cMuted);
+                break;
+            }
+            case STEPPER:
+                ember::rounded(dpy,buf,gc,cx,y+6,108,28,6,cBorder);
+                ember::rounded(dpy,buf,gc,cx+1,y+7,106,26,5,cStrong);
+                drawStr(buf, cx + 8, y + 23, "- ", cMuted);
+                drawStr(buf, cx + 32, y + 24, val, cText);
+                drawStr(buf, cx + 80, y + 24, " +", cText);
+                break;
+            case CHOICE:
+                ember::rounded(dpy,buf,gc,cx,y+6,150,28,6,cBorder);
+                ember::rounded(dpy,buf,gc,cx+1,y+7,148,26,5,cStrong);
+                drawStr(buf, cx + 8, y + 23, val + " >", cText);
+                break;
+            case COLOR: {
+                std::string v = get(r.sec, r.key);
+                XSetForeground(dpy, gc, hexColor(v.c_str(), cBorder));
+                XFillRectangle(dpy, buf, gc, cx, y + 6, 30, 24);
+                XSetForeground(dpy, gc, cBorder);
+                XDrawRectangle(dpy, buf, gc, cx, y + 6, 30, 24);
+                drawStr(buf, cx + 38, y + 23, v, cMuted);
+                break;
+            }
+            case ACTION:
+                ember::rounded(dpy,buf,gc,cx,y+6,150,28,7,cStrong);
+                drawStr(buf, cx + 12, y + 24, "Escolher imagem", cText);
+                break;
+            case INFO:
+                drawStr(buf, cx, y + 23, get(r.sec, r.key, r.hint), cMuted);
+                break;
+        }
+        rowHits.push_back({curPage, (int)ri});
+        y += ROWH + 8;
+    }
+    // popup de cor
+    if (colorPopupRow >= 0) {
+        int px = W - 320, py = 60, cell = 28;
+        int cols = 6;
+        int rows = (nPalette + cols - 1) / cols;
+        XSetForeground(dpy, gc, cStrong);
+        XFillRectangle(dpy, buf, gc, px, py, cols * cell + 8,
+                       rows * cell + 8);
+        XSetForeground(dpy, gc, cBorder);
+        XDrawRectangle(dpy, buf, gc, px, py, cols * cell + 8, rows * cell + 8);
+        for (int i = 0; i < nPalette; i++) {
+            int bx = px + 4 + (i % cols) * cell, by = py + 4 + (i / cols) * cell;
+            XSetForeground(dpy, gc,
+                           hexColor(kPalette[i], BlackPixel(dpy, scr)));
+            XFillRectangle(dpy, buf, gc, bx, by, cell - 4, cell - 4);
+        }
+    }
+    XSetForeground(dpy,gc,cBorder);
+    XDrawLine(dpy,buf,gc,NAVW+24,H-46,W-24,H-46);
+    // A single status line avoids painting toasts over the default message.
+    // toast
+    long now = time(nullptr);
+    if (now < toastErrorUntil)
+        drawStr(buf, NAVW + 20, H - 20,
+                toastApplyError ? "Salvo; aplicacao falhou" :
+                                  "Falha ao salvar; alteracao revertida",
+                cAccent);
+    else if (now < toastUntil)
+        drawStr(buf, NAVW + 24, H - 20, "Salvo e aplicado", cAccent);
+    else
+        drawStr(buf,NAVW+24,H-20,(int)pg.rows.size()*(ROWH+8)>H-132 ?
+            "Roda do rato: mais opcoes" : "Alteracoes salvas automaticamente",cMuted);
+    XCopyArea(dpy, buf, win, gc, 0, 0, W, H, 0, 0);
+    XFreePixmap(dpy, buf);
+    XFlush(dpy);
+}
+
+void applySettingsAppearance() {
+    bool light = get("appearance", "theme", "dark") == "light";
+    cBg = hexColor(light ? "#f5f6f8" : ember::background, WhitePixel(dpy, scr));
+    cSurface = hexColor(light ? "#ffffff" : ember::surface, cBg);
+    cStrong = hexColor(light ? "#e6eaf0" : ember::raised, cBg);
+    cBorder = hexColor(light ? "#b8c0cc" : ember::border, cBg);
+    cText = hexColor(light ? "#0e1016" : ember::text, BlackPixel(dpy, scr));
+    cMuted = hexColor(light ? "#4b5363" : ember::muted, cText);
+    cAccent = hexColor(get("appearance", "accent_color", "#d16a86").c_str(), cBorder);
+    XSetWindowBackground(dpy, win, cBg);
+    XSetWindowBorder(dpy, win, cBorder);
+}
+
+bool processMatches(pid_t pid, const std::string& executable,
+                    const std::string& display) {
+    char procPath[64];
+    snprintf(procPath, sizeof procPath, "/proc/%ld", (long)pid);
+    struct stat st{};
+    if (stat(procPath, &st) != 0 || st.st_uid != getuid()) return false;
+    char linkPath[96], target[PATH_MAX];
+    snprintf(linkPath, sizeof linkPath, "/proc/%ld/exe", (long)pid);
+    ssize_t length = readlink(linkPath, target, sizeof target - 1);
+    if (length <= 0) return false;
+    target[length] = '\0';
+    if (executable != target) return false;
+    snprintf(linkPath, sizeof linkPath, "/proc/%ld/environ", (long)pid);
+    FILE* f = fopen(linkPath, "r");
+    if (!f) return false;
+    const std::string wanted = "DISPLAY=" + display;
+    std::string item;
+    bool found = false;
+    int ch;
+    while ((ch = fgetc(f)) != EOF) {
+        if (ch == '\0') {
+            if (item == wanted) { found = true; break; }
+            item.clear();
+        } else {
+            item.push_back((char)ch);
+        }
+    }
+    if (!found && item == wanted) found = true;
+    fclose(f);
+    return found;
+}
+
+std::vector<pid_t> findDisplayProcesses(const std::string& executable,
+                                        const std::string& display) {
+    std::vector<pid_t> result;
+    DIR* proc = opendir("/proc");
+    if (!proc) return result;
+    while (dirent* entry = readdir(proc)) {
+        char* end = nullptr;
+        long value = strtol(entry->d_name, &end, 10);
+        if (!end || *end || value <= 1 || value == (long)getpid()) continue;
+        if (processMatches((pid_t)value, executable, display))
+            result.push_back((pid_t)value);
+    }
+    closedir(proc);
+    return result;
+}
+
+bool signalDisplayProcesses(const std::string& executable,
+                           const std::string& display, int sig) {
+    bool ok = true;
+    for (pid_t pid : findDisplayProcesses(executable, display))
+        if (kill(pid, sig) != 0 && errno != ESRCH) ok = false;
+    return ok;
+}
+
+bool notifyApplied(const std::string& sec, const std::string& key) {
+    if(sec=="appearance" && key=="theme") {
+        const std::string bridge=getLocalBin()+"/nigor-theme-sync";
+        if(access(bridge.c_str(),X_OK)==0) {
+            const pid_t child=fork();
+            if(child==0){execl(bridge.c_str(),bridge.c_str(),"apply",(char*)nullptr);_exit(127);}
+            if(child>0){int status=0;while(waitpid(child,&status,0)<0 && errno==EINTR){}}
+        }
+    }
+    if(dpy) nigor_appearance::notify(dpy);
+    bool ok = true;
+    const char* envDisplay = getenv("DISPLAY");
+    const std::string display = envDisplay ? envDisplay : "";
+    const bool wmChange = sec == "window_manager" || sec == "taskbar" ||
+                          (sec == "appearance" && key == "font_size");
+    const bool desktopChange = sec == "desktop" || sec == "wallpaper" ||
+                               (sec == "appearance" &&
+                                (key == "accent_color" || key == "font_size"));
+    if (!display.empty() && wmChange)
+        ok = signalDisplayProcesses(getLocalBin() + "/nigor-wm", display, SIGHUP) && ok;
+    if (!display.empty() && desktopChange)
+        ok = signalDisplayProcesses(getLocalBin() + "/nigor-desktop", display, SIGHUP) && ok;
+    if (sec == "wallpaper") {
+        const std::string wallpaperInit = getLocalBin() + "/nigor-wallpaper-init";
+        pid_t child = fork();
+        if (child == 0) {
+            execl(wallpaperInit.c_str(), wallpaperInit.c_str(), (char*)nullptr);
+            _exit(127);
+        }
+        if (child < 0) {
+            ok = false;
+        } else {
+            int status = 0;
+            while (waitpid(child, &status, 0) < 0) {
+                if (errno != EINTR) { ok = false; break; }
+            }
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) ok = false;
+        }
+    }
+    const bool barChange = sec == "taskbar" ||
+                           (sec == "appearance" &&
+                            (key == "font_size" || key == "accent_color"));
+    if (!display.empty() && barChange)
+        ok = signalDisplayProcesses(getLocalBin() + "/nigor-bar", display, SIGHUP) && ok;
+    return ok;
+}
+
+bool saveAndApply(const std::string& sec, const std::string& key,
+                  const std::string& oldValue) {
+    if (!saveUser()) {
+        ref(sec, key) = oldValue;
+        toastUntil = 0;
+        toastApplyError = false;
+        toastErrorUntil = time(nullptr) + 5;
+        if (sec == "appearance") applySettingsAppearance();
+        return false;
+    }
+    if (sec == "appearance") applySettingsAppearance();
+    if (!notifyApplied(sec, key)) {
+        toastUntil = 0;
+        toastApplyError = true;
+        toastErrorUntil = time(nullptr) + 5;
+        return false;
+    }
+    toastApplyError = false;
+    toastErrorUntil = 0;
+    toastUntil = time(nullptr) + 2;
+    return true;
+}
+
+void colorPopupRect(int& x, int& y, int& cols, int& rows) {
+    x = W - 320; y = 60; cols = 6; rows = (nPalette + cols - 1) / cols;
+}
+
+bool colorPopupHit(int mx, int my, int& paletteIdx) {
+    (void)paletteIdx;
+    if (colorPopupRow < 0) return false;
+    int px, py, cols, rows;
+    colorPopupRect(px, py, cols, rows);
+    if (mx < px || my < py || mx > px + cols * 28 + 8 ||
+        my > py + rows * 28 + 8)
+        return true;  // clique fora fecha
+    int cx = (mx - px - 4) / 28, cy = (my - py - 4) / 28;
+    int i = cy * cols + cx;
+    if (i >= 0 && i < nPalette) {
+        Row& r = pages[curPage].rows[colorPopupRow];
+        std::string oldValue = get(r.sec, r.key);
+        ref(r.sec, r.key) = kPalette[i];
+        saveAndApply(r.sec, r.key, oldValue);
+    }
+    colorPopupRow = -1;
+    return true;
+}
+
+bool chooseWallpaper() {
+    const std::string picker = getLocalBin() + "/nigor-picker";
+    std::string cmd = "(" + picker + ") > /tmp/nigor-wallpaper-path.txt 2>/dev/null";
+    if (system(cmd.c_str()) != 0) return false;
+    FILE* f = fopen("/tmp/nigor-wallpaper-path.txt", "r");
+    if (!f) return false;
+    char path[512];
+    bool selected = fgets(path, sizeof path, f) != nullptr;
+    fclose(f);
+    if (!selected) return false;
+    path[strcspn(path, "\r\n")] = 0;
+    if (!*path || get("wallpaper", "path") == path) return false;
+    ref("wallpaper", "path") = path;
+    return true;
+}
+
+int rowAt(int mx, int my) {
+    if (mx < 0 || mx >= W || my < 0 || my >= H) return -1;
+    if (mx < NAVW) return -2;  // nav
+    if(my<76 || my>=H-48) return -1;
+    int y = 84 - scrollRows * (ROWH + 8);
+    for (size_t i = 0; i < pages[curPage].rows.size(); i++, y += ROWH + 8)
+        if (my >= y && my < y + ROWH) return (int)i;
+    return -1;
+}
+
+int navAt(int mx, int my) {
+    if (mx < 0 || mx >= NAVW) return -1;
+    int ny = 40;
+    for (size_t i = 0; i < pages.size(); i++, ny += ROWH)
+        if (my >= ny - 18 && my < ny + ROWH - 18) return (int)i;
+    return -1;
+}
+}  // namespace
+
+// ---- selftest headless ----
+static int selftest() {
+    parseInto(sysConfPath());
+    parseInto(userConfPath());
+    buildPages();
+    std::string before = get("appearance", "accent_color");
+    if (before.empty()) { puts("selftest: sem accent_color — FALHOU"); return 1; }
+    ref("appearance", "accent_color") = "#123456";
+    char tmpl[] = "/tmp/nigor-settings-selftestXXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) { perror("mkstemp"); return 1; }
+    close(fd);
+    // NIGOR_USER_CONF tem prioridade: substituí-lo garante que o selftest
+    // nunca grava preferências reais, mesmo quando há um override no ambiente.
+    setenv("NIGOR_USER_CONF", tmpl, 1);
+    bool saved = saveUser();
+    conf.clear();
+    parseInto(tmpl);
+    std::string after = get("appearance", "accent_color");
+    bool ok = saved && after == "#123456";
+    // restaurar valor em memória não precisa: ficheiro temp vai fora
+    unlink(tmpl);
+    printf("selftest: round-trip %s (accent %s → %s, páginas=%zu, linhas=%zu)\n",
+           ok ? "OK" : "FALHOU", before.c_str(), after.c_str(), pages.size(),
+           pages[0].rows.size() + pages[1].rows.size() +
+               pages[2].rows.size() + pages[3].rows.size() +
+               pages[4].rows.size());
+    int failures = ok ? 0 : 1;
+    auto check = [&](bool passed, const char* label) {
+        printf("%s %s\n", passed ? "PASS" : "FAIL", label);
+        if (!passed) ++failures;
+    };
+    for (size_t page = 0; page < pages.size(); ++page) {
+        check(navAt(14, 40 + (int)page * ROWH) == (int)page,
+              "menu lateral seleciona a aba clicada");
+        check(navAt(W - 200, 40 + (int)page * ROWH) == -1,
+              "conteudo da pagina nao seleciona abas");
+        curPage = (int)page;
+        for (size_t row = 0; row < pages[page].rows.size(); ++row) {
+            int y = 84 + (int)row * (ROWH + 8) + 16;
+            check(navAt(W - 200 + 10, y) == -1 &&
+                      rowAt(W - 200 + 10, y) == (int)row,
+                  "clique na opcao pertence a linha, nao ao menu");
+        }
+    }
+    check(navAt(-1, 40) == -1 && navAt(NAVW, 40) == -1,
+          "limites horizontais do menu");
+    setenv("NIGOR_USER_CONF", "/proc/self/status/nigor-settings.conf", 1);
+    check(!saveUser(), "falha de escrita e reportada sem sobrescrever configuracao");
+    setenv("NIGOR_USER_CONF", tmpl, 1);
+    check(rowAt(W, 100) == -1 && rowAt(500, H) == -1,
+          "cliques fora da janela nao editam configuracao");
+    printf("settings selftest: %d falhas\n", failures);
+    return failures ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    bool probe = argc > 1 && !strcmp(argv[1], "--probe");
+    if (argc > 1 && !strcmp(argv[1], "--selftest")) return selftest();
+    parseInto(sysConfPath());
+    parseInto(userConfPath());
+    buildPages();
+    dpy = XOpenDisplay(nullptr);
+    if (!dpy) { fprintf(stderr, "nigor-settings: sem display\n"); return 1; }
+    scr = DefaultScreen(dpy);
+    const auto monitor=nigor_display::primary(dpy);
+    W=std::max(1,std::min(820,monitor.w-16)); H=std::max(1,std::min(520,monitor.h-80));
+    font = ember::font(dpy,13);
+    titleFont = ember::font(dpy,18,true);
+    if (!font || !titleFont) { fprintf(stderr, "sem fonte\n"); return 1; }
+    std::string theme = get("appearance", "theme", "dark");
+    bool light = theme == "light";
+    cBg = hexColor(light ? "#f5f6f8" : ember::background, WhitePixel(dpy, scr));
+    cSurface = hexColor(light ? "#ffffff" : ember::surface, cBg);
+    cStrong = hexColor(light ? "#e6eaf0" : ember::raised, cBg);
+    cBorder = hexColor(light ? "#b8c0cc" : ember::border, cBg);
+    cText = hexColor(light ? "#0e1016" : ember::text, BlackPixel(dpy, scr));
+    cMuted = hexColor(light ? "#4b5363" : ember::muted, cText);
+    cAccent = hexColor(get("appearance", "accent_color", "#d16a86").c_str(),
+                       cBorder);
+    win = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), monitor.x+(monitor.w-W)/2,
+                              monitor.y+std::max(0,(monitor.h-H)/2-16), W, H, 1,
+                              cBorder, cBg);
+    XSetStandardProperties(dpy, win, "Definicoes do NigorOS", "nigor-settings",
+                           None, nullptr, 0, nullptr);
+    XClassHint ch{const_cast<char*>("nigor-settings"),
+                  const_cast<char*>("Nigor-settings")};
+    XSetClassHint(dpy, win, &ch);
+    gc = XCreateGC(dpy, win, 0, nullptr);
+    XSetFont(dpy, gc, font->fid);
+    XSelectInput(dpy, win, ExposureMask | ButtonPressMask | StructureNotifyMask);
+    XMapWindow(dpy, win);
+    drawAll();
+    if (probe) {
+        printf("probe: %zu páginas desenhadas\n", pages.size());
+        usleep(400000);
+        return 0;
+    }
+    for (;;) {
+        XEvent ev;
+        XNextEvent(dpy, &ev);
+        if(ev.type==ConfigureNotify && ev.xconfigure.window==win) {
+            W=std::max(1,ev.xconfigure.width);H=std::max(1,ev.xconfigure.height);scrollRows=0;drawAll();
+        }
+        if (ev.type == Expose) drawAll();
+        if (ev.type == ButtonPress) {
+            int mx = ev.xbutton.x, my = ev.xbutton.y;
+            if(ev.xbutton.button==Button4 || ev.xbutton.button==Button5) {
+                const int visible=std::max(1,(H-132)/(ROWH+8));
+                scrollRows=std::clamp(scrollRows+(ev.xbutton.button==Button5?1:-1),0,
+                    std::max(0,(int)pages[curPage].rows.size()-visible));
+                colorPopupRow=-1;drawAll();continue;
+            }
+            int dummy = -1;
+            if (colorPopupHit(mx, my, dummy)) { drawAll(); continue; }
+            int nav = navAt(mx, my);
+            if (nav >= 0) { curPage = nav; scrollRows=0; colorPopupRow = -1; drawAll(); continue; }
+            int ri = rowAt(mx, my);
+            if (ri < 0) continue;
+            Row& r = pages[curPage].rows[ri];
+            switch (r.type) {
+                case TOGGLE: {
+                    std::string oldValue = get(r.sec, r.key);
+                    ref(r.sec, r.key) = oldValue == "true" ? "false" : "true";
+                    saveAndApply(r.sec, r.key, oldValue);
+                    break;
+                }
+                case STEPPER: {
+                    std::string oldValue = get(r.sec, r.key);
+                    int v = atoi(oldValue.c_str());
+                    bool minus = mx < W - 200 + 20;
+                    v += minus ? -r.step : r.step;
+                    if (v < r.lo) v = r.lo;
+                    if (v > r.hi) v = r.hi;
+                    char b[16];
+                    snprintf(b, sizeof b, "%d", v);
+                    ref(r.sec, r.key) = b;
+                    saveAndApply(r.sec, r.key, oldValue);
+                    break;
+                }
+                case CHOICE: {
+                    std::string oldValue = get(r.sec, r.key);
+                    std::string cur = ref(r.sec, r.key);
+                    size_t i = 0;
+                    for (; i < r.options.size(); i++)
+                        if (r.options[i] == cur) break;
+                    ref(r.sec, r.key) =
+                        r.options[(i + 1) % r.options.size()];
+                    saveAndApply(r.sec, r.key, oldValue);
+                    break;
+                }
+                case COLOR:
+                    colorPopupRow = (colorPopupRow == ri) ? -1 : ri;
+                    break;
+                case ACTION: {
+                    std::string oldValue = get(r.sec, r.key);
+                    if (chooseWallpaper()) saveAndApply(r.sec, r.key, oldValue);
+                    break;
+                }
+                case INFO:
+                    break;
+            }
+            drawAll();
+        }
+    }
+}

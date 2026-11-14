@@ -1,0 +1,2119 @@
+#include "../ui/display_geometry.h"
+#include "../ui/appearance.h"
+// nigor-bar — reconstrução comportamental (RE) de taskbar.cpp.
+// Mapa: drawBar/drawSysInfo/drawWifiGlyph/drawSpeakerGlyph/updateBarGeometry/
+// setWindowProperties/restoreOrFocusWindow/handleButtonPress/hexColor.
+// Dock X11: lista de janelas (_NET_CLIENT_LIST), foco por _NET_ACTIVE_WINDOW,
+// relógio/cpu/ram/hostname, visibilidade via _NIGOR_BAR_HIDDEN.
+// Diferença face ao original: superfícies usam a paleta Flow (o objetivo da
+// recuperação); volume usa os vetores Flow fornecidos pelo utilizador.
+// --probe: sem strut, desenha um frame e sai (teste seguro na sessão viva).
+// Botões de tarefa (TASKBAR-ICONS-001): um botão por janela com o ícone da
+// aplicação — _NET_WM_ICON, senão WM_CLASS -> .desktop (Icon=) num tema de
+// ícones, senão um glifo geométrico. Tooltip com o nome ao passar o rato.
+// --selftest: lógica pura (PNG/XPM/.desktop/escala) sem X. --dump FICHEIRO:
+// descodifica um ícone e imprime os píxeis (auditoria dos descodificadores).
+// --icondebug: imprime no stderr, por janela, qual foi a fonte do ícone usada
+// (propriedade, ficheiro do tema ou substituto) — instrumentação de teste,
+// necessária para saber o que a barra escolheu sem inferir dos píxeis.
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+#include <X11/Xutil.h>
+#include "ember.h"
+#include "audio_client.h"
+#include "mixer_anchor.h"
+#include "volume_flow_icons.h"
+#include "../network/ui_bar_client.h"   // NETWORK-005: estado real de rede
+#include <zlib.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <map>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef NIGOR_START_LOGO_PATH
+#define NIGOR_START_LOGO_PATH "/nigor/share/branding/nigor-emblem.png"
+#endif
+#ifndef NIGOR_MIXER_EXECUTABLE
+#define NIGOR_MIXER_EXECUTABLE "/nigor/bin/nigor-mixer"
+#endif
+#ifndef NIGOR_NETWORK_EXECUTABLE
+#define NIGOR_NETWORK_EXECUTABLE "/nigor/bin/nigor-network"
+#endif
+
+namespace nigor_bar {
+// Child-frame ConfigureNotify events arrive on the root subscription during
+// every pointer-motion step of a resize. Only redraw for changes affecting the
+// dock, screen geometry, EWMH client list, or active window.
+bool eventNeedsRedraw(int type, Window eventWindow, Atom atom,
+                      Window bar, Window root, Atom clientList, Atom active) {
+    if (type == Expose) return eventWindow == bar;
+    if (type == ConfigureNotify) return eventWindow == bar || eventWindow == root;
+    if (type == PropertyNotify && eventWindow == root)
+        return atom == clientList || atom == active;
+    return false;
+}
+}  // namespace nigor_bar
+
+namespace {
+
+// ---- paleta Flow (superfícies que estavam cozidas no ELF antigo) ----
+constexpr const char* kBarBg = ember::background;
+constexpr const char* kBarSurface = ember::surface;
+constexpr const char* kBarSurfaceStrong = ember::raised;
+constexpr const char* kBarBorder = ember::border;
+constexpr const char* kBarText = ember::text;
+constexpr const char* kBarMuted = ember::muted;
+constexpr const char* kBarAccentSoft = "#e88ea6";
+constexpr const char* kFallbackAccent = "#d16a86";
+
+// ---- estado global mínimo ----
+Display* dpy = nullptr;
+Window barWin = 0;
+GC gc = 0;
+int scr = 0;
+int screenW = 0, screenH = 0, barX = 0, barY = 0, rootH = 0, randrBase = -1;
+unsigned long cBg, cSurface, cStrong, cBorder, cText, cMuted, cAccent, cAccentSoft;
+Atom aType, aTypeDock, aStrut, aStrutPartial, aHidden, aClientList, aActive,
+     aWmName, aNetWmName, aUtf8, aSupported, aNetWmIcon, aCells;
+XFontStruct* font = nullptr;
+int barH = 30;
+std::string barPos = "bottom";
+bool showSeconds = false, showCpu = true, showRam = true, showHost = true,
+     showClock = true, autoHide = false;
+bool autoHideAwayTiming = false;
+std::chrono::steady_clock::time_point autoHideAwaySince;
+std::atomic<bool> dirty{true};
+nigor_audio::Client audio;
+// Rede: só leitura (allow_operations=false); degrada para "none" sem NM/D-Bus.
+nigor_net_bar::Client network;
+int hoverIndex = -1;  // botão sob o rato (-1 = nenhum)
+volatile sig_atomic_t reloadFlag = 0;
+void onConfigHup(int) { reloadFlag = 1; }
+bool probeMode = false;
+bool iconDebug = false;   // --icondebug: registar a fonte do ícone escolhida
+XErrorHandler previousErrorHandler = nullptr;
+
+int handleXError(Display* display, XErrorEvent* error) {
+    // Uma janela da lista pode desaparecer entre XGetProperty e a leitura.
+    if (error->error_code == BadWindow) return 0;
+    return previousErrorHandler(display, error);
+}
+
+// ---- config em camadas (user > system) ----
+std::string cfg(const std::string& section,const std::string& key) { return nigor_appearance::setting(section,key); }
+
+unsigned long hexColor(const char* hex, unsigned long fallback) {
+    XColor parsed{};
+    Colormap cm = DefaultColormap(dpy, scr);
+    if (hex && *hex && XParseColor(dpy, cm, hex, &parsed) &&
+        XAllocColor(dpy, cm, &parsed))
+        return parsed.pixel;
+    return fallback;
+}
+
+// ---- /proc ----
+struct Cpu {
+    uint64_t idle = 0, total = 0;
+};
+bool readCpu(Cpu& c) {
+    FILE* f = fopen("/proc/stat", "r");
+    if (!f) return false;
+    char tag[8];
+    unsigned long long u, ni, s, idl, io, irq, sirq, st;
+    int n = fscanf(f, "%7s %llu %llu %llu %llu %llu %llu %llu %llu", tag, &u,
+                   &ni, &s, &idl, &io, &irq, &sirq, &st);
+    fclose(f);
+    if (n < 9) return false;
+    c.idle = idl + io;
+    c.total = u + ni + s + idl + io + irq + sirq + st;
+    return true;
+}
+struct Mem { uint64_t total = 0, avail = 0; };
+bool readMem(Mem& m) {
+    FILE* f = fopen("/proc/meminfo", "r");
+    if (!f) return false;
+    char name[64]; unsigned long kb;
+    while (fscanf(f, "%63s %lu kB\n", name, &kb) == 2) {
+        if (!strcmp(name, "MemTotal:")) m.total = kb * 1024ULL;
+        else if (!strcmp(name, "MemAvailable:")) m.avail = kb * 1024ULL;
+    }
+    fclose(f);
+    return m.total > 0;
+}
+
+// ---------------------- ícones das aplicações ----------------------
+// TASKBAR-ICONS-001. Ordem das fontes: _NET_WM_ICON da própria janela,
+// identidade da aplicação (WM_CLASS -> .desktop -> Icon=) num tema de ícones e,
+// por fim, um glifo geométrico de substituição. Tudo o que vem do exterior
+// (propriedades X, PNG, XPM, .desktop) é validado antes de ser usado e nenhum
+// redesenho da barra lê o disco: guarda-se o glifo já escalado.
+struct Image {
+    int w = 0, h = 0;
+    std::vector<uint32_t> px;  // 0xAARRGGBB, alfa reto (como _NET_WM_ICON)
+    bool ok() const { return w > 0 && h > 0 && px.size() == (size_t)w * h; }
+};
+
+constexpr int kIconSourceMax = 1024;                 // lado máximo de uma fonte
+constexpr size_t kIconPixelMax = 1024u * 1024u;      // teto de píxeis por fonte
+constexpr size_t kPngMaxBytes = 4u * 1024u * 1024u;  // teto de um PNG em disco
+constexpr size_t kPngRawMax = 20u * 1024u * 1024u;   // teto da imagem descomprimida
+constexpr size_t kXpmMaxBytes = 2u * 1024u * 1024u;
+constexpr size_t kGlyphCacheMax = 96;                // entradas por cache (LRU)
+constexpr size_t kWindowIconMax = 64;
+constexpr long kIconReadChunk = 16384;               // itens por pedido X
+constexpr time_t kIconRestatSeconds = 2;             // revalidação de ficheiros
+
+// ---- formato de píxel do ecrã (empacotamento dos ícones) ----
+struct VisualFormat {
+    bool trueColor = false;
+    int depth = 24;
+    unsigned long rMask = 0xff0000ul, gMask = 0xff00ul, bMask = 0xfful;
+    int rShift = 16, gShift = 8, bShift = 0;
+    int rBits = 8, gBits = 8, bBits = 8;
+};
+VisualFormat gVis;
+
+int maskShift(unsigned long mask) {
+    int s = 0;
+    while (mask && !(mask & 1)) { mask >>= 1; ++s; }
+    return s;
+}
+int maskBits(unsigned long mask) {
+    int n = 0;
+    while (mask) { if (mask & 1) ++n; mask >>= 1; }
+    return n;
+}
+void initVisualFormat() {
+    Visual* v = DefaultVisual(dpy, scr);
+    gVis.depth = DefaultDepth(dpy, scr);
+    gVis.trueColor = v && v->c_class == TrueColor;
+    if (!gVis.trueColor) return;
+    gVis.rMask = v->red_mask; gVis.gMask = v->green_mask; gVis.bMask = v->blue_mask;
+    gVis.rShift = maskShift(gVis.rMask); gVis.gShift = maskShift(gVis.gMask); gVis.bShift = maskShift(gVis.bMask);
+    gVis.rBits = maskBits(gVis.rMask); gVis.gBits = maskBits(gVis.gMask); gVis.bBits = maskBits(gVis.bMask);
+    if (!gVis.rBits || !gVis.gBits || !gVis.bBits) gVis.trueColor = false;
+}
+uint32_t channelTo8(unsigned long value, int bits) {
+    if (bits <= 0) return 0;
+    if (bits >= 8) return (uint32_t)(value >> (bits - 8));
+    return (uint32_t)((value * 255ul) / ((1ul << bits) - 1ul));
+}
+uint32_t pixelToRgb(unsigned long p) {
+    return (channelTo8((p & gVis.rMask) >> gVis.rShift, gVis.rBits) << 16) |
+           (channelTo8((p & gVis.gMask) >> gVis.gShift, gVis.gBits) << 8) |
+           channelTo8((p & gVis.bMask) >> gVis.bShift, gVis.bBits);
+}
+unsigned long rgbToPixel(uint32_t rgb) {
+    const unsigned long r = (rgb >> 16) & 0xfful, g = (rgb >> 8) & 0xfful, b = rgb & 0xfful;
+    const unsigned long rv = gVis.rBits >= 8 ? r >> (gVis.rBits - 8) : r >> (8 - gVis.rBits);
+    const unsigned long gv = gVis.gBits >= 8 ? g >> (gVis.gBits - 8) : g >> (8 - gVis.gBits);
+    const unsigned long bv = gVis.bBits >= 8 ? b >> (gVis.bBits - 8) : b >> (8 - gVis.bBits);
+    return (rv << gVis.rShift) | (gv << gVis.gShift) | (bv << gVis.bShift);
+}
+
+// ---- leitura de ficheiros ----
+bool fileExists(const std::string& path) {
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+bool readFile(const std::string& path, std::vector<unsigned char>& out, size_t limit) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    struct stat st{};
+    const bool bad = fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) ||
+                     st.st_size <= 0 || (size_t)st.st_size > limit;
+    if (bad) { fclose(f); return false; }
+    out.resize((size_t)st.st_size);
+    const size_t got = fread(out.data(), 1, out.size(), f);
+    fclose(f);
+    if (got != out.size()) { out.clear(); return false; }
+    return true;
+}
+uint32_t be32(const unsigned char* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+int hexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+std::string lower(std::string s) {
+    for (char& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+std::string baseName(const std::string& path) {
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+std::string firstToken(const std::string& line) {
+    const size_t b = line.find_first_not_of(" \t");
+    if (b == std::string::npos) return "";
+    const size_t e = line.find_first_of(" \t", b);
+    return line.substr(b, e == std::string::npos ? std::string::npos : e - b);
+}
+
+// ---- PNG ----
+unsigned sampleBits(const unsigned char* row, int bits, size_t index) {
+    switch (bits) {
+        case 1: return (unsigned)((row[index >> 3] >> (7 - (index & 7))) & 1u);
+        case 2: return (unsigned)((row[index >> 2] >> (6 - 2 * (index & 3))) & 3u);
+        case 4: return (unsigned)((row[index >> 1] >> (4 - 4 * (index & 1))) & 15u);
+        case 8: return row[index];
+        default: return ((unsigned)row[index * 2] << 8) | row[index * 2 + 1];
+    }
+}
+
+// Só o necessário para ícones de temas: não entrelaçado, profundidades 1..16 e
+// tipos 0/2/3/4/6. Valida assinatura, CRC de cada bloco, limites de dimensão e
+// o tamanho exato da imagem descomprimida antes de tocar nos píxeis.
+bool pngDecode(const std::vector<unsigned char>& in, Image& out) {
+    static const unsigned char signature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+    if (in.size() < 8 || memcmp(in.data(), signature, 8) != 0) return false;
+    size_t pos = 8;
+    bool haveHeader = false, haveEnd = false;
+    int w = 0, h = 0, bits = 0, color = -1, interlace = 0;
+    std::vector<unsigned char> palette, trns, idat;
+    while (!haveEnd) {
+        if (pos + 12 > in.size()) return false;
+        const size_t len = be32(&in[pos]);
+        const unsigned char* type = &in[pos + 4];
+        if (len > in.size() - pos - 12) return false;
+        const unsigned char* data = &in[pos + 8];
+        uLong crc = crc32(0L, Z_NULL, 0);
+        crc = crc32(crc, type, 4);
+        crc = crc32(crc, data, (uInt)len);
+        if ((uint32_t)crc != be32(data + len)) return false;
+        if (!memcmp(type, "IHDR", 4)) {
+            if (haveHeader || len != 13) return false;
+            w = (int)be32(data); h = (int)be32(data + 4);
+            bits = data[8]; color = data[9];
+            if (data[10] != 0 || data[11] != 0) return false;   // compressão/filtro
+            interlace = data[12];
+            haveHeader = true;
+        } else if (!memcmp(type, "PLTE", 4)) {
+            if (!haveHeader || len == 0 || len % 3 != 0 || len > 256 * 3) return false;
+            palette.assign(data, data + len);
+        } else if (!memcmp(type, "tRNS", 4)) {
+            if (!haveHeader || len > 256) return false;
+            trns.assign(data, data + len);
+        } else if (!memcmp(type, "IDAT", 4)) {
+            if (!haveHeader || idat.size() + len > kPngMaxBytes) return false;
+            idat.insert(idat.end(), data, data + len);
+        } else if (!memcmp(type, "IEND", 4)) {
+            if (len != 0) return false;
+            haveEnd = true;
+        } else if (!(type[0] & 0x20)) {
+            return false;   // bloco crítico desconhecido
+        }
+        pos += 12 + len;
+    }
+    if (!haveHeader || interlace != 0 || idat.empty()) return false;
+    if (w < 1 || h < 1 || w > kIconSourceMax || h > kIconSourceMax ||
+        (size_t)w * (size_t)h > kIconPixelMax) return false;
+    int channels = 0;
+    bool depthOk = false;
+    switch (color) {
+        case 0: channels = 1; depthOk = bits == 1 || bits == 2 || bits == 4 || bits == 8 || bits == 16; break;
+        case 3: channels = 1; depthOk = bits == 1 || bits == 2 || bits == 4 || bits == 8; break;
+        case 2: channels = 3; depthOk = bits == 8 || bits == 16; break;
+        case 4: channels = 2; depthOk = bits == 8 || bits == 16; break;
+        case 6: channels = 4; depthOk = bits == 8 || bits == 16; break;
+        default: return false;
+    }
+    if (!depthOk) return false;
+    if (color == 3 && palette.empty()) return false;
+    const size_t rowBytes = ((size_t)w * (size_t)channels * (size_t)bits + 7) / 8;
+    const size_t expected = (rowBytes + 1) * (size_t)h;
+    if (expected > kPngRawMax) return false;
+    std::vector<unsigned char> raw(expected);
+    uLongf produced = (uLongf)expected;
+    if (uncompress(raw.data(), &produced, idat.data(), (uLong)idat.size()) != Z_OK) return false;
+    if ((size_t)produced != expected) return false;
+
+    const size_t bpp = std::max<size_t>(1, ((size_t)channels * (size_t)bits + 7) / 8);
+    std::vector<unsigned char> cur(rowBytes), prev(rowBytes, 0);
+    out.w = w; out.h = h;
+    out.px.assign((size_t)w * (size_t)h, 0);
+    size_t at = 0;
+    for (int y = 0; y < h; ++y) {
+        const unsigned filter = raw[at++];
+        if (at + rowBytes > raw.size()) return false;
+        memcpy(cur.data(), &raw[at], rowBytes);
+        at += rowBytes;
+        for (size_t i = 0; i < rowBytes; ++i) {
+            const unsigned char a = i >= bpp ? cur[i - bpp] : 0;
+            const unsigned char b = prev[i];
+            const unsigned char c = i >= bpp ? prev[i - bpp] : 0;
+            switch (filter) {
+                case 0: break;
+                case 1: cur[i] = (unsigned char)(cur[i] + a); break;
+                case 2: cur[i] = (unsigned char)(cur[i] + b); break;
+                case 3: cur[i] = (unsigned char)(cur[i] + ((a + b) >> 1)); break;
+                case 4: {
+                    int pa = (int)b - (int)c, pb = (int)a - (int)c, pc = pa + pb;
+                    pa = pa < 0 ? -pa : pa;
+                    pb = pb < 0 ? -pb : pb;
+                    pc = pc < 0 ? -pc : pc;
+                    const unsigned char pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+                    cur[i] = (unsigned char)(cur[i] + pr);
+                    break;
+                }
+                default: return false;
+            }
+        }
+        prev.swap(cur);
+        for (int x = 0; x < w; ++x) {
+            uint32_t r = 0, g = 0, b = 0, al = 255;
+            const unsigned s0 = sampleBits(prev.data(), bits, (size_t)x * (size_t)channels);
+            if (color == 3) {
+                if ((size_t)s0 * 3 + 2 >= palette.size()) return false;
+                r = palette[(size_t)s0 * 3];
+                g = palette[(size_t)s0 * 3 + 1];
+                b = palette[(size_t)s0 * 3 + 2];
+                al = (size_t)s0 < trns.size() ? trns[s0] : 255;
+            } else if (color == 0) {
+                const unsigned v = bits == 8 ? s0 : (bits < 8 ? s0 * 255u / ((1u << bits) - 1u) : s0 >> 8);
+                r = g = b = v;
+                if (trns.size() >= 2) {
+                    const unsigned t = ((unsigned)trns[0] << 8) | trns[1];
+                    if (s0 == t) al = 0;
+                }
+            } else if (color == 2) {
+                const unsigned s1 = sampleBits(prev.data(), bits, (size_t)x * 3 + 1);
+                const unsigned s2 = sampleBits(prev.data(), bits, (size_t)x * 3 + 2);
+                const unsigned shr = bits == 16 ? 8 : 0;
+                r = s0 >> shr; g = s1 >> shr; b = s2 >> shr;
+                if (trns.size() >= 6) {
+                    const unsigned t0 = ((unsigned)trns[0] << 8) | trns[1];
+                    const unsigned t1 = ((unsigned)trns[2] << 8) | trns[3];
+                    const unsigned t2 = ((unsigned)trns[4] << 8) | trns[5];
+                    if (s0 == t0 && s1 == t1 && s2 == t2) al = 0;
+                }
+            } else if (color == 4) {
+                const unsigned s1 = sampleBits(prev.data(), bits, (size_t)x * 2 + 1);
+                const unsigned v = bits == 8 ? s0 : s0 >> 8;
+                r = g = b = v;
+                al = bits == 8 ? s1 : s1 >> 8;
+            } else {
+                const unsigned s1 = sampleBits(prev.data(), bits, (size_t)x * 4 + 1);
+                const unsigned s2 = sampleBits(prev.data(), bits, (size_t)x * 4 + 2);
+                const unsigned s3 = sampleBits(prev.data(), bits, (size_t)x * 4 + 3);
+                const unsigned shr = bits == 16 ? 8 : 0;
+                r = s0 >> shr; g = s1 >> shr; b = s2 >> shr;
+                al = bits == 8 ? s3 : s3 >> 8;
+            }
+            out.px[(size_t)y * w + x] = (al << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+    return out.ok();
+}
+
+// ---- XPM ----
+// O ícone do xterm (Icon=xterm-color_48x48) só existe em XPM em
+// /usr/share/pixmaps. É um formato de texto: descodificá-lo aqui evita
+// acrescentar libXpm à barra.
+bool xpmString(const std::string& text, size_t& at, std::string& out) {
+    if (at >= text.size() || text[at] != '"') return false;
+    ++at;
+    out.clear();
+    while (at < text.size() && text[at] != '"') {
+        if (text[at] == '\\' && at + 1 < text.size()) ++at;
+        out += text[at++];
+    }
+    if (at >= text.size()) return false;
+    ++at;
+    return true;
+}
+void xpmSkipNoise(const std::string& text, size_t& at) {
+    for (;;) {
+        while (at < text.size() && isspace((unsigned char)text[at])) ++at;
+        if (at >= text.size()) return;
+        if (text[at] == '/' && at + 1 < text.size() &&
+            (text[at + 1] == '*' || text[at + 1] == '/')) {
+            const size_t end = text[at + 1] == '*' ? text.find("*/", at + 2)
+                                                   : text.find('\n', at);
+            at = end == std::string::npos ? text.size()
+                                          : end + (text[at + 1] == '*' ? 2 : 1);
+            continue;
+        }
+        if (text[at] == '#') {   // directiva de pré-processador
+            const size_t end = text.find('\n', at);
+            at = end == std::string::npos ? text.size() : end + 1;
+            continue;
+        }
+        return;
+    }
+}
+// Salta comentários/directivas e devolve a próxima string C do XPM (as
+// declarações `static char *x[] = {` ficam entre a primeira e a segunda).
+bool xpmNext(const std::string& text, size_t& at, std::string& out) {
+    xpmSkipNoise(text, at);
+    const size_t quote = text.find('"', at);
+    if (quote == std::string::npos) return false;
+    at = quote;
+    return xpmString(text, at, out);
+}
+uint32_t xpmColor(const std::string& spec) {
+    if (spec.empty()) return 0xff000000u;
+    if (spec == "None" || spec == "none") return 0x00000000u;
+    if (spec[0] == '#') {
+        const std::string digits = spec.substr(1);
+        const size_t n = digits.size();
+        if (n != 3 && n != 6 && n != 9 && n != 12) return 0xff000000u;
+        const size_t per = n / 3;
+        unsigned long value[3] = {0, 0, 0};
+        for (size_t k = 0; k < 3; ++k)
+            for (size_t i = 0; i < per; ++i) {
+                const int d = hexDigit(digits[k * per + i]);
+                if (d < 0) return 0xff000000u;
+                value[k] = value[k] * 16 + (unsigned long)d;
+            }
+        unsigned long part[3];
+        for (size_t k = 0; k < 3; ++k) {
+            if (per == 1) part[k] = value[k] * 255ul / 15ul;
+            else if (per == 2) part[k] = value[k];
+            else if (per == 3) part[k] = value[k] >> 4;
+            else part[k] = value[k] >> 8;
+        }
+        return 0xff000000u | (uint32_t)(part[0] << 16) | (uint32_t)(part[1] << 8) |
+               (uint32_t)part[2];
+    }
+    // Nome X11 ("white", "grey40"): resolvido pelo servidor, como o hexColor.
+    XColor parsed{};
+    if (dpy && XParseColor(dpy, DefaultColormap(dpy, scr), spec.c_str(), &parsed))
+        return 0xff000000u | ((uint32_t)(parsed.red >> 8) << 16) |
+               ((uint32_t)(parsed.green >> 8) << 8) | (uint32_t)(parsed.blue >> 8);
+    return 0xff000000u;
+}
+bool xpmDecode(const std::string& text, Image& out) {
+    size_t at = 0;
+    std::string token;
+    if (!xpmNext(text, at, token)) return false;
+    int w = 0, h = 0, colors = 0, cpp = 0;
+    if (sscanf(token.c_str(), "%d %d %d %d", &w, &h, &colors, &cpp) != 4) return false;
+    if (w < 1 || h < 1 || w > kIconSourceMax || h > kIconSourceMax ||
+        (size_t)w * (size_t)h > kIconPixelMax) return false;
+    if (colors < 1 || colors > 8192 || cpp < 1 || cpp > 16) return false;
+    std::map<std::string, uint32_t> table;
+    for (int n = 0; n < colors; ++n) {
+        if (!xpmNext(text, at, token)) return false;
+        if ((int)token.size() < cpp) return false;
+        const std::string symbol = token.substr(0, (size_t)cpp);
+        uint32_t value = 0xff000000u;
+        bool defined = false;
+        size_t c = (size_t)cpp;
+        while (c < token.size()) {
+            while (c < token.size() && isspace((unsigned char)token[c])) ++c;
+            if (c >= token.size()) break;
+            size_t e = c;
+            while (e < token.size() && !isspace((unsigned char)token[e])) ++e;
+            const std::string key = token.substr(c, e - c);
+            c = e;
+            const bool isColor = key == "c" || key == "C";
+            const bool known = isColor || key == "m" || key == "g" || key == "g4" ||
+                               key == "s" || key == "s4";
+            if (!known) continue;
+            while (c < token.size() && isspace((unsigned char)token[c])) ++c;
+            size_t e2 = c;
+            while (e2 < token.size() && !isspace((unsigned char)token[e2])) ++e2;
+            const std::string spec = token.substr(c, e2 - c);
+            c = e2;
+            if (isColor && !spec.empty()) { value = xpmColor(spec); defined = true; }
+        }
+        if (!defined) return false;
+        table[symbol] = value;
+    }
+    out.w = w; out.h = h;
+    out.px.assign((size_t)w * (size_t)h, 0);
+    for (int y = 0; y < h; ++y) {
+        std::string row;
+        while ((int)row.size() < w * cpp) {
+            if (!xpmNext(text, at, token)) return false;
+            row += token;
+        }
+        for (int x = 0; x < w; ++x) {
+            const auto it = table.find(row.substr((size_t)x * (size_t)cpp, (size_t)cpp));
+            if (it == table.end()) return false;
+            out.px[(size_t)y * w + x] = it->second;
+        }
+    }
+    return out.ok();
+}
+
+// ---- imagem a partir de um ficheiro ----
+bool loadImageFile(const std::string& path, Image& out) {
+    const size_t dot = path.find_last_of('.');
+    const std::string ext = dot == std::string::npos ? "" : lower(path.substr(dot));
+    std::vector<unsigned char> data;
+    if (ext == ".png") {
+        if (!readFile(path, data, kPngMaxBytes)) return false;
+        return pngDecode(data, out);
+    }
+    if (ext == ".xpm") {
+        if (!readFile(path, data, kXpmMaxBytes)) return false;
+        return xpmDecode(std::string(data.begin(), data.end()), out);
+    }
+    return false;   // .svg e outros: sem descodificador, cai no substituto
+}
+
+// ---- escala ----
+// Escala preservando a proporção, com alfa pré-multiplicado: a média é feita
+// sobre a cor já multiplicada pelo alfa, senão as bordas transparentes
+// escureceriam o ícone. Serve para reduzir (filtro de área) e para aumentar.
+Image fitToBox(const Image& src, int box) {
+    Image out;
+    if (!src.ok() || box <= 0) return out;
+    const double scale = std::min((double)box / src.w, (double)box / src.h);
+    int dw = (int)(src.w * scale + 0.5), dh = (int)(src.h * scale + 0.5);
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    if (dw > box) dw = box;
+    if (dh > box) dh = box;
+    out.w = dw; out.h = dh;
+    out.px.assign((size_t)dw * (size_t)dh, 0);
+    const double sx = (double)src.w / dw, sy = (double)src.h / dh;
+    for (int y = 0; y < dh; ++y) {
+        const double y0 = y * sy, y1 = y0 + sy;
+        const int j0 = std::max(0, (int)std::floor(y0));
+        const int j1 = std::min(src.h - 1, (int)std::ceil(y1) - 1);
+        for (int x = 0; x < dw; ++x) {
+            const double x0 = x * sx, x1 = x0 + sx;
+            const int i0 = std::max(0, (int)std::floor(x0));
+            const int i1 = std::min(src.w - 1, (int)std::ceil(x1) - 1);
+            double ar = 0, ag = 0, ab = 0, aa = 0, weight = 0;
+            for (int j = j0; j <= j1; ++j) {
+                const double cy = std::min(y1, (double)(j + 1)) - std::max(y0, (double)j);
+                if (cy <= 0) continue;
+                for (int i = i0; i <= i1; ++i) {
+                    const double cx = std::min(x1, (double)(i + 1)) - std::max(x0, (double)i);
+                    if (cx <= 0) continue;
+                    const uint32_t p = src.px[(size_t)j * src.w + i];
+                    const double alpha = (double)(p >> 24) / 255.0;
+                    const double wgt = cx * cy;
+                    ar += wgt * alpha * (double)((p >> 16) & 0xffu);
+                    ag += wgt * alpha * (double)((p >> 8) & 0xffu);
+                    ab += wgt * alpha * (double)(p & 0xffu);
+                    aa += wgt * alpha;
+                    weight += wgt;
+                }
+            }
+            if (weight <= 0) continue;
+            const double alpha = aa / weight;
+            double r = 0, g = 0, b = 0;
+            if (aa > 1e-6) { r = ar / aa; g = ag / aa; b = ab / aa; }
+            out.px[(size_t)y * dw + x] = ((uint32_t)(alpha * 255.0 + 0.5) << 24) |
+                ((uint32_t)(std::clamp(r, 0.0, 255.0) + 0.5) << 16) |
+                ((uint32_t)(std::clamp(g, 0.0, 255.0) + 0.5) << 8) |
+                (uint32_t)(std::clamp(b, 0.0, 255.0) + 0.5);
+        }
+    }
+    return out;
+}
+
+// ---- escrita do ícone no pixmap da barra ----
+// Um XImage reutilizado por tamanho: evita alocar e libertar memória a cada
+// ícone de cada redesenho.
+struct BlitCache { XImage* image=nullptr; uint32_t* buffer=nullptr; int box=0; };
+BlitCache gIconBlit, gVolumeBlit, gNetworkBlit;
+// Separate caches avoid reallocating when application and volume icon sizes differ.
+void blitFree(BlitCache& cache) {
+    if (cache.image) { cache.image->data = nullptr; XDestroyImage(cache.image); cache.image = nullptr; }
+    free(cache.buffer);
+    cache.buffer = nullptr;
+    cache.box = 0;
+}
+void blitFree() { blitFree(gIconBlit); blitFree(gVolumeBlit); blitFree(gNetworkBlit); }
+bool blitEnsure(int box, BlitCache& cache) {
+    if (cache.image && cache.box == box) return true;
+    blitFree(cache);
+    cache.buffer = (uint32_t*)malloc((size_t)box * (size_t)box * sizeof(uint32_t));
+    if (!cache.buffer) return false;
+    cache.image = XCreateImage(dpy, DefaultVisual(dpy, scr), (unsigned)gVis.depth,
+                              ZPixmap, 0, (char*)cache.buffer, (unsigned)box,
+                              (unsigned)box, 32, 0);
+    if (!cache.image) { blitFree(cache); return false; }
+    cache.image->byte_order = ImageByteOrder(dpy);
+    cache.box = box;
+    return true;
+}
+// Compõe o ícone sobre a cor de fundo da célula e escreve o resultado opaco no
+// pixmap: a transparência fica correta mesmo sem visual com canal alfa.
+void blitIcon(Drawable dst, const Image& glyph, int x, int y, int box, uint32_t bgRgb, BlitCache& cache=gIconBlit) {
+    if (!glyph.ok() || !gVis.trueColor || !blitEnsure(box,cache)) return;
+    const unsigned long bgPixel = rgbToPixel(bgRgb);
+    for (size_t i = 0; i < (size_t)box * (size_t)box; ++i) cache.buffer[i] = (uint32_t)bgPixel;
+    const int ox = x + (box - glyph.w) / 2, oy = y + (box - glyph.h) / 2;
+    const unsigned bgR = (bgRgb >> 16) & 0xffu, bgG = (bgRgb >> 8) & 0xffu, bgB = bgRgb & 0xffu;
+    for (int gy = 0; gy < glyph.h; ++gy) {
+        const int py = oy + gy;
+        if (py < y || py >= y + box) continue;
+        for (int gx = 0; gx < glyph.w; ++gx) {
+            const int px = ox + gx;
+            if (px < x || px >= x + box) continue;
+            const uint32_t p = glyph.px[(size_t)gy * glyph.w + gx];
+            const unsigned a = p >> 24;
+            if (!a) continue;
+            uint32_t rgb = p & 0xffffffu;
+            if (a != 255) {
+                const unsigned sr = (p >> 16) & 0xffu, sg = (p >> 8) & 0xffu, sb = p & 0xffu;
+                rgb = (((sr * a + bgR * (255u - a) + 127u) / 255u) << 16) |
+                      (((sg * a + bgG * (255u - a) + 127u) / 255u) << 8) |
+                       ((sb * a + bgB * (255u - a) + 127u) / 255u);
+            }
+            cache.buffer[(size_t)(py - y) * (size_t)box + (size_t)(px - x)] =
+                (uint32_t)rgbToPixel(rgb);
+        }
+    }
+    XPutImage(dpy, dst, gc, cache.image, 0, 0, x, y, (unsigned)box, (unsigned)box);
+}
+const Image& networkGlyph(nigor_network_icon::State state,int size) {
+    static std::array<Image,36> cache;
+    const unsigned column=size==16?0:size==20?1:size==24?2:3;
+    Image& image=cache[static_cast<unsigned>(state)*4+column];
+    if (!image.ok()) {
+        const auto bitmap=nigor_network_icon::raster(state,size);
+        image={bitmap.size,bitmap.size,{bitmap.pixels,bitmap.pixels+bitmap.size*bitmap.size}};
+    }
+    return image;
+}
+const Image& volumeGlyph(nigor_volume_icon::State state,int size) {
+    static std::array<Image,24> cache;
+    const unsigned column=size==16?0:size==20?1:size==24?2:3;
+    Image& image=cache[static_cast<unsigned>(state)*4+column];
+    if (!image.ok()) {
+        const auto bitmap=nigor_volume_icon::raster(state,size);
+        image={bitmap.size,bitmap.size,{bitmap.pixels,bitmap.pixels+bitmap.size*bitmap.size}};
+    }
+    return image;
+}
+// Substituto geométrico — nunca um emoji nem uma letra: uma janela em miniatura
+// desenhada com a mesma linguagem visual do resto do tema.
+void drawFallbackGlyph(Drawable dst, int x, int y, int box, unsigned long color,
+                       unsigned long inner) {
+    const int s = std::max(8, box);
+    const int r = std::max(3, s / 5);
+    const int t = std::max(2, s / 8);
+    ember::rounded(dpy, dst, gc, x, y, s, s, r, color);
+    ember::rounded(dpy, dst, gc, x + t, y + t, s - 2 * t, s - 2 * t,
+                   std::max(1, r - t / 2), inner);
+    XSetForeground(dpy, gc, color);
+    XFillRectangle(dpy, dst, gc, x + t, y + t, s - 2 * t, std::max(1, s / 6));
+}
+
+// --icondebug: imprime uma imagem em ARGB para o stderr, para o teste poder
+// comparar a fonte e o glifo exatamente como a barra os usou (sem inferir dos
+// píxeis do ecrã). Só existe quando a flag está ligada.
+void dumpImageDebug(const char* tag, const Image& img) {
+    if (!img.ok()) {
+        fprintf(stderr, "%s 0 0\n", tag);
+        return;
+    }
+    fprintf(stderr, "%s %d %d\n", tag, img.w, img.h);
+    for (int y = 0; y < img.h; ++y) {
+        for (int x = 0; x < img.w; ++x) fprintf(stderr, "%08x", img.px[(size_t)y * img.w + x]);
+        fputc('\n', stderr);
+    }
+}
+
+// ---- _NET_WM_ICON ----
+// Array CARDINAL de 32 bits [largura, altura, píxeis ARGB...]. Lido em pedaços,
+// com validação de tipo, formato, contagem e truncagem: uma propriedade de 8 ou
+// 16 bits, truncada ou com dimensões absurdas, é rejeitada em vez de lida.
+bool readWmIcon(Window w, Image& out) {
+    out = Image{};
+    Atom got = None;
+    int fmt = 0;
+    unsigned long n = 0, after = 0;
+    unsigned char* data = nullptr;
+    if (XGetWindowProperty(dpy, w, aNetWmIcon, 0, 2, False, XA_CARDINAL, &got, &fmt,
+                           &n, &after, &data) != Success)
+        return false;
+    bool ok = got == XA_CARDINAL && fmt == 32 && n == 2 && data != nullptr;
+    long iw = 0, ih = 0;
+    if (ok) {
+        const long* head = reinterpret_cast<long*>(data);
+        iw = head[0];
+        ih = head[1];
+        ok = iw > 0 && ih > 0 && iw <= kIconSourceMax && ih <= kIconSourceMax &&
+             (size_t)iw * (size_t)ih <= kIconPixelMax;
+    }
+    if (data) XFree(data);
+    if (!ok) return false;
+
+    const long total = 2 + iw * ih;
+    std::vector<uint32_t> values;
+    values.reserve((size_t)total);
+    long offset = 0;
+    while (offset < total) {
+        const long chunk = std::min(kIconReadChunk, total - offset);
+        got = None; fmt = 0; n = 0; after = 0; data = nullptr;
+        if (XGetWindowProperty(dpy, w, aNetWmIcon, offset, chunk, False, XA_CARDINAL,
+                               &got, &fmt, &n, &after, &data) != Success)
+            return false;
+        const bool good = got == XA_CARDINAL && fmt == 32 && n > 0 && data != nullptr;
+        if (good) {
+            const long* vals = reinterpret_cast<long*>(data);
+            for (unsigned long i = 0; i < n && (long)values.size() < total; ++i)
+                values.push_back((uint32_t)vals[i]);
+        }
+        if (data) XFree(data);
+        if (!good) return false;
+        offset += (long)n;
+    }
+    if ((long)values.size() != total) return false;   // truncada ou a encolher
+    out.w = iw;
+    out.h = ih;
+    out.px.assign(values.begin() + 2, values.end());
+    return out.ok();
+}
+
+// ---- identidade da aplicação ----
+struct ClassHint {
+    std::string instance, cls;
+};
+ClassHint classOf(Window w) {
+    ClassHint out;
+    XClassHint hint{};
+    if (XGetClassHint(dpy, w, &hint)) {
+        if (hint.res_name) { out.instance = hint.res_name; XFree(hint.res_name); }
+        if (hint.res_class) { out.cls = hint.res_class; XFree(hint.res_class); }
+    }
+    return out;
+}
+struct DesktopEntry {
+    std::string name, icon, exec, wmClass;
+    bool ok = false;
+};
+bool readDesktopEntry(const std::string& path, DesktopEntry& entry) {
+    FILE* f = fopen(path.c_str(), "r");
+    if (!f) return false;
+    entry = DesktopEntry{};
+    char line[1024];
+    bool inEntry = false;
+    while (fgets(line, sizeof line, f)) {
+        char* s = line;
+        while (*s == ' ' || *s == '\t') ++s;
+        if (*s == '[') {
+            char* close = strchr(s, ']');
+            if (!close) continue;
+            *close = '\0';
+            inEntry = strcmp(s + 1, "Desktop Entry") == 0;
+            continue;
+        }
+        if (!inEntry || *s == '#' || !*s) continue;
+        char* eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char* value = eq + 1;
+        value[strcspn(value, "\r\n")] = '\0';
+        if (!strcmp(s, "Name") && entry.name.empty()) entry.name = value;
+        else if (!strcmp(s, "Icon") && entry.icon.empty()) entry.icon = value;
+        else if (!strcmp(s, "Exec") && entry.exec.empty()) entry.exec = value;
+        else if (!strcmp(s, "StartupWMClass") && entry.wmClass.empty()) entry.wmClass = value;
+    }
+    fclose(f);
+    entry.ok = !entry.icon.empty() || !entry.name.empty();
+    return entry.ok;
+}
+struct AppInfo {
+    std::string name, icon;
+    bool ok = false;
+};
+// WM_CLASS -> ficheiro .desktop. Preferência: StartupWMClass exato, nome do
+// ficheiro igual à classe e, por fim, o executável do Exec=.
+bool appInfoForClass(const ClassHint& hint, AppInfo& out) {
+    const std::string cls = lower(hint.cls), inst = lower(hint.instance);
+    if (cls.empty() && inst.empty()) return false;
+    const char* home = getenv("HOME") ? getenv("HOME") : "";
+    const char* xdg = getenv("XDG_DATA_HOME");
+    const std::string dataHome = (xdg && *xdg) ? xdg : (std::string(home) + "/.local/share");
+    const std::string dirs[4] = {dataHome + "/applications",
+                                 std::string(home) + "/.local/share/flatpak/exports/share/applications",
+                                 "/usr/local/share/applications",
+                                 "/usr/share/applications"};
+    int best = 99;
+    DesktopEntry found;
+    for (const std::string& dir : dirs) {
+        DIR* d = opendir(dir.c_str());
+        if (!d) continue;
+        std::vector<std::string> files;
+        struct dirent* ent;
+        while ((ent = readdir(d))) {
+            const std::string name = ent->d_name;
+            if (name.size() > 8 && name.compare(name.size() - 8, 8, ".desktop") == 0)
+                files.push_back(name);
+        }
+        closedir(d);
+        std::sort(files.begin(), files.end());
+        for (const std::string& file : files) {
+            DesktopEntry entry;
+            if (!readDesktopEntry(dir + "/" + file, entry) || entry.icon.empty()) continue;
+            const std::string stem = lower(file.substr(0, file.size() - 8));
+            const std::string argv0 = lower(baseName(firstToken(entry.exec)));
+            const std::string wm = lower(entry.wmClass);
+            int rank = 99;
+            if (!wm.empty() && (wm == cls || wm == inst)) rank = 0;
+            else if (stem == cls || stem == inst) rank = 1;
+            else if (!argv0.empty() && (argv0 == cls || argv0 == inst)) rank = 2;
+            if (rank < best) {
+                best = rank;
+                found = entry;
+            }
+        }
+    }
+    if (best >= 99) return false;
+    out.name = found.name;
+    out.icon = found.icon;
+    out.ok = true;
+    return true;
+}
+std::map<std::string, AppInfo> appInfoCache;   // classe -> .desktop (com negativos)
+bool lookupAppInfo(const ClassHint& hint, AppInfo& out) {
+    const std::string key = lower(hint.cls) + "|" + lower(hint.instance);
+    const auto cached = appInfoCache.find(key);
+    if (cached != appInfoCache.end()) { out = cached->second; return out.ok; }
+    const bool found = appInfoForClass(hint, out);
+    appInfoCache[key] = out;
+    return found;
+}
+
+// ---- temas de ícones e cache ----
+struct GlyphEntry {
+    Image img;
+    std::string path;
+    time_t stamp = 0;
+    time_t checked = 0;
+    uint64_t use = 0;
+};
+struct WindowIcon {
+    Image glyph;
+    int box = 0;
+    bool resolved = false;
+    std::string appName;
+    std::string sourcePath;   // último ficheiro usado (para --icondebug)
+    uint64_t use = 0;
+};
+std::map<std::string, std::string> iconFileCache;   // nome -> caminho (só acertos)
+std::map<std::string, GlyphEntry> glyphCache;       // caminho+caixa -> glifo
+std::map<Window, WindowIcon> windowIcons;
+std::set<Window> iconSubscriptions;
+uint64_t iconClock = 0;
+
+// Temas por ordem: os do utilizador, o tema por omissão do sistema, o hicolor
+// (tema de recurso do freedesktop) e por fim qualquer outro instalado.
+void themeRoots(std::vector<std::string>& roots) {
+    const char* home = getenv("HOME") ? getenv("HOME") : "";
+    const char* xdg = getenv("XDG_DATA_HOME");
+    const std::string dataHome = (xdg && *xdg) ? xdg : (std::string(home) + "/.local/share");
+    const std::string bases[3] = {dataHome + "/icons", std::string(home) + "/.icons",
+                                  "/usr/share/icons"};
+    const char* preferred[6] = {"Adwaita", "AdwaitaLegacy", "Pop", "Cosmic", "default",
+                                "hicolor"};
+    for (const std::string& base : bases)
+        for (const char* theme : preferred) {
+            const std::string path = base + "/" + theme;
+            if (access(path.c_str(), R_OK) == 0 &&
+                std::find(roots.begin(), roots.end(), path) == roots.end())
+                roots.push_back(path);
+        }
+    for (const std::string& base : bases) {
+        DIR* d = opendir(base.c_str());
+        if (!d) continue;
+        std::vector<std::string> names;
+        struct dirent* ent;
+        while ((ent = readdir(d)))
+            if (ent->d_name[0] != '.') names.push_back(ent->d_name);
+        closedir(d);
+        std::sort(names.begin(), names.end());
+        for (const std::string& name : names) {
+            const std::string path = base + "/" + name;
+            if (access(path.c_str(), R_OK) == 0 &&
+                std::find(roots.begin(), roots.end(), path) == roots.end())
+                roots.push_back(path);
+        }
+    }
+}
+std::vector<std::pair<int, std::string>> sizeDirs(const std::string& root) {
+    std::vector<std::pair<int, std::string>> out;
+    DIR* d = opendir(root.c_str());
+    if (!d) return out;
+    struct dirent* ent;
+    while ((ent = readdir(d))) {
+        int w = 0, h = 0;
+        const std::string name = ent->d_name;
+        if (sscanf(name.c_str(), "%dx%d", &w, &h) != 2 || w != h || w <= 0) continue;
+        if (name != std::to_string(w) + "x" + std::to_string(h)) continue;  // exclui 48x48@2
+        out.push_back({w, name});
+    }
+    closedir(d);
+    return out;
+}
+// Nome -> ficheiro. Procura primeiro o tamanho mais próximo do alvo (de
+// preferência não menor que ele) no contexto de aplicações de cada tema.
+std::string iconFileForName(const std::string& name, int targetPx) {
+    if (name.empty()) return "";
+    const auto cached = iconFileCache.find(name);
+    if (cached != iconFileCache.end()) return cached->second;
+    static const char* kExt[2] = {".png", ".xpm"};
+    std::string found;
+    if (name.find('/') != std::string::npos) {
+        for (const char* ext : kExt)
+            if (fileExists(name + ext)) { found = name + ext; break; }
+        if (found.empty() && fileExists(name)) found = name;
+    } else {
+        std::vector<std::string> roots;
+        themeRoots(roots);
+        const char* kCtx[3] = {"apps", "legacy", ""};
+        for (const std::string& root : roots) {
+            auto dirs = sizeDirs(root);
+            std::sort(dirs.begin(), dirs.end(),
+                      [targetPx](const std::pair<int, std::string>& a,
+                                 const std::pair<int, std::string>& b) {
+                          const bool fitsA = a.first >= targetPx, fitsB = b.first >= targetPx;
+                          if (fitsA != fitsB) return fitsA;
+                          return fitsA ? a.first < b.first : a.first > b.first;
+                      });
+            for (const auto& dir : dirs) {
+                for (const char* ctx : kCtx) {
+                    const std::string base = *ctx ? root + "/" + dir.second + "/" + ctx + "/"
+                                                  : root + "/" + dir.second + "/";
+                    for (const char* ext : kExt)
+                        if (fileExists(base + name + ext)) { found = base + name + ext; break; }
+                    if (!found.empty()) break;
+                }
+                if (!found.empty()) break;
+            }
+            if (found.empty())
+                for (const char* ext : kExt)
+                    if (fileExists(root + "/" + name + ext)) {
+                        found = root + "/" + name + ext;
+                        break;
+                    }
+            if (!found.empty()) break;
+        }
+        if (found.empty()) {
+            const char* home = getenv("HOME") ? getenv("HOME") : "";
+            const std::string dirs[2] = {"/usr/share/pixmaps",
+                                         std::string(home) + "/.local/share/pixmaps"};
+            for (const std::string& dir : dirs) {
+                for (const char* ext : kExt)
+                    if (fileExists(dir + "/" + name + ext)) {
+                        found = dir + "/" + name + ext;
+                        break;
+                    }
+                if (!found.empty()) break;
+            }
+        }
+    }
+    if (!found.empty()) iconFileCache[name] = found;
+    return found;
+}
+void pruneGlyphCache() {
+    while (glyphCache.size() > kGlyphCacheMax) {
+        auto oldest = glyphCache.begin();
+        for (auto it = glyphCache.begin(); it != glyphCache.end(); ++it)
+            if (it->second.use < oldest->second.use) oldest = it;
+        glyphCache.erase(oldest);
+    }
+}
+void pruneWindowIcons(const std::vector<Window>& live) {
+    const std::set<Window> keep(live.begin(), live.end());
+    for (auto it = windowIcons.begin(); it != windowIcons.end();) {
+        if (!keep.count(it->first)) it = windowIcons.erase(it);
+        else ++it;
+    }
+    while (windowIcons.size() > kWindowIconMax) {
+        auto oldest = windowIcons.begin();
+        for (auto it = windowIcons.begin(); it != windowIcons.end(); ++it)
+            if (it->second.use < oldest->second.use) oldest = it;
+        windowIcons.erase(oldest);
+    }
+}
+// Subscreve _NET_WM_ICON das janelas listadas: é assim que a cache de uma
+// aplicação é invalidada quando ela muda o próprio ícone (PropertyNotify).
+void syncIconSubscriptions(const std::vector<Window>& live) {
+    const std::set<Window> want(live.begin(), live.end());
+    for (Window w : want)
+        if (!iconSubscriptions.count(w)) {
+            XSelectInput(dpy, w, PropertyChangeMask);
+            iconSubscriptions.insert(w);
+        }
+    for (auto it = iconSubscriptions.begin(); it != iconSubscriptions.end();) {
+        if (!want.count(*it)) {
+            XSelectInput(dpy, *it, 0);
+            it = iconSubscriptions.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+void invalidateWindowIcon(Window w) {
+    const auto it = windowIcons.find(w);
+    if (it == windowIcons.end()) return;
+    it->second.resolved = false;
+    it->second.glyph = Image();
+}
+// Glifo de um botão: _NET_WM_ICON, senão o ícone do .desktop, senão nada (o
+// desenho usa o substituto geométrico). Só a primeira resolução — e a
+// revalidação de ficheiros a cada kIconRestatSeconds — toca no servidor ou no
+// disco; um redesenho normal é só memória.
+Image glyphForWindow(Window w, const ClassHint& hint, int box, std::string& appName) {
+    ++iconClock;
+    WindowIcon& entry = windowIcons[w];
+    entry.use = iconClock;
+    if (entry.resolved && entry.box == box) {
+        appName = entry.appName;
+        return entry.glyph;
+    }
+    entry.resolved = true;
+    entry.box = box;
+    entry.glyph = Image();
+    entry.appName.clear();
+    Image source;
+    if (gVis.trueColor && readWmIcon(w, source)) {
+        entry.glyph = fitToBox(source, box);
+        AppInfo info;
+        if (entry.glyph.ok() && lookupAppInfo(hint, info)) entry.appName = info.name;
+        appName = entry.appName;
+        if (iconDebug) {
+            fprintf(stderr, "ICONDBG win=0x%lx box=%d fonte=propriedade %dx%d\n", w, box,
+                    source.w, source.h);
+            dumpImageDebug("ICONSRC", source);
+            dumpImageDebug("ICONGLYPH", entry.glyph);
+        }
+        return entry.glyph;
+    }
+    AppInfo info;
+    if (!lookupAppInfo(hint, info)) return entry.glyph;
+    entry.appName = info.name;
+    appName = entry.appName;
+    const std::string path = iconFileForName(info.icon, box);
+    if (iconDebug) {
+        if (!path.empty() && path != entry.sourcePath)
+            fprintf(stderr, "ICONDBG win=0x%lx box=%d fonte=ficheiro %s\n", w, box,
+                    path.c_str());
+        else if (path.empty())
+            fprintf(stderr, "ICONDBG win=0x%lx box=%d fonte=substituto (sem icone)\n", w,
+                    box);
+    }
+    if (path.empty()) return entry.glyph;
+    const std::string key = path + "@" + std::to_string(box);
+    auto cached = glyphCache.find(key);
+    if (cached != glyphCache.end()) {
+        cached->second.use = iconClock;
+        const time_t now = time(nullptr);
+        if (now - cached->second.checked >= kIconRestatSeconds) {
+            cached->second.checked = now;
+            struct stat st{};
+            if (stat(path.c_str(), &st) != 0 || st.st_mtime != cached->second.stamp)
+                cached = glyphCache.erase(cached);
+        }
+        if (cached != glyphCache.end()) {
+            entry.glyph = cached->second.img;
+            entry.sourcePath = path;
+            if (iconDebug) dumpImageDebug("ICONGLYPH", entry.glyph);
+            return entry.glyph;
+        }
+    }
+    Image file;
+    if (!loadImageFile(path, file)) return entry.glyph;
+    const Image glyph = fitToBox(file, box);
+    if (!glyph.ok()) return entry.glyph;
+    GlyphEntry fresh;
+    fresh.img = glyph;
+    fresh.path = path;
+    struct stat st{};
+    fresh.stamp = stat(path.c_str(), &st) == 0 ? st.st_mtime : 0;
+    fresh.checked = time(nullptr);
+    fresh.use = iconClock;
+    glyphCache[key] = fresh;
+    pruneGlyphCache();
+    entry.glyph = glyph;
+    entry.sourcePath = path;
+    if (iconDebug) dumpImageDebug("ICONGLYPH", entry.glyph);
+    return entry.glyph;
+}
+
+// ---- janela ----
+std::string windowName(Window w) {
+    char* cname = nullptr;
+    if (XFetchName(dpy, w, &cname) && cname && *cname) {
+        std::string r(cname);
+        XFree(cname);
+        return r;
+    }
+    Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+    if (XGetWindowProperty(dpy, w, aNetWmName, 0, 64, False, aUtf8, &got, &fmt,
+                           &n, &after, &p) == Success && p && n) {
+        std::string r(reinterpret_cast<char*>(p));
+        XFree(p);
+        return r;
+    }
+    return "?";
+}
+
+std::vector<Window> clientList() {
+    std::vector<Window> out;
+    Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+    if (XGetWindowProperty(dpy, RootWindow(dpy, scr), aClientList, 0, 256,
+                           False, XA_WINDOW, &got, &fmt, &n, &after,
+                           &p) == Success && p) {
+        auto* ws = reinterpret_cast<Window*>(p);
+        out.assign(ws, ws + n);
+        XFree(p);
+    }
+    return out;
+}
+
+Window activeWindow() {
+    Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+    Window w = 0;
+    if (XGetWindowProperty(dpy, RootWindow(dpy, scr), aActive, 0, 1, False,
+                           XA_WINDOW, &got, &fmt, &n, &after,
+                           &p) == Success && p && n)
+        w = *reinterpret_cast<Window*>(p);
+    if (p) XFree(p);
+    return w;
+}
+
+bool barHidden() {
+    Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+    long v = 0;
+    if (XGetWindowProperty(dpy, RootWindow(dpy, scr), aHidden, 0, 1, False,
+                           XA_CARDINAL, &got, &fmt, &n, &after,
+                           &p) == Success && p && n)
+        v = *reinterpret_cast<long*>(p);
+    if (p) XFree(p);
+    return v != 0;
+}
+
+// ---- geometria das células de tarefa ----
+struct Cell { int x, w; Window win; };
+std::vector<Cell> cells;
+int startW = 108;
+
+// ---- alvos clicáveis dos glifos de sistema ----
+// Preenchidos durante o desenho (drawBar) e consumidos no ButtonPress. Sem
+// isto os glifos de som/rede eram desenhados mas não reagiam ao clique.
+struct HitBox { int x, w; };
+HitBox gSpeakerBox{0, 0};
+HitBox gWifiBox{0, 0};
+bool boxHit(const HitBox& b, int x) {
+    return b.w > 0 && x >= b.x && x < b.x + b.w;
+}
+
+void launchDetached(const char* path, const char* argv0) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl(path, argv0, (char*)nullptr);
+        _exit(127);
+    }
+}
+
+// Resolve the button in root coordinates at click time; no shell or guessed
+// resolution. The second invocation forwards these same data to the owner.
+void launchAnchoredMixer() {
+    XWindowAttributes attributes{};Window child=None;int x=0,y=0;
+    if (!XGetWindowAttributes(dpy,barWin,&attributes) ||
+        !XTranslateCoordinates(dpy,barWin,RootWindow(dpy,scr),gSpeakerBox.x,0,&x,&y,&child))return;
+    const auto sx=std::to_string(x),sy=std::to_string(y);
+    const auto sw=std::to_string(gSpeakerBox.w),sh=std::to_string(attributes.height);
+    const pid_t pid=fork();
+    if(pid==0){
+        execl(NIGOR_MIXER_EXECUTABLE,"nigor-mixer","--anchor",sx.c_str(),sy.c_str(),
+              sw.c_str(),sh.c_str(),barPos=="top"?"top":"bottom",(char*)nullptr);
+        _exit(127);
+    }
+}
+
+// Mesmo mecanismo do mixer: coordenadas de raiz no instante do clique, sem shell
+// nem resolução adivinhada; o painel ancora a 8 px acima deste retângulo e o
+// segundo clique é entregue ao dono (flock + _NIGOR_NETWORK_SHOW_ANCHORED_V1).
+// A falha do exec NÃO é silenciosa: um pipe CLOEXEC traz o errno do filho.
+void launchAnchoredNetwork() {
+    XWindowAttributes attributes{};Window child=None;int x=0,y=0;
+    if (!XGetWindowAttributes(dpy,barWin,&attributes) ||
+        !XTranslateCoordinates(dpy,barWin,RootWindow(dpy,scr),gWifiBox.x,0,&x,&y,&child))return;
+    const auto sx=std::to_string(x),sy=std::to_string(y);
+    const auto sw=std::to_string(gWifiBox.w),sh=std::to_string(attributes.height);
+    int descriptors[2];
+    if (pipe2(descriptors,O_CLOEXEC)!=0){
+        fprintf(stderr,"nigor-bar: sem pipe para lançar nigor-network (errno %d: %s)\n",
+                errno,strerror(errno));
+        return;
+    }
+    const pid_t pid=fork();
+    if(pid==-1){
+        close(descriptors[0]);close(descriptors[1]);
+        fprintf(stderr,"nigor-bar: fork falhou ao lançar nigor-network (errno %d: %s)\n",
+                errno,strerror(errno));
+        return;
+    }
+    if(pid==0){
+        close(descriptors[0]);
+        execl(NIGOR_NETWORK_EXECUTABLE,"nigor-network","--anchor",sx.c_str(),sy.c_str(),
+              sw.c_str(),sh.c_str(),barPos=="top"?"top":"bottom",(char*)nullptr);
+        const int failure=errno;
+        const ssize_t sent=write(descriptors[1],&failure,sizeof failure);
+        (void)sent;
+        _exit(127);
+    }
+    close(descriptors[1]);
+    pollfd watched{descriptors[0],POLLIN,0};
+    if (poll(&watched,1,300)>0) {
+        int failure=0;
+        if (read(descriptors[0],&failure,sizeof failure)==(ssize_t)sizeof failure && failure)
+            fprintf(stderr,"nigor-bar: nigor-network não arrancou (errno %d: %s)\n",
+                    failure,strerror(failure));
+    }
+    close(descriptors[0]);
+}
+
+// Bar metrics derived from the loaded font, so the launcher pill, the window
+// cells and the right-hand readouts grow with the user's font size instead of
+// assuming a fixed 13px face.
+struct BarLayout {
+    int pad, startW, labelX, cellInset, cellGap, glyphGap, minHeight;
+};
+BarLayout gBar{};
+
+// Official ISO emblem copied unchanged from the frozen r13 branding payload.
+Image gStartLogo;
+
+int textW(const std::string& s) {
+    return font ? XTextWidth(font, s.c_str(), (int)s.size()) : (int)s.size() * 6;
+}
+
+void refreshBarLayout() {
+    const ember::Metrics m = ember::metricsFor(font);
+    BarLayout l{};
+    const int markW = 12;  // ember::mark draws a 12px wide "N"
+    l.pad = std::max(4, m.gap);
+    l.labelX = l.pad + markW + 2 + m.gap;
+    if (gStartLogo.ok())
+        l.startW = std::max(24, barH - 2 * l.pad + 4);
+    else
+        l.startW = std::max(m.textHeight * 3, l.labelX + textW("NigorOS") + l.pad);
+    l.cellInset = std::max(3, m.gap - 1);
+    l.cellGap = std::max(3, m.gap / 2);
+    l.glyphGap = std::max(4, m.gap + 2);
+    l.minHeight = m.textHeight + 2 * std::max(4, m.gap) + 2;
+    gBar = l;
+    startW = l.startW;
+}
+
+// ---- tooltip do botão ----
+// Uma janela override-redirect própria, como os flyouts do mixer/rede: a barra
+// é baixa demais para o nome da aplicação caber lá dentro.
+Window tipWin = 0;
+int tipShown = -1;
+void updateTooltip(int index) {
+    if (index == tipShown) return;
+    if (index < 0 || index >= (int)cells.size()) {
+        if (tipWin && tipShown >= 0) XUnmapWindow(dpy, tipWin);
+        tipShown = -1;
+        return;
+    }
+    const Window win = cells[(size_t)index].win;
+    std::string text;
+    const auto icon = windowIcons.find(win);
+    if (icon != windowIcons.end()) text = icon->second.appName;
+    if (text.empty()) text = windowName(win);
+    if (text.empty()) {
+        if (tipWin && tipShown >= 0) XUnmapWindow(dpy, tipWin);
+        tipShown = -1;
+        return;
+    }
+    const int padX = 7, padY = 4;
+    const int textH = font ? font->ascent + font->descent : 15;
+    const int w = textW(text) + 2 * padX;
+    const int h = textH + 2 * padY + 2;
+    int x = cells[(size_t)index].x + cells[(size_t)index].w / 2 - w / 2;
+    x = std::max(2, std::min(x, screenW - w - 2));
+    const int y = barY + (barPos == "top" ? barH + 4 : screenH - barH - h - 4);
+    x += barX;
+    if (!tipWin) {
+        tipWin = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), (unsigned)x, (unsigned)y,
+                                     (unsigned)w, (unsigned)h, 0, cBorder, cBg);
+        XStoreName(dpy, tipWin, "NigorOS Tooltip");
+        XSetWindowAttributes attr{};
+        attr.override_redirect = True;
+        XChangeWindowAttributes(dpy, tipWin, CWOverrideRedirect, &attr);
+    }
+    XMoveResizeWindow(dpy, tipWin, x, y, (unsigned)w, (unsigned)h);
+    ember::rounded(dpy, tipWin, gc, 0, 0, w, h, 6, cBorder);
+    ember::rounded(dpy, tipWin, gc, 1, 1, w - 2, h - 2, 5, cStrong);
+    XSetForeground(dpy, gc, cText);
+    XDrawString(dpy, tipWin, gc, padX, ember::baselineIn(padY - 1, h - 2 * padY + 2, font),
+                text.c_str(), (int)text.size());
+    XMapRaised(dpy, tipWin);
+    tipShown = index;
+}
+
+void drawBar() {
+    refreshBarLayout();
+    const int pad = gBar.pad, sh = barH - 2 * pad;
+    // Todo o desenho vai primeiro para um buffer fora do ecrã e só no fim é
+    // copiado de uma vez. Sem isto, o XClearWindow e o reenchimento davam um
+    // flash visível sempre que a barra redesenhava.
+    const Drawable target = XCreatePixmap(dpy, barWin, screenW, barH,
+                                          DefaultDepth(dpy, scr));
+    // fundo
+    XSetForeground(dpy, gc, cBg);
+    XFillRectangle(dpy, target, gc, 0, 0, screenW, barH);
+    XSetForeground(dpy, gc, cBorder);
+    XDrawLine(dpy, target, gc, 0, 0, screenW, 0);
+
+    // Identity and launcher: wine foundation, ember highlight, not a flat block.
+    ember::rounded(dpy,target,gc,pad,pad,gBar.startW-2*pad,sh,8,cBorder);
+    ember::rounded(dpy,target,gc,pad+1,pad+1,gBar.startW-2*pad-2,sh-2,7,cSurface);
+    if (gStartLogo.ok()) {
+        const int box = std::max(8, sh - 8);
+        const Image fitted = fitToBox(gStartLogo, box);
+        const int px = pad + 1 + (gBar.startW - 2 * pad - 2 - box) / 2;
+        blitIcon(target, fitted, px, pad + 1, box, pixelToRgb(cSurface));
+    } else {
+        ember::mark(dpy,target,gc,pad+2,barH/2-8,cAccentSoft);
+        XSetForeground(dpy,gc,cText);
+        const char* lbl = "NigorOS";
+        XDrawString(dpy,target,gc,gBar.labelX,ember::baselineIn(0,barH,font),lbl,strlen(lbl));
+    }
+
+    // Leituras da direita: calculadas antes das células para reservar o espaço
+    // real que vão ocupar nesta fonte.
+    char buf[64];
+    std::string clock, info, host;
+    if (showClock) {
+        time_t t = time(nullptr);
+        struct tm lt{};
+        localtime_r(&t, &lt);
+        strftime(buf, sizeof buf, showSeconds ? "%H:%M:%S" : "%H:%M", &lt);
+        clock = buf;
+    }
+    if (showCpu || showRam) {
+        static Cpu prev{};
+        static bool havePrev = false;
+        Cpu now{};
+        double cpuPct = -1;
+        if (readCpu(now)) {
+            if (havePrev && now.total > prev.total)
+                cpuPct = 100.0 * (double)(now.total - prev.total -
+                                          (now.idle - prev.idle)) /
+                         (double)(now.total - prev.total);
+            prev = now;
+            havePrev = true;
+        }
+        Mem m{};
+        readMem(m);
+        char tmp[48];
+        if (showCpu && cpuPct >= 0) {
+            snprintf(tmp, sizeof tmp, "cpu %.0f%% ", cpuPct);
+            info += tmp;
+        }
+        if (showRam && m.total) {
+            snprintf(tmp, sizeof tmp, "ram %.0f%%",
+                     100.0 * (double)(m.total - m.avail) / (double)m.total);
+            info += tmp;
+        }
+    }
+    if (showHost) {
+        char h[64] = "nigor";
+        gethostname(h, sizeof h);
+        host = h;
+    }
+    const int speakerW = nigor_volume_icon::sizeForHeight(barH);
+    const int wifiW = nigor_network_icon::sizeForHeight(barH);
+    const int speakerGap = std::max(8,gBar.glyphGap);
+    int rightReserve = 8;
+    if (!clock.empty()) rightReserve += textW(clock) + gBar.glyphGap;
+    rightReserve += speakerW + speakerGap;
+    rightReserve += wifiW + gBar.glyphGap;
+    if (!info.empty()) rightReserve += textW(info) + gBar.glyphGap;
+    if (!host.empty()) rightReserve += textW(host);
+
+    // Lista de janelas: um botão por janela, com o ícone da aplicação centrado e
+    // sem texto permanente (o nome aparece na tooltip ao passar o rato). A
+    // geometria é publicada em _NIGOR_BAR_CELLS para inspeção externa.
+    cells.clear();
+    const std::vector<Window> clients = clientList();
+    const Window act = activeWindow();
+    syncIconSubscriptions(clients);
+    pruneWindowIcons(clients);
+    int x = gBar.startW + gBar.cellGap;
+    const int inset = gBar.cellInset, cellCh = barH - 2 * inset;
+    const int iconPx = std::max(8, cellCh - 2 * std::max(2, gBar.cellGap / 2));
+    for (size_t index = 0; index < clients.size(); ++index) {
+        const Window w = clients[index];
+        std::string appName;
+        const Image glyph = glyphForWindow(w, classOf(w), iconPx, appName);
+        const int cw = cellCh;   // botões quadrados: tamanho uniforme
+        if (x + cw > screenW - rightReserve - gBar.cellGap) break;
+        const bool active = (w == act);
+        const bool hovered = ((int)index == hoverIndex);
+        const unsigned long fill = (active || hovered) ? cStrong : cSurface;
+        ember::rounded(dpy,target,gc,x,inset,cw,cellCh,6,(active||hovered)?cBorder:cSurface);
+        ember::rounded(dpy,target,gc,x+1,inset+1,cw-2,cellCh-2,5,fill);
+        if (active) {
+            XSetForeground(dpy, gc, cAccent);
+            XFillRectangle(dpy, target, gc, x + 2, barH - inset - 3,
+                           std::max(1, cw - 4), 2);
+        }
+        const int ix = x + (cw - iconPx) / 2, iy = inset + (cellCh - iconPx) / 2;
+        if (glyph.ok())
+            blitIcon(target, glyph, ix, iy, iconPx, pixelToRgb(fill));
+        else
+            drawFallbackGlyph(target, ix, iy, iconPx, active ? cText : cMuted, fill);
+        cells.push_back({x, cw, w});
+        x += cw + gBar.cellGap;
+    }
+    if (cells.empty()) {
+        XDeleteProperty(dpy, barWin, aCells);
+    } else {
+        std::vector<unsigned long> layout;
+        layout.reserve(cells.size() * 2);
+        for (const Cell& c : cells) {
+            layout.push_back((unsigned long)c.x);
+            layout.push_back((unsigned long)c.w);
+        }
+        XChangeProperty(dpy, barWin, aCells, XA_CARDINAL, 32, PropModeReplace,
+                        reinterpret_cast<unsigned char*>(layout.data()),
+                        (int)layout.size());
+    }
+
+    // direita: relógio, glifos e leituras, com recuos derivados da fonte
+    const int base = ember::baselineIn(0, barH, font);
+    int rx = screenW - 8;
+    if (!clock.empty()) {
+        const int tw = textW(clock);
+        XSetForeground(dpy, gc, cText);
+        XDrawString(dpy, target, gc, rx - tw, base, clock.c_str(),
+                    (int)clock.size());
+        rx -= tw + gBar.glyphGap;
+    }
+    // Flow vectors, rasterized at build time. Existing AUDIO-006 state only.
+    const auto* output=audio.master();
+    const auto state=nigor_volume_icon::state(output!=nullptr,output && output->muted,
+                                              output?nigor_audio::level(output->volume):0.0);
+    gSpeakerBox = {rx+1-speakerW,speakerW}; // contains the old clickable region
+    blitIcon(target,volumeGlyph(state,speakerW),gSpeakerBox.x,(barH-speakerW)/2,
+             speakerW,pixelToRgb(cBg),gVolumeBlit);
+    XSetForeground(dpy,gc,cMuted);
+    // Button layout, like _NIGOR_BAR_CELLS: local coordinates, no audio data.
+    // Publish only if geometry changes; the launcher still resolves root
+    // coordinates at the instant of the click.
+    static std::array<unsigned long,4> publishedSpeaker{};
+    const std::array<unsigned long,4> speakerBounds={static_cast<unsigned long>(gSpeakerBox.x),0,
+        static_cast<unsigned long>(gSpeakerBox.w),static_cast<unsigned long>(barH)};
+    if(publishedSpeaker!=speakerBounds){
+        XChangeProperty(dpy,barWin,XInternAtom(dpy,"_NIGOR_BAR_VOLUME_BUTTON",False),XA_CARDINAL,32,
+                        PropModeReplace,reinterpret_cast<const unsigned char*>(speakerBounds.data()),4);
+        publishedSpeaker=speakerBounds;
+    }
+    rx -= speakerW + speakerGap;
+    // Rede: glifo Flow derivado do snapshot real (NETWORK-005). Sem animações —
+    // o desenho só muda quando o hash relevante do snapshot muda (contrato §8/§9).
+    // A área clicável antiga [rx-14, rx+8) fica contida na nova.
+    gWifiBox = {rx + 1 - wifiW, wifiW + 8};
+    blitIcon(target, networkGlyph(network.icon(), wifiW), rx - wifiW, (barH - wifiW) / 2,
+             wifiW, pixelToRgb(cBg), gNetworkBlit);
+    // Geometria publicada como a do altifalante: coordinates locais, sem dados de rede.
+    static std::array<unsigned long,4> publishedNetwork{};
+    const std::array<unsigned long,4> networkBounds={static_cast<unsigned long>(gWifiBox.x),0,
+        static_cast<unsigned long>(gWifiBox.w),static_cast<unsigned long>(barH)};
+    if(publishedNetwork!=networkBounds){
+        XChangeProperty(dpy,barWin,XInternAtom(dpy,"_NIGOR_BAR_NETWORK_BUTTON",False),XA_CARDINAL,32,
+                        PropModeReplace,reinterpret_cast<const unsigned char*>(networkBounds.data()),4);
+        publishedNetwork=networkBounds;
+    }
+    rx -= wifiW + gBar.glyphGap;
+    if (!info.empty()) {
+        const int tw = textW(info);
+        XSetForeground(dpy, gc, cMuted);
+        XDrawString(dpy, target, gc, rx - tw, base, info.c_str(),
+                    (int)info.size());
+        rx -= tw + gBar.glyphGap;
+    }
+    if (!host.empty()) {
+        const int tw = textW(host);
+        XSetForeground(dpy, gc, cMuted);
+        XDrawString(dpy, target, gc, rx - tw, base, host.c_str(),
+                    (int)host.size());
+    }
+    XCopyArea(dpy, target, barWin, gc, 0, 0, screenW, barH, 0, 0);
+    XFreePixmap(dpy, target);
+    XFlush(dpy);
+}
+
+void updateBarGeometry();
+
+void setAutoHidden(bool hidden) {
+    if (barHidden() == hidden) return;
+    unsigned long value = hidden ? 1 : 0;
+    XChangeProperty(dpy, RootWindow(dpy, scr), aHidden, XA_CARDINAL, 32,
+                    PropModeReplace, reinterpret_cast<unsigned char*>(&value), 1);
+    updateBarGeometry();
+}
+
+void updateAutoHide() {
+    if (probeMode) return;
+    if (!autoHide) {
+        autoHideAwayTiming = false;
+        return;
+    }
+    Window rootReturn = None, childReturn = None;
+    int rootX = 0, rootY = 0, windowX = 0, windowY = 0;
+    unsigned int mask = 0;
+    if (!XQueryPointer(dpy, RootWindow(dpy, scr), &rootReturn, &childReturn,
+                       &rootX, &rootY, &windowX, &windowY, &mask)) return;
+    rootX -= barX; rootY -= barY;
+    const bool onMonitor = rootX >= 0 && rootX < screenW && rootY >= 0 && rootY < screenH;
+    const bool atBarEdge = onMonitor && (barPos == "top" ? rootY < 1 : rootY >= screenH - 1);
+    const bool overVisibleBar = !barHidden() && onMonitor &&
+        (barPos == "top" ? rootY < barH : rootY >= screenH - barH);
+    if (atBarEdge || overVisibleBar) {
+        autoHideAwayTiming = false;
+        setAutoHidden(false);
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!autoHideAwayTiming) {
+        autoHideAwayTiming = true;
+        autoHideAwaySince = now;
+    } else if (now - autoHideAwaySince >= std::chrono::milliseconds(150)) {
+        setAutoHidden(true);
+    }
+}
+
+void updateBarGeometry() {
+    const auto monitor = nigor_display::primary(dpy);
+    barX=monitor.x; barY=monitor.y; screenW=monitor.w; screenH=monitor.h;
+    rootH=nigor_display::rootRect(dpy).h;
+    int y = barY + ((barPos == "top") ? 0 : screenH - barH);
+    bool hidden = probeMode ? false : barHidden();
+    XWindowChanges wc{};
+    wc.x = barX;
+    wc.y = hidden ? rootH : y;
+    wc.width = screenW;
+    wc.height = barH;
+    XConfigureWindow(dpy, barWin, CWX | CWY | CWWidth | CWHeight, &wc);
+    if (!hidden) XRaiseWindow(dpy, barWin);
+    unsigned long autoValue = autoHide ? 1 : 0;
+    const Atom autoAtom = XInternAtom(dpy, "_NIGOR_BAR_AUTO_HIDE", False);
+    Atom type; int format; unsigned long count, after; unsigned char* data=nullptr;
+    const bool present = XGetWindowProperty(dpy, RootWindow(dpy,scr), autoAtom, 0, 1, False, XA_CARDINAL,
+        &type,&format,&count,&after,&data)==Success && data && count;
+    const bool changed = !present || *(unsigned long*)data != autoValue;
+    if(data) XFree(data);
+    if(!probeMode && changed) XChangeProperty(dpy,RootWindow(dpy,scr),autoAtom,XA_CARDINAL,32,
+        PropModeReplace,reinterpret_cast<unsigned char*>(&autoValue),1);
+    long strut[12] = {0};
+    if (!probeMode) {
+        if (!autoHide && !hidden && barPos == "top" && barY == 0) {
+            strut[2] = barH;
+            strut[8] = barX; strut[9] = barX + screenW - 1;  // top_end_x
+        } else if (!autoHide && !hidden && barY + screenH == rootH) {
+            strut[3] = barH;
+            strut[10] = barX; strut[11] = barX + screenW - 1;  // bottom_end_x
+        }
+        XChangeProperty(dpy, barWin, aStrutPartial, XA_CARDINAL, 32,
+                        PropModeReplace, (unsigned char*)strut, 12);
+        long simple[4] = {0, 0, strut[2], strut[3]};
+        XChangeProperty(dpy, barWin, aStrut, XA_CARDINAL, 32, PropModeReplace,
+                        (unsigned char*)simple, 4);
+    }
+    if (hidden || probeMode) {
+        // Sem barra visível não há botão sob o rato: a tooltip sai do ecrã.
+        if (tipWin && tipShown >= 0) XUnmapWindow(dpy, tipWin);
+        tipShown = -1;
+    }
+    XFlush(dpy);
+}
+
+void restoreOrFocusWindow(Window w) {
+    XEvent ev{};
+    ev.xclient.type = ClientMessage;
+    ev.xclient.display = dpy;
+    ev.xclient.window = w;
+    ev.xclient.message_type = aActive;
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = 2;  // pager
+    ev.xclient.data.l[1] = CurrentTime;
+    XSendEvent(dpy, RootWindow(dpy, scr), False,
+               SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+    XRaiseWindow(dpy, w);
+    XFlush(dpy);
+}
+
+void loadConfig() {
+    std::string v;
+    v = cfg("taskbar", "height");
+    if (!v.empty()) barH = atoi(v.c_str()) > 0 ? atoi(v.c_str()) : 30;
+    v = cfg("taskbar", "position");
+    if (v == "top" || v == "bottom") barPos = v;
+    auto boolean = [&](const char* k, bool def) {
+        std::string s = cfg("taskbar", k);
+        if (s == "true") return true;
+        if (s == "false") return false;
+        return def;
+    };
+    showClock = boolean("show_clock", showClock);
+    showSeconds = boolean("show_seconds", showSeconds);
+    showCpu = boolean("show_cpu", showCpu);
+    showRam = boolean("show_ram", showRam);
+    showHost = boolean("show_hostname", showHost);
+    autoHide = boolean("auto_hide", false);
+}
+
+XFontStruct* loadFont() {
+    std::string fs = cfg("appearance", "font_size");
+    int px = fs.empty() ? 13 : atoi(fs.c_str());
+    if (px < 10 || px > 20) px = 13;
+    XFontStruct* f = ember::font(dpy,px);
+    return f;
+}
+
+void reloadBarConfig() {
+    loadConfig();
+    const std::string accent = cfg("appearance", "accent_color");
+    cBg = hexColor(nigor_appearance::light() ? "#F8F4F6" : kBarBg, BlackPixel(dpy, scr));
+    cSurface = hexColor(nigor_appearance::light() ? "#FFFFFF" : kBarSurface, cBg);
+    cStrong = hexColor(nigor_appearance::light() ? "#EADFE5" : kBarSurfaceStrong, cBg);
+    cBorder = hexColor(nigor_appearance::light() ? "#B5A1AC" : kBarBorder, WhitePixel(dpy, scr));
+    cText = hexColor(nigor_appearance::light() ? "#251B20" : kBarText, WhitePixel(dpy, scr));
+    cMuted = hexColor(nigor_appearance::light() ? "#5E4E57" : kBarMuted, cText);
+    cAccentSoft = hexColor(nigor_appearance::light() ? "#8F294C" : kBarAccentSoft, cText);
+    cAccent = hexColor(accent.empty() ? kFallbackAccent : accent.c_str(),
+                       hexColor(kFallbackAccent, cBorder));
+    XFontStruct* nextFont = loadFont();
+    if (nextFont) {
+        if (font) XFreeFont(dpy, font);
+        font = nextFont;
+        XSetFont(dpy, gc, font->fid);
+    }
+    refreshBarLayout();
+    if (font && barH < gBar.minHeight) barH = gBar.minHeight;
+    updateBarGeometry();
+    autoHideAwayTiming = false;
+    if (!autoHide && !probeMode) setAutoHidden(false);
+    updateAutoHide();
+    dirty = true;
+}
+
+}  // namespace
+
+// Colhe filhos terminados (fork+execl fire-and-forget): sem isto cada
+// lançamento de menu/som/rede deixa um zombie até ao fim da sessão.
+// --selftest: lógica pura (sem X, sem sessão gráfica). Dá uma base reprodutível
+// ao QA e à auditoria, incluindo as fixtures reais de /usr/share.
+int runSelfTest() {
+    int checks = 0, failures = 0;
+    auto check = [&](bool ok, const char* name) {
+        ++checks;
+        if (!ok) ++failures;
+        printf("%s  %s\n", ok ? "OK  " : "FAIL", name);
+    };
+    check(xpmColor("None") == 0x00000000u, "XPM: None -> transparente");
+    check(xpmColor("#f00") == 0xffff0000u, "XPM: hex de 3 digitos");
+    check(xpmColor("#FF0000") == 0xffff0000u, "XPM: hex de 6 digitos");
+    check(xpmColor("#ff") == 0xff000000u, "XPM: hex invalido -> opaco");
+    const std::string xpm =
+        "/* XPM */\nstatic char * t[] = {\n\"3 2 3 1\",\n\".\tc None\",\n\"+\tc #FF0000\",\n"
+        "\"#\tc #00FF00\",\n\"+.+\",\n\"##.\"};\n";
+    Image img;
+    const bool haveXpm = xpmDecode(xpm, img) && img.ok();
+    check(haveXpm && img.w == 3 && img.h == 2, "XPM: dimensoes 3x2");
+    check(haveXpm && img.px[0] == 0xffff0000u && img.px[1] == 0x00000000u &&
+              img.px[2] == 0xffff0000u,
+          "XPM: cores e transparencia da primeira linha");
+    check(haveXpm && img.px[4] == 0xff00ff00u && img.px[5] == 0x00000000u,
+          "XPM: segunda linha");
+    Image cut;
+    check(!xpmDecode("2 2 1 1\n\".\tc #000000\"\n\".\"\n", cut),
+          "XPM: linhas em falta sao rejeitadas");
+
+    // PNG sintetico (4x4 RGBA, filtro 0) para exercitar o caminho completo.
+    auto pngFixture = [](std::vector<unsigned char>& out, bool badDepth) {
+        auto appendChunk = [&](const char* type, const std::vector<unsigned char>& data) {
+            const uint32_t len = (uint32_t)data.size();
+            for (int i = 3; i >= 0; --i) out.push_back((unsigned char)((len >> (8 * i)) & 0xff));
+            const size_t start = out.size();
+            out.insert(out.end(), type, type + 4);
+            out.insert(out.end(), data.begin(), data.end());
+            uLong crc = crc32(0L, Z_NULL, 0);
+            crc = crc32(crc, &out[start], (uInt)(4 + data.size()));
+            for (int i = 3; i >= 0; --i) out.push_back((unsigned char)((crc >> (8 * i)) & 0xff));
+        };
+        const unsigned char sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+        out.assign(sig, sig + 8);
+        std::vector<unsigned char> ihdr = {0, 0, 0, 4, 0, 0, 0, 4, 8, 6, 0, 0, 0};
+        if (badDepth) ihdr[8] = 7;   // profundidade invalida para RGBA
+        appendChunk("IHDR", ihdr);
+        std::vector<unsigned char> raw;
+        for (int y = 0; y < 4; ++y) {
+            raw.push_back(0);
+            for (int x = 0; x < 4; ++x) {
+                raw.push_back(0xff);
+                raw.push_back((unsigned char)(x * 60));
+                raw.push_back((unsigned char)(y * 60));
+                raw.push_back(0x80);
+            }
+        }
+        uLongf bound = compressBound((uLong)raw.size());
+        std::vector<unsigned char> packed(bound);
+        if (compress(packed.data(), &bound, raw.data(), (uLong)raw.size()) == Z_OK) {
+            packed.resize(bound);
+            appendChunk("IDAT", packed);
+        }
+        appendChunk("IEND", std::vector<unsigned char>());
+    };
+    std::vector<unsigned char> png;
+    pngFixture(png, false);
+    Image decoded;
+    check(pngDecode(png, decoded) && decoded.w == 4 && decoded.h == 4,
+          "PNG: 4x4 RGBA descodificado");
+    check(decoded.ok() && (decoded.px[0] >> 24) == 0x80u, "PNG: alfa preservado");
+    check(decoded.px[0] == 0x80ff0000u, "PNG: cor do primeiro pixel");
+    std::vector<unsigned char> badDepth;
+    pngFixture(badDepth, true);
+    check(!pngDecode(badDepth, decoded), "PNG: profundidade invalida e rejeitada");
+    std::vector<unsigned char> badCrc = png;
+    badCrc[badCrc.size() / 2] ^= 0xff;
+    check(!pngDecode(badCrc, decoded), "PNG: corrupcao no meio do ficheiro e rejeitada");
+    std::vector<unsigned char> clipped = png;
+    clipped.resize(clipped.size() / 2);
+    check(!pngDecode(clipped, decoded), "PNG: ficheiro truncado e rejeitado");
+    check(!pngDecode(std::vector<unsigned char>{1, 2, 3}, decoded), "PNG: assinatura invalida");
+
+    // Fixtures reais do sistema (só correm quando existem).
+    for (const char* path : {"/usr/share/icons/hicolor/48x48/apps/chromium.png",
+                             "/usr/share/pixmaps/xterm-color_48x48.xpm"}) {
+        if (!fileExists(path)) continue;
+        Image real;
+        check(loadImageFile(path, real) && real.ok() && real.w >= 16 && real.h >= 16,
+              path);
+        const Image box = fitToBox(real, 18);
+        check(box.ok() && box.w <= 18 && box.h <= 18 && box.w >= 1 && box.h >= 1,
+              "escala para a caixa mantem a proporcao");
+    }
+    DesktopEntry entry;
+    check(readDesktopEntry("/usr/share/applications/xterm.desktop", entry) &&
+              entry.icon == "xterm-color_48x48",
+          ".desktop: Icon= do xterm");
+    ClassHint hint;
+    hint.cls = "XTerm";
+    hint.instance = "xterm";
+    AppInfo info;
+    check(appInfoForClass(hint, info) && info.icon == "xterm-color_48x48",
+          "WM_CLASS -> .desktop -> Icon=");
+    ClassHint unknown;
+    unknown.cls = "NaoExisteDeCerteza";
+    unknown.instance = "naoexiste";
+    check(!appInfoForClass(unknown, info), "classe desconhecida -> sem .desktop");
+    check(iconFileForName("xterm-color_48x48", 18) ==
+              "/usr/share/pixmaps/xterm-color_48x48.xpm",
+          "Icon= -> /usr/share/pixmaps (XPM)");
+    const std::string chromium = iconFileForName("chromium", 18);
+    check(chromium.rfind("/usr/share/icons/hicolor/", 0) == 0,
+          "Icon=chromium -> hicolor (PNG)");
+    check(iconFileForName("nao-existe-de-certeza", 18).empty(),
+          "icone inexistente -> substituto");
+    // ---- NETWORK-005: ícone de rede derivado do snapshot (puro, sem X) ----
+    using nigor_net_view::NetState;
+    using nigor_net_view::PanelModel;
+    using nigor_network_icon::State;
+    auto rowOf = [](const std::string& title, bool inUse, int bars) {
+        nigor_net_view::Row row;
+        row.key = "dev:" + title; row.title = title; row.inUse = inUse; row.bars = bars;
+        return row;
+    };
+    auto modelWith = [](NetState state, const std::vector<nigor_net_view::Row>& wifi,
+                       const std::vector<nigor_net_view::Row>& ethernet) {
+        PanelModel model;
+        model.hasSnapshot = true;
+        model.state = state;
+        model.wifi.rows = wifi;
+        model.ethernet.rows = ethernet;
+        return model;
+    };
+    check(nigor_network_icon::sizeForHeight(30) == 16, "rede: barra de 30 px usa glifo de 16 px");
+    check(nigor_network_icon::sizeForHeight(44) == 32, "rede: barra alta usa glifo de 32 px");
+    {
+        bool allRasters = true;
+        for (unsigned s = 0; s <= static_cast<unsigned>(State::Failed); ++s)
+            for (int size : {16, 20, 24, 32}) {
+                const auto raster = nigor_network_icon::raster(static_cast<State>(s), size);
+                if (raster.size != size || raster.pixels == nullptr) allRasters = false;
+            }
+        check(allRasters, "rede: 9 estados x 4 tamanhos com raster embutido");
+    }
+    check(nigor_network_icon::state(false, nigor_network_icon::Transport::Wired, 0,
+                                    nigor_network_icon::Phase::Stable) == State::Absent,
+          "rede: sem serviço nunca afirma ligação");
+    check(nigor_net_view::deriveIcon(modelWith(NetState::Connected, {}, {rowOf("enp0s3", true, 0)}))
+              == State::Ethernet, "rede: cabo confirmado -> ethernet");
+    check(nigor_net_view::deriveIcon(modelWith(NetState::Connected, {rowOf("Casa", true, 3)}, {}))
+              == State::Wifi3, "rede: wi-fi forte -> wifi-3");
+    check(nigor_net_view::deriveIcon(modelWith(NetState::Connected, {rowOf("Casa", true, 1)}, {}))
+              == State::Wifi1, "rede: wi-fi fraco -> wifi-1");
+    check(nigor_net_view::deriveIcon(modelWith(NetState::Limited, {rowOf("Hotel", true, 2)}, {}))
+              == State::Limited, "rede: LIMITED tem glifo próprio (AMEND-1)");
+    check(nigor_net_view::deriveIcon(modelWith(NetState::Connecting, {}, {}))
+              == State::Connecting, "rede: operação em curso -> connecting");
+    check(nigor_net_view::deriveIcon(modelWith(NetState::Failed, {}, {}))
+              == State::Failed, "rede: erro tipificado -> error");
+    {
+        PanelModel none;   // sem snapshot: UNKNOWN, nunca "ligado"
+        check(nigor_net_view::deriveIcon(none) == State::Absent,
+              "rede: sem snapshot -> none (UNKNOWN, AMEND-2)");
+        none.state = NetState::ServiceUnavailable;
+        check(nigor_net_view::deriveIcon(none) == State::Absent,
+              "rede: NetworkManager em baixo -> none, não bloqueia");
+    }
+    check(nigor_net_bar::Client{}.icon() == State::Absent,
+          "rede: cliente da barra arranca em none sem NM/D-Bus");
+    {
+        const HitBox old{ -14, 22 };   // área clicável anterior, relativa a rx
+        const int rx = 0, wifiW = 16;
+        const HitBox nv{rx + 1 - wifiW, wifiW + 8};
+        check(nv.x <= old.x && nv.x + nv.w >= old.x + old.w,
+              "rede: nova área clicável contém a antiga");
+    }
+    printf("SELFTEST checks=%d failures=%d\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
+// --dump FICHEIRO: imprime a imagem descodificada em ARGB, para cruzar o
+// resultado com um descodificador independente (PIL).
+int dumpIcon(const char* path) {
+    Image img;
+    if (!loadImageFile(path, img)) {
+        printf("DUMP %s RECUSADO\n", path);
+        return 1;
+    }
+    printf("DUMP %s %d %d\n", path, img.w, img.h);
+    for (int y = 0; y < img.h; ++y) {
+        for (int x = 0; x < img.w; ++x) printf("%08x", img.px[(size_t)y * img.w + x]);
+        printf("\n");
+    }
+    return 0;
+}
+
+static void reapChildren() {
+    const int saved = errno;
+    while (waitpid(-1, nullptr, WNOHANG) > 0) {}
+    errno = saved;
+}
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--probe")) probeMode = true;
+        if (!strcmp(argv[i], "--icondebug")) iconDebug = true;
+        if (!strcmp(argv[i], "--selftest")) return runSelfTest();
+        if (!strcmp(argv[i], "--dump") && i + 1 < argc) return dumpIcon(argv[i + 1]);
+    }
+    // Os testes privados podem compilar sem contactar NetworkManager.
+#ifndef NIGOR_BAR_TEST_NO_NETWORK
+    network.start();
+#endif
+    dpy = XOpenDisplay(nullptr);
+    if (!dpy) {
+        fprintf(stderr, "nigor-bar: sem X\n");
+        return 1;
+    }
+    previousErrorHandler = XSetErrorHandler(handleXError);
+    scr = DefaultScreen(dpy);
+    const auto initial = nigor_display::primary(dpy);
+    screenW=initial.w; screenH=initial.h; barX=initial.x; barY=initial.y;
+    randrBase=nigor_display::subscribe(dpy);
+    initVisualFormat();
+    loadConfig();
+
+    aType = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
+    aTypeDock = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
+    aStrut = XInternAtom(dpy, "_NET_WM_STRUT", False);
+    aStrutPartial = XInternAtom(dpy, "_NET_WM_STRUT_PARTIAL", False);
+    aHidden = XInternAtom(dpy, "_NIGOR_BAR_HIDDEN", False);
+    aClientList = XInternAtom(dpy, "_NET_CLIENT_LIST", False);
+    aActive = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+    aWmName = XA_WM_NAME;
+    aNetWmName = XInternAtom(dpy, "_NET_WM_NAME", False);
+    aUtf8 = XInternAtom(dpy, "UTF8_STRING", False);
+    aSupported = XInternAtom(dpy, "_NET_SUPPORTED", False);
+    aNetWmIcon = XInternAtom(dpy, "_NET_WM_ICON", False);
+    aCells = XInternAtom(dpy, "_NIGOR_BAR_CELLS", False);
+    signal(SIGHUP, onConfigHup);
+
+    std::string accent = cfg("appearance", "accent_color");
+    cBg = hexColor(nigor_appearance::light() ? "#F8F4F6" : kBarBg, BlackPixel(dpy, scr));
+    cSurface = hexColor(nigor_appearance::light() ? "#FFFFFF" : kBarSurface, cBg);
+    cStrong = hexColor(nigor_appearance::light() ? "#EADFE5" : kBarSurfaceStrong, cBg);
+    cBorder = hexColor(nigor_appearance::light() ? "#B5A1AC" : kBarBorder, WhitePixel(dpy, scr));
+    cText = hexColor(nigor_appearance::light() ? "#251B20" : kBarText, WhitePixel(dpy, scr));
+    cMuted = hexColor(nigor_appearance::light() ? "#5E4E57" : kBarMuted, cText);
+    cAccentSoft = hexColor(nigor_appearance::light() ? "#8F294C" : kBarAccentSoft, cText);
+    cAccent = hexColor(accent.empty() ? kFallbackAccent : accent.c_str(),
+                       hexColor(kFallbackAccent, cBorder));
+
+    if (!loadImageFile(NIGOR_START_LOGO_PATH, gStartLogo) || !gStartLogo.ok()) {
+        gStartLogo = Image{};
+        fprintf(stderr, "nigor-bar: emblema oficial indisponível; uso mark N + texto\n");
+    }
+    font = loadFont();
+    if (!font) {
+        fprintf(stderr, "nigor-bar: sem fonte\n");
+        return 1;
+    }
+    refreshBarLayout();
+    if (barH < gBar.minHeight) barH = gBar.minHeight;
+
+    barWin = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), 0, 0, screenW,
+                                 barH, 0, cBorder, cBg);
+    XStoreName(dpy, barWin, "NigorOS Bar");
+    XSetClassHint(dpy, barWin, new XClassHint{const_cast<char*>("nigor-bar"),
+                                              const_cast<char*>("NigorBar")});
+    gc = XCreateGC(dpy, barWin, 0, nullptr);
+    XSetFont(dpy, gc, font->fid);
+    XSelectInput(dpy, barWin, ExposureMask | ButtonPressMask | StructureNotifyMask |
+                                 PointerMotionMask | LeaveWindowMask);
+    XSelectInput(dpy, RootWindow(dpy, scr),
+                 PropertyChangeMask | SubstructureNotifyMask | StructureNotifyMask);
+    XChangeProperty(dpy, barWin, aType, XA_ATOM, 32, PropModeReplace,
+                    (unsigned char*)&aTypeDock, 1);
+    updateBarGeometry();
+    XMapWindow(dpy, barWin);
+    if (!probeMode) setAutoHidden(false);
+
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(probeMode ? 3 : 3600 * 24 * 365);
+    for (;;) {
+        reapChildren();
+        while (XPending(dpy)) {
+            XEvent ev;
+            XNextEvent(dpy, &ev);
+            if (nigor_appearance::changed(dpy,ev)) reloadFlag = 1;
+            if (nigor_display::changed(dpy,ev,randrBase)) {
+                updateBarGeometry(); dirty=true;
+                autoHideAwayTiming=false;
+            }
+            if (ev.type == PropertyNotify &&
+                ev.xproperty.window == RootWindow(dpy, scr) &&
+                ev.xproperty.atom == aHidden)
+                updateBarGeometry();
+            if (ev.type == PropertyNotify && iconSubscriptions.count(ev.xproperty.window) &&
+                ev.xproperty.atom == aNetWmIcon) {
+                // A aplicação mudou o próprio ícone: refazer só esta entrada, sem
+                // tocar nas restantes.
+                invalidateWindowIcon(ev.xproperty.window);
+                dirty = true;
+            }
+            if (ev.type == MotionNotify && ev.xmotion.window == barWin) {
+                int found = -1;
+                for (size_t i = 0; i < cells.size(); ++i)
+                    if (ev.xmotion.x >= cells[i].x && ev.xmotion.x < cells[i].x + cells[i].w) {
+                        found = (int)i;
+                        break;
+                    }
+                if (found != hoverIndex) {
+                    hoverIndex = found;
+                    updateTooltip(found);
+                    dirty = true;
+                }
+            }
+            if (ev.type == LeaveNotify && ev.xcrossing.window == barWin && hoverIndex != -1) {
+                hoverIndex = -1;
+                updateTooltip(-1);
+                dirty = true;
+            }
+            Window eventWindow = ev.xany.window;
+            if (ev.type == ConfigureNotify) eventWindow = ev.xconfigure.window;
+            else if (ev.type == PropertyNotify) eventWindow = ev.xproperty.window;
+            else if (ev.type == Expose) eventWindow = ev.xexpose.window;
+            const Atom eventAtom = ev.type == PropertyNotify ? ev.xproperty.atom : None;
+            if (nigor_bar::eventNeedsRedraw(ev.type, eventWindow, eventAtom, barWin,
+                                    RootWindow(dpy, scr), aClientList, aActive))
+                dirty = true;
+            if (ev.type == ButtonPress) {
+                for (auto& c : cells)
+                    if (ev.xbutton.x >= c.x && ev.xbutton.x < c.x + c.w) {
+                        restoreOrFocusWindow(c.win);
+                        break;
+                    }
+                if (ev.xbutton.x < startW) {
+                    // lançar menu (mesmo mecanismo do hotkey super)
+                    launchDetached("/nigor/bin/nigor-menu", "nigor-menu");
+                } else if (boxHit(gSpeakerBox, ev.xbutton.x)) {
+                    // som: painel de volume, como no ELF original
+                    launchAnchoredMixer();
+                } else if (boxHit(gWifiBox, ev.xbutton.x)) {
+                    // rede: painel Network Flow ancorado acima deste ícone
+                    launchAnchoredNetwork();
+                }
+            }
+        }
+        if (reloadFlag) {
+            reloadFlag = 0;
+            reloadBarConfig();
+        }
+        audio.tick();
+        if (audio.takeChanged()) dirty = true;
+        // Rede no mesmo batimento (audio.wait tem timeout de 500 ms): tick() nunca
+        // faz D-Bus nem dorme, e a barra continua a arrancar sem NM.
+        network.tick();
+        if (network.takeChanged()) dirty = true;
+        // O relógio muda sem eventos X: redesenhar quando muda o segundo (ou o
+        // minuto) mostrado. O loop acorda pelo menos a cada 500 ms, por isso o
+        // atraso máximo é de 500 ms.
+        if (showClock) {
+            static time_t shownKey = -1;
+            const time_t nowT = time(nullptr);
+            const time_t key = showSeconds ? nowT : nowT / 60;
+            if (key != shownKey) {
+                shownKey = key;
+                dirty = true;
+            }
+        }
+        updateAutoHide();
+        if (dirty) {
+            dirty = false;
+            drawBar();
+            // As células acabaram de mudar: a tooltip tem de acompanhar.
+            if (hoverIndex >= 0 && hoverIndex < (int)cells.size()) {
+                tipShown = -1;
+                updateTooltip(hoverIndex);
+            } else if (tipShown >= 0) {
+                updateTooltip(-1);
+            }
+        }
+        int fd = ConnectionNumber(dpy);
+        audio.wait(fd, autoHide ? 50 : 500);
+        if (std::chrono::steady_clock::now() > deadline) {
+            blitFree();
+            return 0;
+        }
+    }
+}

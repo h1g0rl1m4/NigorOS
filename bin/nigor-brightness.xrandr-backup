@@ -1,0 +1,64 @@
+#!/bin/bash
+# nigor-brightness — brilho do ecrã na sessão X11 (sem backlight de hardware).
+#
+# Uso: nigor-brightness up|down|get|set <0.2..1.0>
+#
+# Usa a propriedade Brightness do xrandr, que funciona em qualquer saída
+# (incluindo as virtuais de QEMU/VirtualBox) e não precisa de root.
+set -u
+
+step="${NIGOR_BRIGHTNESS_STEP:-0.1}"
+
+usage() {
+    printf 'Uso: %s up|down|get|set <0.2..1.0>\n' "${0##*/}" >&2
+    exit 2
+}
+
+[ -n "${DISPLAY:-}" ] || { printf 'nigor-brightness: DISPLAY não definido\n' >&2; exit 1; }
+command -v xrandr >/dev/null 2>&1 || { printf 'nigor-brightness: xrandr em falta\n' >&2; exit 127; }
+
+out="$(xrandr --query 2>/dev/null | awk '/ connected/ { print $1; exit }')"
+if [ -z "$out" ]; then
+    printf 'nigor-brightness: nenhuma saída ligada\n' >&2
+    exit 1
+fi
+
+current() {
+    xrandr --verbose 2>/dev/null | awk -v o="$out" '
+        $1 == o { inside = 1; next }
+        inside && /^[^[:space:]]/ { inside = 0 }
+        inside && $1 == "Brightness:" { print $2; exit }
+    '
+}
+
+apply() {
+    awk -v v="$1" 'BEGIN { if (v < 0.2) v = 0.2; if (v > 1.0) v = 1.0; printf "%.2f", v }'
+}
+
+cur="$(current)"
+[ -n "$cur" ] || cur="1.0"
+
+case "${1:-}" in
+    get)
+        printf '%s\n' "$cur"
+        ;;
+    up)
+        new="$(apply "$(awk -v c="$cur" -v s="$step" 'BEGIN { print c + s }')")"
+        xrandr --output "$out" --brightness "$new" || exit 1
+        printf 'brilho %s: %s -> %s\n' "$out" "$cur" "$new"
+        ;;
+    down)
+        new="$(apply "$(awk -v c="$cur" -v s="$step" 'BEGIN { print c - s }')")"
+        xrandr --output "$out" --brightness "$new" || exit 1
+        printf 'brilho %s: %s -> %s\n' "$out" "$cur" "$new"
+        ;;
+    set)
+        [ $# -ge 2 ] || usage
+        new="$(apply "$2")"
+        xrandr --output "$out" --brightness "$new" || exit 1
+        printf 'brilho %s: %s -> %s\n' "$out" "$cur" "$new"
+        ;;
+    *)
+        usage
+        ;;
+esac

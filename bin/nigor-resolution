@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Monitor policy for NigorOS X11: EDID modes, hotplug and external resize.
+
+Usage: nigor-resolution [forcar | watch [seconds]]
+No display or credentials are invented. Each connector owns its own mode list.
+An external mode/position change is respected until configuration/topology changes.
+"""
+import configparser
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+
+def parse_query(text):
+    outputs = []
+    current = None
+    in_edid = False
+    for line in text.splitlines():
+        match = re.match(r'^(\S+) (connected|disconnected)\b(.*)', line)
+        if match:
+            name, status, rest = match.groups()
+            geometry = re.search(r'(\d+)x(\d+)\+(-?\d+)\+(-?\d+)', rest)
+            current = dict(name=name, connected=status == 'connected', primary='primary' in rest.split(),
+                           geometry=tuple(map(int, geometry.groups())) if geometry else None,
+                           modes=[], preferred=None, current=None, edid='')
+            outputs.append(current)
+            in_edid = False
+            continue
+        if current is None:
+            continue
+        if line.strip() == 'EDID:':
+            in_edid = True
+            continue
+        if in_edid:
+            if re.fullmatch(r'[0-9a-fA-F]{32}', line.strip()):
+                current['edid'] += line.strip().lower()
+                continue
+            in_edid = False
+        mode = re.match(r'^\s+(\S+)\s+\d+(?:\.\d+)?(?:i)?(?:\s|[*+]|$)', line)
+        if mode and re.match(r'^\d+x\d+', mode.group(1)):
+            name = mode.group(1)
+            current['modes'].append(name)
+            if '+' in line and current['preferred'] is None:
+                current['preferred'] = name
+            if '*' in line:
+                current['current'] = name
+    return outputs
+
+
+def topology(outputs):
+    return tuple((o['name'], o['connected'], hashlib.sha256(o['edid'].encode()).hexdigest()) for o in outputs)
+
+
+def plan(outputs, previous=None, requested='auto', virtual=False, force=False):
+    connected = [o for o in outputs if o['connected'] and o['modes']]
+    if not connected or (virtual and not force):
+        return []
+    previous = {o['name']: o for o in previous} if previous is not None else None
+    commands = []
+    active = [o for o in connected if o['geometry']]
+    anchor = next((o for o in active if o['primary']), active[0] if active else None)
+    placement_anchor = max(active, key=lambda o:o['geometry'][2]+o['geometry'][0]) if active else None
+    for o in outputs:
+        if not o['connected'] and o['geometry']:
+            commands += ['--output', o['name'], '--off']
+    for o in connected:
+        old = previous.get(o['name']) if previous is not None else None
+        newly_connected = old is None or not old['connected'] or old['edid'] != o['edid']
+        if previous is not None and not newly_connected:
+            continue
+        target = requested if requested in o['modes'] else o['preferred'] or o['modes'][0]
+        command = ['--output', o['name']]
+        if o['current'] != target:
+            command += ['--mode', target]
+        if not o['geometry']:
+            command += ['--right-of', placement_anchor['name']] if placement_anchor and placement_anchor['name'] != o['name'] else ['--pos', '0x0']
+            placement_anchor = o
+        if anchor is None:
+            command += ['--primary']
+            anchor = o
+        elif o['name'] == anchor['name'] and not any(c['primary'] for c in active):
+            command += ['--primary']
+        if len(command) > 2:
+            commands += command
+    # After a disconnect, remove dead space left of/above the remaining layout.
+    removed = previous is not None and any(o['connected'] and not any(n['name']==o['name'] and n['connected'] for n in outputs) for o in previous.values())
+    if removed and active:
+        min_x = min(o['geometry'][2] for o in active)
+        min_y = min(o['geometry'][3] for o in active)
+        for o in active:
+            if min_x or min_y:
+                commands += ['--output', o['name'], '--pos', f"{o['geometry'][2]-min_x}x{o['geometry'][3]-min_y}"]
+        if not any(o['primary'] for o in active):
+            commands += ['--output', active[0]['name'], '--primary']
+    return commands
+
+
+def configuration():
+    local = Path(os.environ.get('NIGOR_LOCAL', '/nigor'))
+    user = Path(os.environ.get('NIGOR_USER_CONF', str(Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home()/'.config'))) / 'nigor/settings.conf')))
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    parser.read([str(local/'etc/nigor/settings.conf'), str(user)])
+    return parser.get('display', 'resolution', fallback='auto').strip() or 'auto'
+
+
+def virtualbox():
+    try:
+        if 'virtualbox' not in Path('/sys/class/dmi/id/product_name').read_text().lower():
+            return False
+        # Only yield to the resize agent for this X session, not clipboard helpers.
+        display = ('DISPLAY=' + os.environ.get('DISPLAY', '')).encode()
+        for directory in Path('/proc').iterdir():
+            if not directory.name.isdigit():
+                continue
+            try:
+                if directory.stat().st_uid != os.getuid():
+                    continue
+                args = (directory/'cmdline').read_bytes().split(b'\0')
+                if not args or Path(os.fsdecode(args[0])).name != 'VBoxClient':
+                    continue
+                if not any(arg in (b'--vmsvga', b'--vmsvga-x11') for arg in args):
+                    continue
+                if display in (directory/'environ').read_bytes().split(b'\0'):
+                    return True
+            except OSError:
+                continue
+        return False
+    except OSError:
+        return False
+
+
+def query():
+    proc = subprocess.run(['xrandr', '--query', '--props'], capture_output=True, text=True, timeout=5,
+                          env={**os.environ, 'LC_ALL': 'C'})
+    if proc.returncode:
+        raise RuntimeError('xrandr cannot query the current display: ' + proc.stderr.strip())
+    return parse_query(proc.stdout)
+
+
+def refresh_wallpaper():
+    path = Path(os.environ.get('NIGOR_LOCAL', '/nigor')) / 'bin/nigor-wallpaper-init'
+    if path.is_file() and os.access(path, os.X_OK):
+        subprocess.run([str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+
+
+def apply(outputs, previous, requested, force=False):
+    args = plan(outputs, previous, requested, virtualbox(), force)
+    if args:
+        result = subprocess.run(['xrandr', *args], capture_output=True, text=True, timeout=10)
+        if result.returncode:
+            raise RuntimeError('xrandr rejected monitor layout: ' + result.stderr.strip())
+        print('nigor-resolution: applied ' + ' '.join(args), flush=True)
+    return query() if args else outputs
+
+
+def runtime_directory():
+    base = Path(os.environ.get('XDG_RUNTIME_DIR', f'/tmp/nigor-resolution-{os.getuid()}'))
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if base.is_symlink() or base.stat().st_uid != os.getuid() or base.stat().st_mode & 0o022:
+        raise RuntimeError('unsafe runtime directory')
+    return base
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] not in ('watch', 'forcar'):
+        raise RuntimeError('Usage: nigor-resolution [forcar | watch [seconds]]')
+    if not os.environ.get('DISPLAY'):
+        raise RuntimeError('DISPLAY must identify the session; refusing to guess :0')
+    if args[:1] != ['watch']:
+        apply(query(), None, configuration(), force=args[:1] == ['forcar'])
+        refresh_wallpaper()
+        return
+    # One watcher per user and display; stale PID files never block a new login.
+    key = hashlib.sha256(os.environ['DISPLAY'].encode()).hexdigest()[:16]
+    lock_path = runtime_directory() / ('nigor-resolution-' + key + '.lock')
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'a+') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        interval = max(.25, min(10, float(args[1]) if len(args)>1 else 1))
+        previous = query()
+        requested = configuration()
+        running = True
+        def stop(_signum, _frame):
+            nonlocal running
+            running = False
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        while running:
+            time.sleep(interval)
+            try:
+                current = query()
+                wanted = configuration()
+                if wanted != requested:
+                    current = apply(current, None, wanted)
+                elif topology(current) != topology(previous):
+                    current = apply(current, previous, wanted)
+                if current != previous:
+                    refresh_wallpaper()
+                previous, requested = current, wanted
+            except (OSError, RuntimeError, subprocess.TimeoutExpired, configparser.Error) as error:
+                print('nigor-resolution: ' + str(error), file=sys.stderr, flush=True)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, configparser.Error) as error:
+        print('nigor-resolution: ' + str(error), file=sys.stderr)
+        sys.exit(1)

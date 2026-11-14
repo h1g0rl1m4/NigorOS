@@ -1,0 +1,1253 @@
+#include "../ui/display_geometry.h"
+#include "../ui/appearance.h"
+// nigor-wm — reconstrução comportamental (RE) de wm.cpp.
+// Inventário de funções do original (nm): frameWindow/frameByAnyWindow/
+// frameExistingWindows/unframeWindow, drawFrameTitle/titleBaseline/
+// redrawFrameBorders, beginResize/updateResize/endResize/resizeEdgesAt/
+// cursorForResizeEdges/setResizeCursor/applyFrameGeometry/layoutDecorations,
+// toggleMaximize/applyMaximized/saveRestoreGeometry/restoreFromMaximize/
+// maxAreaY/maxAreaH, minimizeWindow/restoreWindow/removeMinimized/
+// restoreLastMinimized/setWMState, setActiveWindow/getFocusedClient/
+// focusNextVisible, closeClient, updateClientList, readBarVisibility,
+// loadWmConfig/applyWmConfig/applyWmFont/onConfigHup, shouldSkip, hexColor.
+// Diferença face ao original: reflow NATIVO em mudança de ecrã (o objetivo
+// do Flow/wm-sync passa a ser redundante). --selftest testa a geometria
+// pura sem X; nunca correr um 2.º WM numa sessão com WM ativo (SIGHUP sim).
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+#include <X11/Xutil.h>
+#include <X11/cursorfont.h>
+#include <X11/extensions/shape.h>
+#include "ember.h"
+
+#include <algorithm>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdarg>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+#include <poll.h>
+
+namespace {
+
+// ---------- geometria pura (testável sem X) ----------
+constexpr int EDGE_NONE = 0, EDGE_TOP = 1, EDGE_BOTTOM = 2, EDGE_LEFT = 4,
+              EDGE_RIGHT = 8;
+constexpr int GRAB = 6;  // espessura da zona de resize
+constexpr int GRIP_IN = 1;  // px do anel por dentro do frame (borda do ecrã em janelas maximizadas)
+constexpr int TITLE_BUTTON_WIDTH = 24;
+
+int titleButtonAt(int width, int border, int titleHeight, int x, int y) {
+    if (y < border || y >= border + titleHeight || x >= width - border)
+        return -1;
+    int start = width - border - 3 * TITLE_BUTTON_WIDTH;
+    return x < start ? -1 : (x - start) / TITLE_BUTTON_WIDTH;
+}
+
+
+int resizeEdgesAt(int fw, int fh, int tbh, int bw, int x, int y) {
+    (void)tbh;
+    int e = EDGE_NONE;
+    if (x < bw + GRAB) e |= EDGE_LEFT;
+    if (x >= fw - bw - GRAB) e |= EDGE_RIGHT;
+    if (y < bw + GRAB) e |= EDGE_TOP;
+    if (y >= fh - bw - GRAB) e |= EDGE_BOTTOM;
+    return e;
+}
+
+// área de trabalho com barra em baixo visível/oculta
+int maxAreaY(int screenH, int barH, bool barTop, bool hidden) {
+    (void)screenH;
+    if (hidden) return 0;
+    return barTop ? barH : 0;
+}
+int maxAreaH(int screenH, int barH, bool hidden) {
+    return hidden ? screenH : screenH - barH;
+}
+
+// título: baseline centrada na barra de título
+int titleBaselineFor(int tbh, int fontH) {
+    return (tbh + fontH) / 2 - 2;
+}
+
+// clamp de janela ao ecrã (mínimo visível)
+void clampPos(int& x, int& y, int w, int sw, int sh) {
+    if (x > sw - 60) x = sw - 60;
+    if (y > sh - 40) y = sh - 40;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    (void)w;
+}
+
+// Um frame maior que o ecrã esconde os seus próprios botões e a barra de
+// título; alguns clientes (Electron em resolução partilhada) pedem isso.
+void clampSize(int& w, int& h, int sw, int sh) {
+    if (w > sw) w = sw;
+    if (h > sh) h = sh;
+}
+
+// Janela sem posição pedida: cascata limitada, para não tapar a anterior.
+void cascadePos(int slot, int top, int& x, int& y) {
+    slot %= 8;
+    x = 40 + slot * 28;
+    y = top + 40 + slot * 28;
+}
+
+// _NET_WM_MOVERESIZE: direção pedida pela aplicação -> arestas; 8 = mover.
+int edgesForMoveResize(long dir) {
+    static const int map[8] = {EDGE_TOP | EDGE_LEFT, EDGE_TOP, EDGE_TOP | EDGE_RIGHT,
+                               EDGE_RIGHT, EDGE_BOTTOM | EDGE_RIGHT, EDGE_BOTTOM,
+                               EDGE_BOTTOM | EDGE_LEFT, EDGE_LEFT};
+    return dir >= 0 && dir < 8 ? map[dir] : -1;
+}
+
+// Posição vertical de uma janela para caber na área livre da barra.
+int yClearOfBar(int y, int h, int areaY, int areaH) {
+    return std::max(areaY, std::min(y, areaY + areaH - h));
+}
+
+// ---------- estado ----------
+struct Frame {
+    Window frame = 0, client = 0;
+    Window grip = 0;  // anel invisível à volta do frame: redimensiona sem borda
+    int x = 0, y = 0, w = 0, h = 0;      // geometria do FRAME
+    bool maximized = false, minimized = false;
+    int rx = 0, ry = 0, rw = 0, rh = 0;  // geometria restaurável (client)
+    unsigned long ignoreUnmaps = 0;
+    int barShift = 0;  // px que a barra visível empurrou a janela; desfeito ao esconder
+    bool bare = false;  // a aplicação desenha a sua própria barra de título
+};
+
+Frame* gResize = nullptr;
+void endResize();
+
+Display* dpy = nullptr;
+Window root = 0;
+int screen = 0, screenW = 0, screenH = 0, randrBase = -1;
+GC gc = 0;
+XFontStruct* font = nullptr;
+
+struct Frame;
+void layoutDecorations(Frame& f);
+void drawFrameTitle(const Frame& f);
+void focusNextVisible(Window skip);
+void setActiveWindow(Window c);
+
+// config (loadWmConfig)
+bool gBarTop = false;
+int gBorderWidth = 2, gTitlebarH = 22;
+// window_manager.titlebar_height é o mínimo pedido pelo utilizador; a altura
+// efetiva cresce quando a letra configurada não cabe (applyTitlebarMetrics).
+int gTitlebarConfigured = 22;
+int bwOf(const Frame& f) { return f.bare ? 0 : gBorderWidth; }
+int tbhOf(const Frame& f) { return f.bare ? 0 : gTitlebarH; }
+std::string gAccent = "#d16a86", gInactive = ember::border, gTitlebarBg = ember::surface;
+std::string gTitleFg = ember::text, gTitleFgDim = ember::muted;
+unsigned long cAccent, cInactive, cTitlebar, cTitleFg, cTitleFgDim;
+unsigned long cButton, cCloseButton, cCloseGlyph;
+int gBarH = 30;
+bool gDebug = false;
+
+std::map<Window, Frame> frames;          // client -> frame
+std::map<Window, Window> frameToClient;  // frame -> client
+std::map<Window, Window> gripToClient;   // grip -> client
+Window activeClient = 0;
+std::vector<Window> minimized;
+
+Atom aSupporting, aWmName, aClientList, aActive, aClose, aState, aProtocols,
+    aDelete, aWindowType, aTypeDock, aTypeDesktop, aTypeUtility, aTypeToolbar,
+    aTypeSplash, aHidden, aUtf8, aTakeFocus, aNetWMState, aMotifHints,
+    aGtkExtents, aMoveResize, aChangeState;
+volatile sig_atomic_t reloadFlag = 0;
+Atom aMaxV, aMaxH;
+int gCascadeN = 0;
+
+void dbg(const char* fmt, ...) {
+    if (!gDebug) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+}
+
+// ---------- config em camadas ----------
+std::string cfg(const std::string& section,const std::string& key) { return nigor_appearance::setting(section,key); }
+
+void loadWmConfig() {
+    const bool light=nigor_appearance::light();
+    gTitlebarBg=light ? "#FFFFFF" : ember::surface;
+    gTitleFg=light ? "#251B20" : ember::text;
+    gTitleFgDim=light ? "#5E4E57" : ember::muted;
+    std::string v;
+    v = cfg("window_manager", "border_width");
+    if (!v.empty()) gBorderWidth = atoi(v.c_str());
+    v = cfg("window_manager", "titlebar_height");
+    if (!v.empty()) gTitlebarConfigured = atoi(v.c_str());
+    gBorderWidth = std::clamp(gBorderWidth, 0, 12);
+    gTitlebarConfigured = std::clamp(gTitlebarConfigured, 18, 60);
+    gTitlebarH = gTitlebarConfigured;
+    v = cfg("window_manager", "active_border_color");
+    if (!v.empty()) gAccent = v;
+    v = cfg("window_manager", "inactive_border_color");
+    if (!v.empty()) gInactive = v;
+    v = cfg("taskbar", "height");
+    if (!v.empty() && atoi(v.c_str()) > 0) gBarH = atoi(v.c_str());
+    v = cfg("taskbar", "position");
+    gBarTop = (v == "top");
+}
+
+unsigned long hexColor(const char* hex) {
+    XColor p{};
+    Colormap cm = DefaultColormap(dpy, screen);
+    if (XParseColor(dpy, cm, hex, &p) && XAllocColor(dpy, cm, &p))
+        return p.pixel;
+    return BlackPixel(dpy, screen);
+}
+
+void applyWmFont() {
+    std::string fs = cfg("appearance", "font_size");
+    int px = fs.empty() ? 12 : atoi(fs.c_str());
+    if (px < 10 || px > 20) px = 12;
+    XFontStruct* nf = ember::font(dpy,px,true);
+    if (nf) {
+        if (font) XFreeFont(dpy, font);
+        font = nf;
+    }
+}
+
+// A barra de título precisa de caber uma linha de texto (2 px de folga em cima
+// e em baixo); a preferência do utilizador é o mínimo, não um tecto.
+void applyTitlebarMetrics() {
+    const ember::Metrics m = ember::metricsFor(font);
+    gTitlebarH = std::clamp(std::max(gTitlebarConfigured, m.textHeight + 4), 18, 60);
+}
+
+void applyWmConfig() {
+    loadWmConfig();
+    cAccent = hexColor(gAccent.c_str());
+    cInactive = hexColor(gInactive.c_str());
+    cTitlebar = hexColor(gTitlebarBg.c_str());
+    cTitleFg = hexColor(gTitleFg.c_str());
+    cTitleFgDim = hexColor(gTitleFgDim.c_str());
+    cButton = hexColor(nigor_appearance::light() ? "#EADFE5" : ember::raised);
+    cCloseButton = hexColor(nigor_appearance::light() ? "#F1D4DD" : "#4a2732");
+    cCloseGlyph = hexColor(nigor_appearance::light() ? "#8F294C" : ember::fire);
+    applyWmFont();
+    applyTitlebarMetrics();
+    for (auto& [c, f] : frames) {
+        (void)c;
+        layoutDecorations(f);
+        drawFrameTitle(f);
+    }
+    XFlush(dpy);
+}
+
+// ---------- helpers de janela ----------
+bool readBarVisibility() {
+    Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+    long v = 0;
+    if (XGetWindowProperty(dpy, root, aHidden, 0, 1, False, XA_CARDINAL, &got,
+                           &fmt, &n, &after, &p) == Success && p && n)
+        v = *(long*)p;
+    if (p) XFree(p);
+    return v != 0;
+}
+
+nigor_display::Rect workArea(nigor_display::Rect window) {
+    auto area=nigor_display::containing(dpy,window);
+    if(nigor_display::same(area,nigor_display::primary(dpy)) && !readBarVisibility()) {
+        const int reserved=std::min(gBarH,area.h-1);
+        if(gBarTop) area.y+=reserved;
+        area.h-=reserved;
+    }
+    return area;
+}
+int workY() { return workArea(nigor_display::primary(dpy)).y; }
+
+std::string clientTitle(Window c) {
+    Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+    std::string t;
+    if (XGetWindowProperty(dpy, c, aWmName, 0, 128, False, aUtf8, &got, &fmt,
+                           &n, &after, &p) == Success && p) {
+        t.assign((char*)p);
+        XFree(p);
+        return t;
+    }
+    char* cn = nullptr;
+    if (XFetchName(dpy, c, &cn) && cn) { t = cn; XFree(cn); }
+    return t.empty() ? "janela" : t;
+}
+
+bool shouldSkip(Window w) {
+    XWindowAttributes wa{};
+    if (!XGetWindowAttributes(dpy, w, &wa)) return true;
+    if (wa.override_redirect) return true;
+    Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+    bool skip = false;
+    if (XGetWindowProperty(dpy, w, aWindowType, 0, 8, False, XA_ATOM, &got,
+                           &fmt, &n, &after, &p) == Success && p) {
+        auto* a = (Atom*)p;
+        for (unsigned long i = 0; i < n; i++)
+            if (a[i] == aTypeDock || a[i] == aTypeDesktop ||
+                a[i] == aTypeUtility || a[i] == aTypeToolbar ||
+                a[i] == aTypeSplash)
+                skip = true;
+        XFree(p);
+    }
+    return skip;
+}
+
+// A aplicação traz barra de título própria quando pede "sem decorações"
+// (_MOTIF_WM_HINTS: Chromium, Electron, Qt) ou declara sombras desenhadas por
+// ela (_GTK_FRAME_EXTENTS: GTK com headerbar).
+bool wantsOwnTitlebar(Window c) {
+    Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+    bool own = false;
+    if (XGetWindowProperty(dpy, c, aMotifHints, 0, 5, False, AnyPropertyType, &got,
+                           &fmt, &n, &after, &p) == Success && p && fmt == 32 && n >= 3) {
+        const long* h = (long*)p;
+        own = (h[0] & 2) && h[2] == 0;  // flags tem DECORATIONS e decorations == 0
+    }
+    if (p) XFree(p);
+    p = nullptr;
+    if (!own && XGetWindowProperty(dpy, c, aGtkExtents, 0, 4, False, AnyPropertyType,
+                                   &got, &fmt, &n, &after, &p) == Success && got != None)
+        own = true;
+    if (p) XFree(p);
+    return own;
+}
+
+// As aplicações com barra própria leem isto para trocar o botão maximizar/
+// restaurar e esconder as sombras quando ocupam o ecrã.
+void setNetMaximized(const Frame& f) {
+    Atom states[2] = {aMaxV, aMaxH};
+    XChangeProperty(dpy, f.client, aNetWMState, XA_ATOM, 32, PropModeReplace,
+                    (unsigned char*)states, f.maximized ? 2 : 0);
+}
+
+void setWMState(Window c, int state) {
+    long data[2] = {state, 0};
+    XChangeProperty(dpy, c, aState, aState, 32, PropModeReplace,
+                    (unsigned char*)data, 2);
+}
+
+// O anel fica por cima do frame, recortado em forma de moldura: GRAB px para
+// fora e GRIP_IN px para dentro. Assim redimensiona-se com borda 0, em janelas
+// com barra de título própria e em janelas maximizadas (onde só o pixel da
+// borda do ecrã está ao alcance), quase sem roubar cliques ao conteúdo.
+void syncGrip(const Frame& f) {
+    if (!f.grip) return;
+    if (f.minimized) { XUnmapWindow(dpy, f.grip); return; }
+    XMoveResizeWindow(dpy, f.grip, f.x - GRAB, f.y - GRAB, f.w + 2 * GRAB,
+                      f.h + 2 * GRAB);
+    XRectangle outer{0, 0, (unsigned short)(f.w + 2 * GRAB), (unsigned short)(f.h + 2 * GRAB)};
+    XRectangle hole{(short)(GRAB + GRIP_IN), (short)(GRAB + GRIP_IN),
+                    (unsigned short)std::max(1, f.w - 2 * GRIP_IN),
+                    (unsigned short)std::max(1, f.h - 2 * GRIP_IN)};
+    XShapeCombineRectangles(dpy, f.grip, ShapeBounding, 0, 0, &outer, 1, ShapeSet, Unsorted);
+    XShapeCombineRectangles(dpy, f.grip, ShapeBounding, 0, 0, &hole, 1, ShapeSubtract, Unsorted);
+    XMapWindow(dpy, f.grip);
+}
+
+// ---------- decoração ----------
+void sendConfigureNotify(const Frame& f) {
+    XEvent ev{};
+    ev.xconfigure.type = ConfigureNotify;
+    ev.xconfigure.display = dpy;
+    ev.xconfigure.event = f.client;
+    ev.xconfigure.window = f.client;
+    ev.xconfigure.x = f.x + bwOf(f);
+    ev.xconfigure.y = f.y + tbhOf(f) + bwOf(f);
+    ev.xconfigure.width = std::max(1, f.w - 2 * bwOf(f));
+    ev.xconfigure.height = std::max(1, f.h - tbhOf(f) - 2 * bwOf(f));
+    ev.xconfigure.border_width = 0;
+    ev.xconfigure.above = None;
+    ev.xconfigure.override_redirect = False;
+    XSendEvent(dpy, f.client, False, StructureNotifyMask, &ev);
+}
+
+void layoutDecorations(Frame& f) {
+    int bw = bwOf(f), tbh = tbhOf(f);
+    // cliente dentro do frame: (bw, tbh+bw) com w-2bw × h-tbh-2bw
+    XMoveResizeWindow(dpy, f.client, bw, tbh + bw,
+                      std::max(1, f.w - 2 * bw),
+                      std::max(1, f.h - tbh - 2 * bw));
+    sendConfigureNotify(f);
+}
+
+void drawFrameTitle(const Frame& f) {
+    if (f.bare) return;
+    int bw = bwOf(f), tbh = tbhOf(f);
+    const ember::Metrics tm = ember::metricsFor(font);
+    // Texto, ícone e reserva à direita derivam da letra: texto maior trunca
+    // mais cedo em vez de invadir os botões da barra de título.
+    const int iconX = bw + tm.pad;
+    const int textX = iconX + 16 + std::max(8, tm.gap);
+    const int rightReserve = bw + tm.pad + 30;
+    bool active = f.client == activeClient;
+    // fundo da barra de título
+    XSetForeground(dpy, gc, cTitlebar);
+    XFillRectangle(dpy, f.frame, gc, bw, bw, f.w - 2 * bw, tbh);
+    // moldura completa (accent se ativa)
+    XSetForeground(dpy, gc, active ? cAccent : cInactive);
+    XDrawRectangle(dpy, f.frame, gc, 0, 0, f.w - 1, f.h - 1);
+    if (bw > 0)
+        XDrawRectangle(dpy, f.frame, gc, bw - 1, bw - 1, f.w - 2 * bw + 1,
+                       f.h - 2 * bw + 1);
+    ember::icon(dpy,f.frame,gc,6,iconX,bw+std::max(1,(tbh-16)/2),active?cAccent:cTitleFgDim);
+    XSetForeground(dpy,gc,cInactive);
+    XDrawLine(dpy,f.frame,gc,bw,bw+tbh-1,f.w-bw-1,bw+tbh-1);
+    // título
+    std::string t = clientTitle(f.client);
+    XSetForeground(dpy, gc, active ? cTitleFg : cTitleFgDim);
+    if (font) XSetFont(dpy, gc, font->fid);
+    // baselineIn(0,tbh,font) == (tbh + ascent - descent)/2, mas pela métrica.
+    int base = font ? ember::baselineIn(0, tbh, font) : titleBaselineFor(tbh,13);
+    int buttonStart = f.w - bw - 3 * TITLE_BUTTON_WIDTH;
+    while (!t.empty() && font &&
+           XTextWidth(font, t.c_str(), (int)t.size()) > buttonStart - rightReserve)
+        t.pop_back();
+    XDrawString(dpy, f.frame, gc, textX, bw + base, t.c_str(),
+                (int)t.size());
+    for (int i = 0; i < 3; ++i) {
+        int cx = buttonStart + i * TITLE_BUTTON_WIDTH + TITLE_BUTTON_WIDTH / 2;
+        int cy = bw + tbh / 2;
+        ember::rounded(dpy,f.frame,gc,cx-9,cy-8,18,16,4,
+                       i==2?cCloseButton:cButton);
+        XSetForeground(dpy, gc, i == 2 ? cCloseGlyph : cTitleFg);
+        if (i == 0) XDrawLine(dpy, f.frame, gc, cx - 4, cy + 3, cx + 4, cy + 3);
+        else if (i == 1) XDrawRectangle(dpy, f.frame, gc, cx - 4, cy - 4, 8, 8);
+        else {
+            XDrawLine(dpy, f.frame, gc, cx - 4, cy - 4, cx + 4, cy + 4);
+            XDrawLine(dpy, f.frame, gc, cx - 4, cy + 4, cx + 4, cy - 4);
+        }
+    }
+    XFlush(dpy);
+}
+
+void redrawFrameBorders(Window client) {
+    auto it = frames.find(client);
+    if (it == frames.end()) return;
+    drawFrameTitle(it->second);
+}
+
+void applyFrameGeometry(Frame& f, int x, int y, int w, int h, bool move,
+                        bool size) {
+    clampSize(w, h, screenW, screenH);
+    if (move) clampPos(x, y, w, screenW, screenH);
+    unsigned mask = CWX | CWY;
+    if (size) {
+        const auto fitted=nigor_display::fit({x,y,w,h},workArea({x,y,w,h}));
+        x=fitted.x;y=fitted.y;w=fitted.w;h=fitted.h;
+        mask |= CWWidth | CWHeight;
+    }
+    else { w = f.w; h = f.h; }
+    XWindowChanges wc{};
+    wc.x = x; wc.y = y; wc.width = w; wc.height = h;
+    XConfigureWindow(dpy, f.frame, mask, &wc);
+    f.x = x; f.y = y; f.w = w; f.h = h;
+    syncGrip(f);
+    if (size) {
+        layoutDecorations(f);
+        // Só o redimensionamento muda o conteúdo da moldura. Num movimento
+        // puro os pixels viajam com a janela, por isso redesenhar o título a
+        // cada evento de rato só gastava tempo e ajudava a deixar rasto.
+        drawFrameTitle(f);
+    } else {
+        sendConfigureNotify(f);
+    }
+    XFlush(dpy);
+}
+
+// ---------- maximize/minimize/foco ----------
+void saveRestoreGeometry(Frame& f) {
+    XWindowAttributes wa{};
+    if (XGetWindowAttributes(dpy, f.client, &wa)) {
+        f.rx = f.x + bwOf(f);
+        f.ry = f.y + tbhOf(f) + bwOf(f);
+        f.rw = wa.width; f.rh = wa.height;
+    }
+}
+
+void applyMaximized(Frame& f) {
+    const auto area=workArea({f.x,f.y,f.w,f.h});
+    f.x=area.x;f.y=area.y;f.w=area.w;f.h=area.h;
+    XWindowChanges wc{};
+    wc.x = f.x; wc.y = f.y; wc.width = f.w; wc.height = f.h;
+    XConfigureWindow(dpy, f.frame, CWX | CWY | CWWidth | CWHeight, &wc);
+    f.maximized = true;
+    syncGrip(f);
+    setNetMaximized(f);
+    layoutDecorations(f);
+    drawFrameTitle(f);
+    XFlush(dpy);
+}
+
+void restoreFromMaximize(Frame& f, int nx, int ny) {
+    f.maximized = false;
+    setNetMaximized(f);
+    applyFrameGeometry(f, nx, ny, f.rw + 2 * bwOf(f),
+                       f.rh + tbhOf(f) + 2 * bwOf(f), true, true);
+}
+
+void toggleMaximize(Window c) {
+    auto it = frames.find(c);
+    if (it == frames.end()) return;
+    Frame& f = it->second;
+    if (f.maximized) {
+        restoreFromMaximize(f, f.rx - bwOf(f),
+                            f.ry - tbhOf(f) - bwOf(f));
+    } else {
+        saveRestoreGeometry(f);
+        applyMaximized(f);
+    }
+}
+
+void minimizeWindow(Window c) {
+    auto it = frames.find(c);
+    if (it == frames.end()) return;
+    it->second.minimized = true;
+    syncGrip(it->second);
+    XUnmapWindow(dpy, it->second.frame);
+    XUnmapWindow(dpy, c);
+    ++it->second.ignoreUnmaps;
+    setWMState(c, 3 /*IconicState*/);
+    minimized.push_back(c);
+    focusNextVisible(c);
+    XFlush(dpy);
+}
+
+void removeMinimized(Window c) {
+    minimized.erase(std::remove(minimized.begin(), minimized.end(), c),
+                    minimized.end());
+}
+
+void restoreWindow(Window c) {
+    auto it = frames.find(c);
+    if (it == frames.end()) return;
+    it->second.minimized = false;
+    removeMinimized(c);
+    syncGrip(it->second);
+    XMapWindow(dpy, c);
+    XMapRaised(dpy, it->second.frame);
+    setWMState(c, 1 /*NormalState*/);
+    setActiveWindow(c);
+}
+
+__attribute__((unused)) void restoreLastMinimized() {
+    // paridade com o símbolo do original; usado por atalhos futuros (v2)
+    if (!minimized.empty()) restoreWindow(minimized.back());
+}
+
+void updateClientList() {
+    std::vector<Window> list;
+    for (auto& [c, f] : frames) { (void)f; list.push_back(c); }
+    XChangeProperty(dpy, root, aClientList, XA_WINDOW, 32, PropModeReplace,
+                    (unsigned char*)list.data(), (int)list.size());
+}
+
+void raiseDocks() {
+    Window parent=None, rootReturn=None, *children=nullptr;
+    unsigned int count=0;
+    if(!XQueryTree(dpy,root,&rootReturn,&parent,&children,&count)) return;
+    for(unsigned int i=0;i<count;++i) {
+        Atom type;int format;unsigned long n,after;unsigned char* data=nullptr;
+        if(XGetWindowProperty(dpy,children[i],aWindowType,0,16,False,XA_ATOM,
+                &type,&format,&n,&after,&data)==Success && data && format==32) {
+            const auto* types=reinterpret_cast<Atom*>(data);
+            if(std::find(types,types+n,aTypeDock)!=types+n) XRaiseWindow(dpy,children[i]);
+        }
+        if(data) XFree(data);
+    }
+    if(children) XFree(children);
+}
+
+void setActiveWindow(Window c) {
+    if (!c) return;
+    auto it = frames.find(c);
+    if (it == frames.end()) return;
+    activeClient = c;
+    XRaiseWindow(dpy, it->second.frame);
+    XRaiseWindow(dpy, it->second.grip);  // anel recortado, logo acima do frame
+    raiseDocks();
+    XSetInputFocus(dpy, c, RevertToPointerRoot, CurrentTime);
+    long data[1] = {(long)c};
+    XChangeProperty(dpy, root, aActive, XA_WINDOW, 32, PropModeReplace,
+                    (unsigned char*)data, 1);
+    for (auto& [k, f] : frames) {
+        // Interceptar só cliques em clientes inativos. ReplayPointer entrega
+        // o mesmo clique ao app (inclusive widgets filhos) após dar-lhe foco.
+        XUngrabButton(dpy, AnyButton, AnyModifier, k);
+        if (k != c) {
+            for (unsigned button : {Button1, Button2, Button3})
+                XGrabButton(dpy, button, AnyModifier, k, False,
+                            ButtonPressMask, GrabModeSync, GrabModeAsync,
+                            None, None);
+        }
+        drawFrameTitle(f);
+    }
+    XFlush(dpy);
+}
+
+void focusNextVisible(Window skip) {
+    std::vector<Window> vis;
+    for (auto& [c, f] : frames)
+        if (!f.minimized && c != skip) vis.push_back(c);
+    if (vis.empty()) return;
+    auto nxt = std::find(vis.begin(), vis.end(), activeClient);
+    if (nxt == vis.end() || activeClient == skip) nxt = vis.begin();
+    else ++nxt;
+    if (nxt == vis.end()) nxt = vis.begin();
+    setActiveWindow(*nxt);
+}
+
+Window getFocusedClient() { return activeClient; }
+
+void closeClient(const Frame& f) {
+    Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+    bool canDelete = false, canTake = false;
+    if (XGetWindowProperty(dpy, f.client, aProtocols, 0, 32, False, XA_ATOM,
+                           &got, &fmt, &n, &after, &p) == Success && p) {
+        auto* a = (Atom*)p;
+        for (unsigned long i = 0; i < n; i++) {
+            if (a[i] == aDelete) canDelete = true;
+            if (a[i] == aTakeFocus) canTake = true;
+        }
+        XFree(p);
+    }
+    XEvent ev{};
+    ev.xclient.type = ClientMessage;
+    ev.xclient.window = f.client;
+    ev.xclient.format = 32;
+    if (canDelete) {
+        ev.xclient.message_type = aProtocols;
+        ev.xclient.data.l[0] = aDelete;
+        ev.xclient.data.l[1] = CurrentTime;
+        XSendEvent(dpy, f.client, False, NoEventMask, &ev);
+    } else if (canTake) {
+        ev.xclient.message_type = aTakeFocus;
+        XSendEvent(dpy, f.client, False, NoEventMask, &ev);
+        XKillClient(dpy, f.client);
+    } else {
+        XKillClient(dpy, f.client);
+    }
+    XFlush(dpy);
+}
+
+// ---------- frame/unframe ----------
+Window frameByAnyWindow(Window w) {
+    if (frameToClient.count(w)) return w;
+    if (frames.count(w)) return frames[w].frame;
+    return 0;
+}
+
+void frameWindow(Window c) {
+    if (frames.count(c)) return;
+    if (shouldSkip(c)) { XMapWindow(dpy, c); return; }
+    XWindowAttributes wa{};
+    if (!XGetWindowAttributes(dpy, c, &wa)) return;
+    Frame f;
+    f.client = c;
+    f.bare = wantsOwnTitlebar(c);
+    int bw = bwOf(f), tbh = tbhOf(f);
+    f.w = wa.width + 2 * bw;
+    f.h = wa.height + tbh + 2 * bw;
+    XSizeHints hints{}; long supplied = 0;
+    bool userPos = XGetWMNormalHints(dpy, c, &hints, &supplied) &&
+                   (hints.flags & USPosition);
+    if (userPos) {
+        f.x = wa.x - bw;
+        f.y = wa.y - tbh - bw;
+    } else {
+        cascadePos(gCascadeN++, workY(), f.x, f.y);
+        f.x += nigor_display::primary(dpy).x;
+    }
+    const auto fitted=nigor_display::fit({f.x,f.y,f.w,f.h},workArea({f.x,f.y,f.w,f.h}));
+    f.x=fitted.x;f.y=fitted.y;f.w=fitted.w;f.h=fitted.h;
+    if (f.bare) {
+        // Mesmo visual do cliente e sem fundo: as sombras transparentes de uma
+        // janela ARGB não podem ficar pintadas com a cor da moldura.
+        XSetWindowAttributes sa{};
+        sa.colormap = wa.colormap;
+        sa.border_pixel = 0;
+        sa.background_pixmap = None;
+        f.frame = XCreateWindow(dpy, root, f.x, f.y, f.w, f.h, 0, wa.depth,
+                                InputOutput, wa.visual,
+                                CWColormap | CWBorderPixel | CWBackPixmap, &sa);
+    } else {
+        f.frame = XCreateSimpleWindow(dpy, root, f.x, f.y, f.w, f.h, 0,
+                                      cInactive, cTitlebar);
+    }
+    XSelectInput(dpy, f.frame,
+                 SubstructureRedirectMask | SubstructureNotifyMask |
+                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
+                     EnterWindowMask | ExposureMask);
+    XSelectInput(dpy, c, PropertyChangeMask);
+    XAddToSaveSet(dpy, c);
+    XSetWindowBorderWidth(dpy, c, 0);
+    // Reparent unmaps arrive on the old root, not the new frame.
+    XReparentWindow(dpy, c, f.frame, bw, tbh + bw);
+    XMapWindow(dpy, c);
+    XMapWindow(dpy, f.frame);
+    XSetWindowAttributes ga{};
+    ga.override_redirect = True;
+    ga.event_mask = ButtonPressMask | PointerMotionMask;
+    f.grip = XCreateWindow(dpy, root, f.x - GRAB, f.y - GRAB, f.w + 2 * GRAB,
+                           f.h + 2 * GRAB, 0, 0, InputOnly, CopyFromParent,
+                           CWOverrideRedirect | CWEventMask, &ga);
+    syncGrip(f);
+    setWMState(c, 1);
+    frames[c] = f;
+    frameToClient[f.frame] = c;
+    gripToClient[f.grip] = c;
+    updateClientList();
+    layoutDecorations(frames[c]);
+    drawFrameTitle(frames[c]);
+    setActiveWindow(c);
+    dbg("framed 0x%lx %dx%d", c, f.w, f.h);
+}
+
+void unframeWindow(Window c, bool destroyed = false) {
+    auto it = frames.find(c);
+    if (it == frames.end()) return;
+    if (gResize == &it->second) endResize();
+    Frame f = it->second;
+    frameToClient.erase(f.frame);
+    frames.erase(it);
+    if (!destroyed) {
+        XUngrabButton(dpy, AnyButton, AnyModifier, c);
+        XReparentWindow(dpy, c, root, f.x + bwOf(f),
+                        f.y + tbhOf(f) + bwOf(f));
+        XRemoveFromSaveSet(dpy, c);
+        setWMState(c, 0 /*WithdrawnState*/);
+    }
+    XUnmapWindow(dpy, f.frame);
+    XDestroyWindow(dpy, f.frame);
+    gripToClient.erase(f.grip);
+    XDestroyWindow(dpy, f.grip);
+    removeMinimized(c);
+    updateClientList();
+    if (activeClient == c) {
+        activeClient = 0;
+        if (!frames.empty()) setActiveWindow(frames.begin()->first);
+    }
+    XFlush(dpy);
+}
+
+void frameExistingWindows() {
+    Window rr, *kids = nullptr; unsigned nk = 0;
+    if (XQueryTree(dpy, root, &rr, &rr, &kids, &nk)) {
+        for (unsigned i = 0; i < nk; i++) {
+            XWindowAttributes wa{};
+            if (XGetWindowAttributes(dpy, kids[i], &wa) &&
+                wa.map_state == IsViewable && !shouldSkip(kids[i])) {
+                frameWindow(kids[i]);
+            }
+        }
+        if (kids) XFree(kids);
+    }
+}
+
+// ---------- resize/move ----------
+bool gDragging = false;
+int gDragX, gDragY, gOrigX, gOrigY, gOrigW, gOrigH, gEdges;
+
+Cursor cursorForResizeEdges(int e) {
+    unsigned shape = XC_top_side;
+    if (e == (EDGE_TOP | EDGE_LEFT)) shape = XC_top_left_corner;
+    else if (e == (EDGE_TOP | EDGE_RIGHT)) shape = XC_top_right_corner;
+    else if (e == (EDGE_BOTTOM | EDGE_LEFT)) shape = XC_bottom_left_corner;
+    else if (e == (EDGE_BOTTOM | EDGE_RIGHT)) shape = XC_bottom_right_corner;
+    else if (e & (EDGE_LEFT | EDGE_RIGHT)) shape = (e & EDGE_LEFT ? XC_left_side : XC_right_side);
+    else if (e & (EDGE_TOP | EDGE_BOTTOM)) shape = (e & EDGE_TOP ? XC_top_side : XC_bottom_side);
+    return XCreateFontCursor(dpy, shape);
+}
+
+void setResizeCursor(Window fw, int e) {
+    Cursor c = e ? cursorForResizeEdges(e) : None;
+    if (c) { XDefineCursor(dpy, fw, c); XFreeCursor(dpy, c); }
+    else XUndefineCursor(dpy, fw);
+}
+
+void beginResize(Frame& f, int gx, int gy, int edges, bool drag) {
+    gResize = &f;
+    gEdges = edges;
+    gDragging = drag;
+    gDragX = gx; gDragY = gy;
+    gOrigX = f.x; gOrigY = f.y; gOrigW = f.w; gOrigH = f.h;
+    XGrabPointer(dpy, f.frame, True,
+                 ButtonMotionMask | ButtonReleaseMask, GrabModeAsync,
+                 GrabModeAsync, None, None, CurrentTime);
+    // Redimensionar à mão uma janela maximizada torna-a uma janela normal.
+    if (!drag && f.maximized) { f.maximized = false; setNetMaximized(f); }
+    setActiveWindow(f.client);
+}
+
+void updateResize(int gx, int gy) {
+    if (!gResize) return;
+    Frame& f = *gResize;
+    f.barShift = 0;  // o utilizador escolheu a posição: não repor a antiga
+    int dx = gx - gDragX, dy = gy - gDragY;
+    if (gDragging) {
+        if (f.maximized) {
+            // rw/rh já guardam o tamanho anterior à maximização.
+            restoreFromMaximize(f, gOrigX + dx, gOrigY + dy);
+        } else {
+            applyFrameGeometry(f, gOrigX + dx, gOrigY + dy, f.w, f.h, true,
+                               false);
+        }
+        return;
+    }
+    int nx = f.x, ny = f.y, nw = f.w, nh = f.h;
+    if (gEdges & EDGE_LEFT) { nx = gOrigX + dx; nw = gOrigW - dx; }
+    if (gEdges & EDGE_RIGHT) nw = gOrigW + dx;
+    if (gEdges & EDGE_TOP) { ny = gOrigY + dy; nh = gOrigH - dy; }
+    if (gEdges & EDGE_BOTTOM) nh = gOrigH + dy;
+    if (nw < 120) nw = 120;
+    if (nh < tbhOf(f) + 60) nh = tbhOf(f) + 60;
+    applyFrameGeometry(f, nx, ny, nw, nh, true, true);
+}
+
+void endResize() {
+    if (gResize) XUngrabPointer(dpy, CurrentTime);
+    gResize = nullptr;
+    gDragging = false;
+}
+
+// ---------- eventos ----------
+bool gWmConflict = false;
+int xErrorHandler(Display* display, XErrorEvent* ev) {
+    if (ev->error_code == BadAccess && ev->resourceid == root) {
+        gWmConflict = true;  // SubstructureRedirect pertence a outro WM
+        return 0;
+    }
+    // Clients can disappear between an event and the corresponding request.
+    if (ev->error_code == BadWindow) return 0;
+    char message[256];
+    XGetErrorText(display, ev->error_code, message, sizeof message);
+    fprintf(stderr, "nigor-wm: X11 %s (request=%u resource=0x%lx)\n",
+            message, ev->request_code, ev->resourceid);
+    return 0;
+}
+
+void onConfigHup(int) { reloadFlag = 1; }
+
+void onScreenResize() {
+    // REFLOW nativo: maximizados seguem o ecrã; janelas normais são clampadas
+    for (auto& [c, f] : frames) {
+        (void)c;
+        if (f.maximized) applyMaximized(f);
+        else {
+            const auto fitted=nigor_display::fit({f.x,f.y,f.w,f.h},workArea({f.x,f.y,f.w,f.h}));
+            applyFrameGeometry(f,fitted.x,fitted.y,fitted.w,fitted.h,true,true);
+        }
+    }
+    XFlush(dpy);
+}
+
+// A barra (auto-ocultar) apareceu ou escondeu-se: as janelas sobem para não
+// ficarem por baixo dela e voltam ao sítio quando ela sai.
+void onBarVisibility() {
+    const bool shown = !readBarVisibility();
+    for (auto& [c, f] : frames) {
+        (void)c;
+        if (f.maximized) { applyMaximized(f); continue; }
+        const int y = f.y + f.barShift;  // onde a janela está sem a barra
+        const auto area = workArea({f.x, y, f.w, f.h});
+        const int clear = shown ? yClearOfBar(y, f.h, area.y, area.h) : y;
+        f.barShift = y - clear;
+        if (clear != f.y) applyFrameGeometry(f, f.x, clear, f.w, f.h, true, false);
+    }
+    XFlush(dpy);
+}
+
+void handleClientMessage(XClientMessageEvent& ev) {
+    if (ev.message_type == aActive && ev.format == 32) {
+        Window c = ev.window;
+        if (frames.count(c)) {
+            if (frames[c].minimized) restoreWindow(c);
+            else setActiveWindow(c);
+        }
+    } else if (ev.message_type == aMoveResize && ev.format == 32) {
+        // A barra de título da própria aplicação pede para mover/redimensionar.
+        auto it = frames.find(ev.window);
+        if (it == frames.end()) return;
+        const int edges = edgesForMoveResize(ev.data.l[2]);
+        if (ev.data.l[2] == 8 || edges > 0) {
+            XUngrabPointer(dpy, CurrentTime);  // o clique ainda é da aplicação
+            beginResize(it->second, (int)ev.data.l[0], (int)ev.data.l[1],
+                        edges > 0 ? edges : EDGE_NONE, ev.data.l[2] == 8);
+        } else {
+            endResize();
+        }
+    } else if (ev.message_type == aChangeState && ev.data.l[0] == 3 /*IconicState*/) {
+        if (frames.count(ev.window)) minimizeWindow(ev.window);
+    } else if (ev.message_type == aClose) {
+        auto it = frames.find(ev.window);
+        if (it != frames.end()) closeClient(it->second);
+    } else if (ev.message_type == aNetWMState && ev.format == 32) {
+        long s = ev.data.l[0];
+        Atom s1 = (Atom)ev.data.l[1], s2 = (Atom)ev.data.l[2];
+        auto it = frames.find(ev.window);
+        if (it == frames.end()) return;
+        if (s1 == aMaxV || s1 == aMaxH || s2 == aMaxV || s2 == aMaxH) {
+            bool isMax = it->second.maximized;
+            if (s == 1 && !isMax) toggleMaximize(ev.window);
+            else if ((s == 0 || s == 2) && isMax)
+                toggleMaximize(ev.window);
+            return;
+        }
+        if (s == 3) minimizeWindow(ev.window);
+        else if (s == 1 && it->second.minimized) restoreWindow(ev.window);
+    }
+}
+
+}  // namespace
+
+// ---------- selftest ----------
+static int selftest() {
+    int fails = 0;
+    auto check = [&](bool ok, const char* what) {
+        printf("  %s %s\n", ok ? "OK  " : "FAIL", what);
+        if (!ok) fails++;
+    };
+    // resizeEdgesAt: canto inferior direito de um frame 400x300, tbh22 bw2
+    check(resizeEdgesAt(400, 300, 22, 2, 398, 298) == (EDGE_RIGHT | EDGE_BOTTOM),
+          "canto inferior-direito = RIGHT|BOTTOM");
+    check(resizeEdgesAt(400, 300, 22, 2, 398, 150) == EDGE_RIGHT,
+          "meia-direita = RIGHT");
+    check(resizeEdgesAt(400, 300, 22, 2, 200, 150) == EDGE_NONE,
+          "centro = NONE");
+    check(resizeEdgesAt(400, 300, 22, 2, 1, 150) == EDGE_LEFT, "esquerda = LEFT");
+    // anel exterior de um frame 400x300 sem borda: 412x312, faixa de 6 px
+    check(resizeEdgesAt(412, 312, 0, 0, 3, 150) == EDGE_LEFT, "anel: faixa esquerda");
+    check(resizeEdgesAt(412, 312, 0, 0, 409, 309) == (EDGE_RIGHT | EDGE_BOTTOM), "anel: canto inferior-direito");
+    check(resizeEdgesAt(412, 312, 0, 0, 200, 2) == EDGE_TOP, "anel: faixa de cima");
+    // janela maximizada 1920x1080: o pixel 1919 do ecrã é x=1925 no anel
+    check(resizeEdgesAt(1932, 1092, 0, GRIP_IN, 1925, 500) == EDGE_RIGHT, "anel: pixel da borda direita do ecrã");
+    check(resizeEdgesAt(1932, 1092, 0, GRIP_IN, 6, 500) == EDGE_LEFT, "anel: pixel da borda esquerda do ecrã");
+    // maximize com barra 30 em baixo, ecrã 1920x1080
+    check(maxAreaY(1080, 30, false, false) == 0, "workY bottom-bar = 0");
+    check(maxAreaH(1080, 30, false) == 1050, "workH = 1080-30");
+    check(maxAreaH(1080, 30, true) == 1080, "workH bar-hidden = full");
+    check(maxAreaY(1080, 30, true, false) == 30, "workY top-bar = 30");
+    // baseline do título
+    check(titleBaselineFor(22, 13) == (22 + 13) / 2 - 2, "titleBaseline fórmula");
+    // clamp
+    int x = 5000, y = -10;
+    clampPos(x, y, 400, 1920, 1080);
+    check(x == 1920 - 60 && y == 0, "clamp fora do ecrã");
+    check(titleButtonAt(400, 0, 20, 340, 10) == 0, "minimize button");
+    check(titleButtonAt(400, 0, 20, 365, 10) == 1, "maximize button");
+    check(titleButtonAt(400, 0, 20, 390, 10) == 2, "close button");
+    check(titleButtonAt(400, 0, 20, 100, 10) == -1, "title is not a button");
+    check(titleButtonAt(400, 0, 20, 390, 21) == -1, "client area is not a button");
+    check(edgesForMoveResize(4) == (EDGE_BOTTOM | EDGE_RIGHT), "moveresize 4 = canto inferior-direito");
+    check(edgesForMoveResize(7) == EDGE_LEFT, "moveresize 7 = esquerda");
+    check(yClearOfBar(700, 400, 0, 1050) == 650, "janela sob a barra sobe o necessário");
+    check(yClearOfBar(100, 400, 0, 1050) == 100, "janela longe da barra não mexe");
+    check(yClearOfBar(10, 2000, 0, 1050) == 0, "janela mais alta que a área não sai por cima");
+    check(yClearOfBar(5, 400, 30, 1050) == 30, "barra em cima empurra para baixo");
+    check(edgesForMoveResize(8) == -1 && edgesForMoveResize(11) == -1, "moveresize mover/cancelar não são arestas");
+    // dimensões e cascata: os dois modos como um frame sai do ecrã
+    {
+        int w = 2560, h = 2000;
+        clampSize(w, h, 1920, 1080);
+        check(w == 1920 && h == 1080, "frame maior que o ecrã é limitado");
+        clampSize(w, h, 1920, 1080);
+        check(w == 1920 && h == 1080, "limite é estável");
+    }
+    {
+        int x = 0, y = 0;
+        cascadePos(0, 0, x, y);
+        check(x == 40 && y == 40, "cascade slot 0");
+        cascadePos(3, 30, x, y);
+        check(x == 124 && y == 154, "cascade slot 3 com barra em cima");
+        cascadePos(8, 0, x, y);
+        check(x == 40 && y == 40, "cascade recomeça após 8 janelas");
+    }
+    printf("wm selftest: %d falhas\n", fails);
+    return fails ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && !strcmp(argv[1], "--selftest")) return selftest();
+    gDebug = getenv("NIGOR_WM_DEBUG") != nullptr;
+    dpy = XOpenDisplay(nullptr);
+    if (!dpy) { fprintf(stderr, "nigor-wm: sem display\n"); return 1; }
+    screen = DefaultScreen(dpy);
+    root = RootWindow(dpy, screen);
+    screenW = DisplayWidth(dpy, screen);
+    screenH = DisplayHeight(dpy, screen);
+    randrBase=nigor_display::subscribe(dpy);
+    aSupporting = XInternAtom(dpy, "_NET_SUPPORTING_WM_CHECK", False);
+    aWmName = XInternAtom(dpy, "_NET_WM_NAME", False);
+    aClientList = XInternAtom(dpy, "_NET_CLIENT_LIST", False);
+    aActive = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+    aClose = XInternAtom(dpy, "_NET_CLOSE_WINDOW", False);
+    aState = XInternAtom(dpy, "WM_STATE", False);
+    aNetWMState = XInternAtom(dpy, "_NET_WM_STATE", False);
+    aProtocols = XInternAtom(dpy, "WM_PROTOCOLS", False);
+    aDelete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
+    aTakeFocus = XInternAtom(dpy, "WM_TAKE_FOCUS", False);
+    aWindowType = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
+    aTypeDock = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
+    aTypeDesktop = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DESKTOP", False);
+    aTypeUtility = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_UTILITY", False);
+    aTypeToolbar = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_TOOLBAR", False);
+    aTypeSplash = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_SPLASH", False);
+    aHidden = XInternAtom(dpy, "_NIGOR_BAR_HIDDEN", False);
+    aMaxV = XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_VERT", False);
+    aMaxH = XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
+    aUtf8 = XInternAtom(dpy, "UTF8_STRING", False);
+    aMotifHints = XInternAtom(dpy, "_MOTIF_WM_HINTS", False);
+    aGtkExtents = XInternAtom(dpy, "_GTK_FRAME_EXTENTS", False);
+    aMoveResize = XInternAtom(dpy, "_NET_WM_MOVERESIZE", False);
+    aChangeState = XInternAtom(dpy, "WM_CHANGE_STATE", False);
+
+    XSetErrorHandler(xErrorHandler);
+    XSelectInput(dpy, root,
+                 SubstructureRedirectMask | SubstructureNotifyMask |
+                     StructureNotifyMask | PropertyChangeMask |
+                     FocusChangeMask);
+    XSync(dpy, False);  // força entrega assíncrona do BadAccess
+    if (gWmConflict) {
+        fprintf(stderr, "nigor-wm: outro WM ativo — não posso gerir janelas\n");
+        return 2;
+    }
+
+    gc = XCreateGC(dpy, root, 0, nullptr);
+    applyWmConfig();
+
+    // anunciar WM
+    Window helper = XCreateSimpleWindow(dpy, root, -10, -10, 1, 1, 0, 0, 0);
+    XChangeProperty(dpy, helper, aWmName, aUtf8, 8, PropModeReplace,
+                    (const unsigned char*)"nigor-wm", 8);
+    long hv = helper;
+    XChangeProperty(dpy, root, aSupporting, XA_WINDOW, 32, PropModeReplace,
+                    (unsigned char*)&hv, 1);
+    XChangeProperty(dpy, helper, aSupporting, XA_WINDOW, 32, PropModeReplace,
+                    (unsigned char*)&hv, 1);
+    XStoreName(dpy, helper, "nigor-wm");
+    // Sem esta lista as aplicações assumem que mover/maximizar não existem e
+    // a barra de título delas fica sem efeito.
+    Atom supported[] = {aSupporting, aClientList, aActive, aClose, aNetWMState,
+                        aMaxV, aMaxH, aMoveResize, aGtkExtents};
+    XChangeProperty(dpy, root, XInternAtom(dpy, "_NET_SUPPORTED", False), XA_ATOM,
+                    32, PropModeReplace, (unsigned char*)supported,
+                    sizeof supported / sizeof supported[0]);
+
+    signal(SIGHUP, onConfigHup);
+    frameExistingWindows();
+
+    for (;;) {
+        if (reloadFlag) { reloadFlag = 0; applyWmConfig(); }
+        if (!XPending(dpy)) {
+            pollfd input{ConnectionNumber(dpy), POLLIN, 0};
+            poll(&input, 1, 200);
+            continue;
+        }
+        XEvent ev;
+        XNextEvent(dpy, &ev);
+        if(nigor_appearance::changed(dpy,ev)){applyWmConfig();continue;}
+        if(nigor_display::changed(dpy,ev,randrBase)) {
+            const auto size=nigor_display::rootRect(dpy);
+            screenW=size.w;screenH=size.h;onScreenResize();
+        }
+        if(ev.type==PropertyNotify && ev.xproperty.window==root &&
+           ev.xproperty.atom==XInternAtom(dpy,"_NIGOR_BAR_AUTO_HIDE",False)) onScreenResize();
+        if(ev.type==PropertyNotify && ev.xproperty.window==root &&
+           ev.xproperty.atom==aHidden) onBarVisibility();
+        switch (ev.type) {
+            case MapRequest: {
+                Window c = ev.xmaprequest.window;
+                auto it = frames.find(c);
+                if (it != frames.end()) {
+                    if (it->second.minimized) restoreWindow(c);
+                } else {
+                    frameWindow(c);
+                }
+                break;
+            }
+            case ConfigureRequest: {
+                Window c = ev.xconfigurerequest.window;
+                if (!frames.count(c)) {
+                    XWindowChanges wc{};
+                    wc.x = ev.xconfigurerequest.x;
+                    wc.y = ev.xconfigurerequest.y;
+                    wc.width = ev.xconfigurerequest.width;
+                    wc.height = ev.xconfigurerequest.height;
+                    wc.border_width = ev.xconfigurerequest.border_width;
+                    wc.sibling = ev.xconfigurerequest.above;
+                    wc.stack_mode = ev.xconfigurerequest.detail;
+                    XConfigureWindow(dpy, c, ev.xconfigurerequest.value_mask, &wc);
+                    XFlush(dpy);
+                    break;
+                }
+                Frame& f = frames[c];
+                unsigned m = ev.xconfigurerequest.value_mask;
+                int nw = (m & CWWidth) ? ev.xconfigurerequest.width : f.w - 2 * bwOf(f);
+                int nh = (m & CWHeight) ? ev.xconfigurerequest.height : f.h - tbhOf(f) - 2 * bwOf(f);
+                if (f.maximized) {
+                    f.rx = (m & CWX) ? ev.xconfigurerequest.x : f.rx;
+                    f.ry = (m & CWY) ? ev.xconfigurerequest.y : f.ry;
+                    f.rw = nw; f.rh = nh;
+                    applyMaximized(f);
+                } else {
+                    applyFrameGeometry(f, f.x, f.y,
+                                       nw + 2 * bwOf(f),
+                                       nh + tbhOf(f) + 2 * bwOf(f),
+                                       false, (m & (CWWidth | CWHeight)) != 0);
+                }
+                break;
+            }
+            case UnmapNotify: {
+                auto it = frames.find(ev.xunmap.window);
+                if (it != frames.end() &&
+                    (ev.xunmap.event == it->second.frame || ev.xunmap.send_event)) {
+                    if (it->second.ignoreUnmaps && !ev.xunmap.send_event)
+                        --it->second.ignoreUnmaps;
+                    else unframeWindow(ev.xunmap.window);
+                }
+                break;
+            }
+            case DestroyNotify:
+                if (frames.count(ev.xdestroywindow.window))
+                    unframeWindow(ev.xdestroywindow.window, true);
+                break;
+            case ReparentNotify:
+                if (ev.xreparent.parent == root &&
+                    ev.xreparent.window != helper &&
+                    frames.count(ev.xreparent.window))
+                    unframeWindow(ev.xreparent.window);
+                break;
+            case ConfigureNotify:
+                if (ev.xconfigure.window == root &&
+                    (ev.xconfigure.width != screenW ||
+                     ev.xconfigure.height != screenH)) {
+                    screenW = ev.xconfigure.width;
+                    screenH = ev.xconfigure.height;
+                    onScreenResize();
+                }
+                break;
+            case ClientMessage:
+                handleClientMessage(ev.xclient);
+                break;
+            case ButtonPress: {
+                if (auto g = gripToClient.find(ev.xbutton.window);
+                    g != gripToClient.end()) {
+                    Frame& f = frames[g->second];
+                    int e = resizeEdgesAt(f.w + 2 * GRAB, f.h + 2 * GRAB, 0, GRIP_IN,
+                                          ev.xbutton.x, ev.xbutton.y);
+                    if (e && ev.xbutton.button == Button1)
+                        beginResize(f, ev.xbutton.x_root, ev.xbutton.y_root, e, false);
+                    break;
+                }
+                Window fw = frameByAnyWindow(ev.xbutton.window);
+                if (!fw || !frameToClient.count(fw)) break;
+                Frame& f = frames[frameToClient[fw]];
+                if (ev.xbutton.window == f.client) {
+                    // Clique no conteúdo: ativar sem tratar como título/resize.
+                    setActiveWindow(f.client);
+                    XAllowEvents(dpy, ReplayPointer, ev.xbutton.time);
+                    XFlush(dpy);
+                    break;
+                }
+                int lx = ev.xbutton.x, ly = ev.xbutton.y;
+                static Time lastBtn = 0;
+                static Window lastBtnWin = 0;
+                bool dbl = (ev.xbutton.time - lastBtn < 400 &&
+                            lastBtnWin == fw);
+                lastBtn = ev.xbutton.time;
+                lastBtnWin = fw;
+                if (ev.xbutton.button == Button1) {
+                    setActiveWindow(f.client);
+                    int button = titleButtonAt(f.w, bwOf(f), tbhOf(f), lx, ly);
+                    if (button == 0) { minimizeWindow(f.client); break; }
+                    if (button == 1) { toggleMaximize(f.client); break; }
+                    if (button == 2) { closeClient(f); break; }
+                    if (dbl && ly < tbhOf(f) + bwOf(f))
+                        toggleMaximize(f.client);
+                    else if (ly < tbhOf(f) + bwOf(f))
+                        beginResize(f, ev.xbutton.x_root, ev.xbutton.y_root,
+                                    EDGE_NONE, true);
+                    else {
+                        int e = resizeEdgesAt(f.w, f.h, tbhOf(f),
+                                              bwOf(f), lx, ly);
+                        if (e) beginResize(f, ev.xbutton.x_root,
+                                           ev.xbutton.y_root, e, false);
+                    }
+                } else if (ev.xbutton.button == Button3 &&
+                           ly < tbhOf(f) + bwOf(f)) {
+                    minimizeWindow(f.client);
+                }
+                break;
+            }
+            case MotionNotify:
+                if (auto g = gripToClient.find(ev.xmotion.window);
+                    !gResize && g != gripToClient.end()) {
+                    const Frame& f = frames[g->second];
+                    static Window lastWin = 0;
+                    static int lastEdges = -1;
+                    int e = resizeEdgesAt(f.w + 2 * GRAB, f.h + 2 * GRAB, 0, GRIP_IN,
+                                          ev.xmotion.x, ev.xmotion.y);
+                    if (lastWin != f.grip || lastEdges != e) {
+                        setResizeCursor(f.grip, e);
+                        lastWin = f.grip; lastEdges = e;
+                    }
+                    break;
+                }
+                if (gResize) {
+                    // O rato gera eventos mais depressa do que o desenho
+                    // acompanha. Só interessa a posição mais recente: drena a
+                    // fila e aplica a última, em vez de mover passo a passo.
+                    int gx = ev.xmotion.x_root, gy = ev.xmotion.y_root;
+                    XEvent more;
+                    while (XCheckTypedWindowEvent(dpy, ev.xmotion.window,
+                                                  MotionNotify, &more)) {
+                        gx = more.xmotion.x_root;
+                        gy = more.xmotion.y_root;
+                    }
+                    updateResize(gx, gy);
+                }
+                break;
+            case ButtonRelease:
+                endResize();
+                break;
+            case EnterNotify: {
+                Window fw = frameByAnyWindow(ev.xcrossing.window);
+                if (fw && frameToClient.count(fw)) {
+                    int e = 0;  // cursor de resize ao passar nas bordas
+                    Frame& f = frames[frameToClient[fw]];
+                    e = resizeEdgesAt(f.w, f.h, tbhOf(f), bwOf(f),
+                                      ev.xcrossing.x, ev.xcrossing.y);
+                    setResizeCursor(fw, e);
+                    // Hover apenas muda o cursor; foco exige clique.
+                }
+                break;
+            }
+            case Expose: {
+                auto it = frameToClient.find(ev.xexpose.window);
+                if (it != frameToClient.end() && ev.xexpose.count == 0)
+                    drawFrameTitle(frames[it->second]);
+                break;
+            }
+            case PropertyNotify:
+                if (frames.count(ev.xproperty.window) &&
+                    (ev.xproperty.atom == aWmName || ev.xproperty.atom == XA_WM_NAME))
+                    redrawFrameBorders(ev.xproperty.window);
+                if (ev.xproperty.atom == aActive &&
+                    ev.xproperty.window == root) {
+                    Window c = getFocusedClient();
+                    if (c) redrawFrameBorders(c);
+                }
+                break;
+        }
+    }
+}
