@@ -265,6 +265,8 @@ void buildPages() {
                           1, INFO});
         p.rows.push_back({"Página inicial", "do navegador", "desktop",
                           "homepage", "", {}, 0, 0, 1, INFO});
+        p.rows.push_back({"Segundo ecrã", "Super+P também muda", "display", "mode", "",
+                          {"computador", "duplicar", "estender", "segundo"}, 0, 0, 1, CHOICE});
         pages.push_back(p);
     }
 }
@@ -545,6 +547,14 @@ bool notifyApplied(const std::string& sec, const std::string& key) {
         ok = signalDisplayProcesses(getLocalBin() + "/nigor-wm", display, SIGHUP) && ok;
     if (!display.empty() && desktopChange)
         ok = signalDisplayProcesses(getLocalBin() + "/nigor-desktop", display, SIGHUP) && ok;
+    if (sec == "display") {
+        // Aplica já o modo do segundo ecrã (sem ecrã externo, fica só o do computador).
+        const std::string tool = getLocalBin() + "/nigor-display";
+        const pid_t child = fork();
+        if (child == 0) { execl(tool.c_str(), tool.c_str(), "apply", (char*)nullptr); _exit(127); }
+        if (child > 0) { int status = 0; while (waitpid(child, &status, 0) < 0 && errno == EINTR) {} }
+        else ok = false;
+    }
     if (sec == "wallpaper") {
         const std::string wallpaperInit = getLocalBin() + "/nigor-wallpaper-init";
         pid_t child = fork();

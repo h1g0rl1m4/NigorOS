@@ -14,7 +14,7 @@ XFT_C    := $(shell pkg-config --cflags xft)
 XFT_L    := $(shell pkg-config --libs xft)
 UI       := $(wildcard src/ui/*.h)
 NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
-BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security toast tray)
+BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security toast tray display)
 
 all: $(BINS)
 
@@ -47,6 +47,9 @@ $(OUT)/nigor-toast: src/toast/toast.cpp $(UI)
 # Bandeja de sistema (programas em segundo plano, protocolo XEmbed).
 $(OUT)/nigor-tray: src/tray/tray.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
+# Modos do segundo ecrã (aplica com o xrandr).
+$(OUT)/nigor-display: src/display/display.cpp src/ui/appearance.h
+	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ -lX11 -lXrandr
 
 check: all
 	$(OUT)/nigor-wm --selftest | tail -1
@@ -56,6 +59,7 @@ check: all
 	NIGOR_SETTINGS_TEST=1 $(OUT)/nigor-settings --selftest | tail -1
 	$(OUT)/nigor-security --selftest | tail -1
 	$(OUT)/nigor-tray --selftest | tail -1
+	$(OUT)/nigor-display --selftest | tail -1
 	bin/nigor-theme-sync --selftest | tail -1
 
 limpar:

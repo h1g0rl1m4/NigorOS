@@ -201,6 +201,12 @@ if [ -x /nigor/bin/nigor-tray ]; then
     nigor_startup_log "component_spawned name=nigor-tray pid=$!"
 fi
 
+# 5.3. Segundo ecrã: aplica o modo guardado e reaplica quando um cabo entra ou sai.
+if [ -x /nigor/bin/nigor-display ]; then
+    /nigor/bin/nigor-display watch >/tmp/nigor-display.log 2>&1 &
+    nigor_startup_log "component_spawned name=nigor-display pid=$!"
+fi
+
 # 5.5. Janelas "gelatina" ao arrastar. Fica sempre a correr e so atua quando
 # [window_manager] wobbly=true (Definicoes > Janelas); parado nao gasta nada.
 if [ -x /nigor/bin/nigor-wobbly ]; then
