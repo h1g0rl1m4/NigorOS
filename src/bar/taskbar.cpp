@@ -64,6 +64,9 @@
 #ifndef NIGOR_NETWORK_EXECUTABLE
 #define NIGOR_NETWORK_EXECUTABLE "/nigor/bin/nigor-network"
 #endif
+#ifndef NIGOR_SECURITY_EXECUTABLE
+#define NIGOR_SECURITY_EXECUTABLE "/nigor/bin/nigor-security"
+#endif
 
 namespace nigor_bar {
 // Child-frame ConfigureNotify events arrive on the root subscription during
@@ -633,7 +636,7 @@ Image fitToBox(const Image& src, int box) {
 // Um XImage reutilizado por tamanho: evita alocar e libertar memória a cada
 // ícone de cada redesenho.
 struct BlitCache { XImage* image=nullptr; uint32_t* buffer=nullptr; int box=0; };
-BlitCache gIconBlit, gVolumeBlit, gNetworkBlit;
+BlitCache gIconBlit, gVolumeBlit, gNetworkBlit, gSecurityBlit;
 // Separate caches avoid reallocating when application and volume icon sizes differ.
 void blitFree(BlitCache& cache) {
     if (cache.image) { cache.image->data = nullptr; XDestroyImage(cache.image); cache.image = nullptr; }
@@ -641,7 +644,7 @@ void blitFree(BlitCache& cache) {
     cache.buffer = nullptr;
     cache.box = 0;
 }
-void blitFree() { blitFree(gIconBlit); blitFree(gVolumeBlit); blitFree(gNetworkBlit); }
+void blitFree() { blitFree(gIconBlit); blitFree(gVolumeBlit); blitFree(gNetworkBlit); blitFree(gSecurityBlit); }
 bool blitEnsure(int box, BlitCache& cache) {
     if (cache.image && cache.box == box) return true;
     blitFree(cache);
@@ -1217,6 +1220,17 @@ int startW = 108;
 struct HitBox { int x, w; };
 HitBox gSpeakerBox{0, 0};
 HitBox gWifiBox{0, 0};
+// CyberSafe: o botão só existe quando o cliente oficial e o painel estão instalados.
+// A barra nunca consulta o estado — quem o faz é o painel, num processo próprio.
+HitBox gSecurityBox{0, 0};
+Image gSecurityIcon;
+void loadSecurityIcon() {
+    gSecurityIcon = Image{};
+    if (access("/usr/bin/cybersafe-nigor-status", X_OK) == 0 &&
+        access(NIGOR_SECURITY_EXECUTABLE, X_OK) == 0)
+        loadImageFile("/usr/share/icons/hicolor/256x256/apps/cybersafe-assistant-linux-lite.png",
+                      gSecurityIcon);
+}
 bool boxHit(const HitBox& b, int x) {
     return b.w > 0 && x >= b.x && x < b.x + b.w;
 }
@@ -1231,19 +1245,20 @@ void launchDetached(const char* path, const char* argv0) {
 
 // Resolve the button in root coordinates at click time; no shell or guessed
 // resolution. The second invocation forwards these same data to the owner.
-void launchAnchoredMixer() {
+void launchAnchored(const char* path, const char* argv0, const HitBox& box) {
     XWindowAttributes attributes{};Window child=None;int x=0,y=0;
     if (!XGetWindowAttributes(dpy,barWin,&attributes) ||
-        !XTranslateCoordinates(dpy,barWin,RootWindow(dpy,scr),gSpeakerBox.x,0,&x,&y,&child))return;
+        !XTranslateCoordinates(dpy,barWin,RootWindow(dpy,scr),box.x,0,&x,&y,&child))return;
     const auto sx=std::to_string(x),sy=std::to_string(y);
-    const auto sw=std::to_string(gSpeakerBox.w),sh=std::to_string(attributes.height);
+    const auto sw=std::to_string(box.w),sh=std::to_string(attributes.height);
     const pid_t pid=fork();
     if(pid==0){
-        execl(NIGOR_MIXER_EXECUTABLE,"nigor-mixer","--anchor",sx.c_str(),sy.c_str(),
+        execl(path,argv0,"--anchor",sx.c_str(),sy.c_str(),
               sw.c_str(),sh.c_str(),barPos=="top"?"top":"bottom",(char*)nullptr);
         _exit(127);
     }
 }
+void launchAnchoredMixer() { launchAnchored(NIGOR_MIXER_EXECUTABLE, "nigor-mixer", gSpeakerBox); }
 
 // Mesmo mecanismo do mixer: coordenadas de raiz no instante do clique, sem shell
 // nem resolução adivinhada; o painel ancora a 8 px acima deste retângulo e o
@@ -1451,6 +1466,7 @@ void drawBar() {
     if (!clock.empty()) rightReserve += textW(clock) + gBar.glyphGap;
     rightReserve += speakerW + speakerGap;
     rightReserve += wifiW + gBar.glyphGap;
+    if (gSecurityIcon.ok()) rightReserve += wifiW + gBar.glyphGap;
     if (!info.empty()) rightReserve += textW(info) + gBar.glyphGap;
     if (!host.empty()) rightReserve += textW(host);
 
@@ -1555,6 +1571,15 @@ void drawBar() {
         publishedNetwork=networkBounds;
     }
     rx -= wifiW + gBar.glyphGap;
+    // CyberSafe: o ícone oficial, sem estado (o estado vê-se no painel).
+    gSecurityBox = {0, 0};
+    if (gSecurityIcon.ok()) {
+        static Image fitted;
+        if (fitted.w != wifiW && fitted.h != wifiW) fitted = fitToBox(gSecurityIcon, wifiW);
+        gSecurityBox = {rx - wifiW, wifiW + 4};
+        blitIcon(target, fitted, rx - wifiW, (barH - wifiW) / 2, wifiW, pixelToRgb(cBg), gSecurityBlit);
+        rx -= wifiW + gBar.glyphGap;
+    }
     if (!info.empty()) {
         const int tw = textW(info);
         XSetForeground(dpy, gc, cMuted);
@@ -1715,6 +1740,7 @@ void applyPalette() {
 void reloadBarConfig() {
     loadConfig();
     applyPalette();
+    loadSecurityIcon();
     nigor_text::Font nextFont = loadFont();
     if (nextFont) {
         nigor_text::close(dpy, font);
@@ -1974,6 +2000,7 @@ int main(int argc, char** argv) {
     signal(SIGHUP, onConfigHup);
 
     applyPalette();
+    loadSecurityIcon();
 
     if (!loadImageFile(NIGOR_START_LOGO_PATH, gStartLogo) || !gStartLogo.ok()) {
         gStartLogo = Image{};
@@ -2067,6 +2094,9 @@ int main(int argc, char** argv) {
                 } else if (boxHit(gWifiBox, ev.xbutton.x)) {
                     // rede: painel Network Flow ancorado acima deste ícone
                     launchAnchoredNetwork();
+                } else if (boxHit(gSecurityBox, ev.xbutton.x)) {
+                    // CyberSafe: painel de estado; um segundo clique fecha-o
+                    launchAnchored(NIGOR_SECURITY_EXECUTABLE, "nigor-security", gSecurityBox);
                 }
             }
         }

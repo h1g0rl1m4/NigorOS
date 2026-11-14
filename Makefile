@@ -14,7 +14,7 @@ XFT_C    := $(shell pkg-config --cflags xft)
 XFT_L    := $(shell pkg-config --libs xft)
 UI       := $(wildcard src/ui/*.h)
 NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
-BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network)
+BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security)
 
 all: $(BINS)
 
@@ -38,6 +38,9 @@ $(OUT)/nigor-bar: src/bar/taskbar.cpp $(NET) $(UI) $(wildcard src/network/*.h)
 $(OUT)/nigor-network: src/network/network_panel.cpp $(NET) $(UI) $(wildcard src/network/*.h)
 	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(XFT_C) $$(pkg-config --cflags libnm) \
 	    src/network/network_panel.cpp $(NET) -o $@ $$(pkg-config --libs libnm zlib) $(X11) $(XFT_L)
+# Painel CyberSafe da barra (lê o cliente oficial cybersafe-nigor-status).
+$(OUT)/nigor-security: src/security/security_panel.cpp $(UI) src/network/ui_client.h src/network/ui_view.h
+	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 
 check: all
 	$(OUT)/nigor-wm --selftest | tail -1
@@ -45,6 +48,7 @@ check: all
 	$(OUT)/nigor-bar --selftest | tail -1
 	$(OUT)/nigor-wobbly --selftest | tail -1
 	NIGOR_SETTINGS_TEST=1 $(OUT)/nigor-settings --selftest | tail -1
+	$(OUT)/nigor-security --selftest | tail -1
 
 limpar:
 	rm -f bin/*~ etc/nigor/*~
