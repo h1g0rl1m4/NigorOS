@@ -14,7 +14,7 @@ XFT_C    := $(shell pkg-config --cflags xft)
 XFT_L    := $(shell pkg-config --libs xft)
 UI       := $(wildcard src/ui/*.h)
 NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
-BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly)
+BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network)
 
 all: $(BINS)
 
@@ -33,6 +33,11 @@ $(OUT)/nigor-wobbly: src/wobbly/wobbly.cpp src/ui/appearance.h
 $(OUT)/nigor-bar: src/bar/taskbar.cpp $(NET) $(UI) $(wildcard src/network/*.h)
 	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(XFT_C) $$(pkg-config --cflags libnm libpulse) \
 	    src/bar/taskbar.cpp $(NET) -o $@ $$(pkg-config --libs libnm libpulse zlib) $(X11) $(XFT_L)
+# Painel de rede: o fonte reproduz o binário de 30/10 em texto e comportamento
+# (não byte a byte: as opções de compilação originais não são conhecidas).
+$(OUT)/nigor-network: src/network/network_panel.cpp $(NET) $(UI) $(wildcard src/network/*.h)
+	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(XFT_C) $$(pkg-config --cflags libnm) \
+	    src/network/network_panel.cpp $(NET) -o $@ $$(pkg-config --libs libnm zlib) $(X11) $(XFT_L)
 
 check: all
 	$(OUT)/nigor-wm --selftest | tail -1

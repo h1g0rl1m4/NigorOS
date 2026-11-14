@@ -381,3 +381,46 @@ Instalar (só depois de confirmar que Ctrl+Alt+F2 dá um terminal de texto):
 `sudo ~/nigor-redesign/tools/instalar.sh login`
 Reverter, a partir do TTY se o ecrã de login falhar:
 `sudo cp -a /nigor/bin/nigor-login.pre-redesign /nigor/bin/nigor-login` e reiniciar.
+
+## Painel de rede — espaçamentos e scroll
+
+Pedido: organizar o painel sem mudar funcionalidade. `src/network/ui_layout.h`
+e `src/network/network_panel.cpp`; ligação à rede, modelo e ações intocados.
+
+O fonte reproduz o binário instalado (de 30 de outubro) em todo o texto e
+comportamento visível, mas não byte a byte: as opções de compilação originais
+não são conhecidas. Passou a ter alvo no Makefile (`nigor-network`).
+
+Causas e correções:
+
+1. **Linhas umas sobre as outras.** As alturas dos blocos eram calculadas com o
+   tamanho nominal da letra (16), mas uma linha de Noto Sans a 16 px ocupa ~22.
+   As métricas passam a usar as alturas reais das fontes abertas; título,
+   subtítulo e percentagem alinham pelas linhas de base reais.
+2. **Texto por cima do rodapé.** O recorte da lista só se aplicava às formas;
+   o texto (Xft) não era recortado. Acrescentado `XftDrawSetClipRectangles`.
+3. **Scroll morto.** `plan_.scrollOffset = scroll_ = clampScroll(plan_)`
+   limitava o valor antigo (zero) e deitava fora o pedido: nem a roda nem o
+   Page Down rolavam. Além disso, cada atualização da rede refazia o plano e
+   repunha a lista no topo. Ambos corrigidos em `applyScroll()` / `rebuild()`.
+4. Cabeçalho colado ao bloco de estado: passou a ter folga; o bloco de estado
+   cresce uma linha quando há evidência e detalhe ao mesmo tempo.
+5. Botões "Desligar"/"Esquecer" com a altura do cartão inteiro: têm agora
+   altura de botão, centrados. "Procurar" e o interruptor tinham a zona de
+   clique 6 px ao lado do desenho; usam agora a mesma largura.
+6. O aviso era desenhado duas vezes (rodapé e fundo da lista): fica só no rodapé.
+7. A mensagem de erro da palavra-passe ganhou a sua linha.
+
+Ensaio no Xephyr (`--live-readonly`, letra 16, 21 redes): a roda rola (0 -> 180),
+a posição mantém-se após 3 s de atualizações, chega ao fim (1041) e volta a 0.
+Captura: `capturas/rede-antes-depois.png` (antes; depois no topo; a meio; no fim).
+
+Não ensaiado: ligar/desligar/esquecer uma rede, o pedido de palavra-passe e o
+aviso de erro (o ensaio foi só de leitura), Page Down, e o painel aberto a
+partir da barra na sessão real.
+
+Por tratar (é dado, não espaçamento): o cartão do cabo mostra o caminho D-Bus
+do dispositivo (`/org/freedesktop/NetworkManager/Devi...`) em vez do nome.
+
+Instalar: `sudo ~/nigor-redesign/tools/instalar.sh network`
+Reverter: `sudo cp -a /nigor/bin/nigor-network.pre-redesign /nigor/bin/nigor-network`

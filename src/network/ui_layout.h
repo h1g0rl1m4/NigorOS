@@ -45,6 +45,7 @@ constexpr int kBarCapacity = 3;         // coerente com signalBucket (wifi-0..3)
 constexpr int kIconBox = 16;            // tamanho de glifo reservado ao lado do título
 constexpr int kCloseBox = 30;
 constexpr int kActionWidth = 80;   // botão Desligar dentro do cartão
+constexpr int kScanWidth = 76;     // botão Procurar (desenho e clique usam o mesmo valor)
 
 struct Rect {
     int x = 0, y = 0, w = 0, h = 0;
@@ -64,6 +65,9 @@ struct Metrics {
     int barsWidth = 0, barsHeight = 0;
 };
 
+// `fonts` são ALTURAS DE LINHA (ascent + descent) das três fontes. O painel passa
+// as medidas reais das fontes abertas: com o tamanho nominal em píxeis os blocos
+// ficavam mais baixos do que o texto e as linhas desenhavam-se umas sobre as outras.
 inline Metrics metricsFor(const nigor_net_theme::Fonts& fonts) {
     Metrics m{};
     m.fonts = fonts;
@@ -71,16 +75,19 @@ inline Metrics metricsFor(const nigor_net_theme::Fonts& fonts) {
     m.smallHeight = fonts.small;
     m.gap = std::max(4, fonts.normal / 3);
     m.pad = std::max(8, fonts.normal / 2);
-    m.cardHeight = std::max(44, fonts.normal + fonts.small + 24);
-    m.buttonHeight = std::max(28, fonts.normal + 2 * m.gap);
-    m.toggleHeight = std::max(20, fonts.normal + 8);
+    // Cartão: título + subtítulo, com uma folga em cima e outra em baixo.
+    m.cardHeight = std::max(44, fonts.normal + fonts.small + 2 * m.gap);
+    m.buttonHeight = std::max(28, fonts.small + 2 * m.gap);
+    m.toggleHeight = std::max(20, fonts.small + 4);
     m.toggleWidth = m.toggleHeight * 2;
-    m.headerHeight = 2 * m.gap + fonts.normal + fonts.small + 8;
-    m.statusHeight = 3 * m.gap + 2 * fonts.normal + fonts.small;
-    m.sectionHeight = m.gap * 2 + fonts.small;
+    // Cabeçalho: margem, [folga, título, legenda, folga], margem.
+    m.headerHeight = 4 * m.gap + fonts.title + fonts.small;
+    // Estado: [folga, 2 linhas normais, folga, 1 linha pequena, folga] + margem.
+    m.statusHeight = 4 * m.gap + 2 * fonts.normal + fonts.small;
+    m.sectionHeight = m.buttonHeight + m.gap;   // cabe o interruptor e o "Procurar"
     m.footerHeight = m.gap * 2 + fonts.small;
     m.barsWidth = 4 * kBarCapacity;     // 3 barras de 4 px
-    m.barsHeight = std::max(14, fonts.normal + 2);
+    m.barsHeight = 16;                  // a barra mais alta tem 16 px
     return m;
 }
 
@@ -131,6 +138,7 @@ struct Plan {
 
     bool hasBanner = false, hasCredentials = false;
     int bannerHeight = 0, credentialsHeight = 0;
+    int statusHeight = 0;            // cresce uma linha quando há evidência E detalhe
     int ethernetRowsHeight = 0, wifiRowsHeight = 0;
     int listHeight = 0;              // área rolável disponível para linhas
     std::vector<Control> controls;
@@ -154,7 +162,9 @@ inline Plan buildPlan(const PanelModel& model, const Metrics& metrics, int width
     const int pad = metrics.pad;
     plan.headerTop = 0;
     plan.statusTop = metrics.headerHeight;
-    int above = metrics.headerHeight + metrics.statusHeight;
+    plan.statusHeight = metrics.statusHeight +
+        (!model.evidence.empty() && !model.detail.empty() ? metrics.smallHeight : 0);
+    int above = metrics.headerHeight + plan.statusHeight;
 
     plan.hasBanner = model.banner.visible;
     if (plan.hasBanner) {
@@ -166,7 +176,10 @@ inline Plan buildPlan(const PanelModel& model, const Metrics& metrics, int width
     if (plan.hasCredentials) {
         plan.credentialsTop = above;
         plan.credentialsHeight = metrics.gap * 2 + metrics.smallHeight + 2 * metrics.buttonHeight +
-                                 metrics.gap;
+                                 2 * metrics.gap;
+        // A mensagem de erro tem a sua linha, em vez de cair sobre a secção seguinte.
+        if (!model.credentials.errorText.empty())
+            plan.credentialsHeight += metrics.smallHeight + metrics.gap;
         above += plan.credentialsHeight;
     }
     if (model.ethernet.visible) {
@@ -204,7 +217,8 @@ inline int clampScroll(const Plan& plan) {
 inline Rect cardActionRect(const Plan& plan, const Rect& card, int slot) {
     const int pad = plan.metrics.pad;
     const int x = plan.width - pad - kActionWidth * (slot + 1) + 2;
-    return {x, card.y + 2, kActionWidth - 8, card.h - 4};
+    const int h = std::min(plan.metrics.buttonHeight, card.h - 4);
+    return {x, card.y + (card.h - h) / 2, kActionWidth - 8, h};
 }
 
 inline Rect rowCard(const Plan& plan, std::size_t index) {
@@ -259,7 +273,7 @@ inline std::vector<Control> controlsFor(const Plan& base, const PanelModel& mode
 
     if (model.wifi.visible) {
         const int sectionY = plan.wifiTop;
-        const int scanWidth = 64;
+        const int scanWidth = kScanWidth;
         const int scanX = plan.width - pad - scanWidth;
         out.push_back({"wifi:scan", {scanX, sectionY + (m.sectionHeight - m.buttonHeight) / 2,
                                     scanWidth, m.buttonHeight}, Action::Scan, "", "",

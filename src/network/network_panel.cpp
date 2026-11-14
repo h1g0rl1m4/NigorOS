@@ -298,39 +298,45 @@ private:
     void drawHeader() {
         const Metrics& m = plan_.metrics;
         const int pad = m.pad;
-        paint({pad, m.gap + 3, plan_.width - 2 * pad, m.headerHeight - 4}, kCardRadius,
-              Color::Shade);
-        const Rect box {pad, m.gap, plan_.width - 2 * pad, m.headerHeight - 4};
+        // O cartão acaba uma folga antes do bloco de estado, em vez de lhe tocar.
+        const Rect box {pad, m.gap, plan_.width - 2 * pad, m.headerHeight - 2 * m.gap};
+        paint({box.x, box.y + 3, box.w, box.h}, kCardRadius, Color::Shade);
         paint(box, kCardRadius, Color::Card);
         headerMark({box.x + 8, box.y + (box.h - 34) / 2, 34, 34});
         const int textX = box.x + 50;
         const int reserved = kCloseBox + 18;
-        text(textX, box.y + m.gap + heading_->ascent + 3, "Rede", Color::Text, heading_,
+        // Título e legenda centrados no cartão, pelas medidas reais das fontes.
+        const int titleBase = box.y + (box.h - lineHeight(heading_) - lineHeight(small_)) / 2 +
+                              heading_->ascent;
+        text(textX, titleBase, "Rede", Color::Text, heading_,
              box.w - (textX - box.x) - reserved);
-        text(textX, box.y + m.gap + heading_->ascent + m.smallHeight + 7, kSubTitle, Color::Muted,
+        text(textX, titleBase + heading_->descent + small_->ascent, kSubTitle, Color::Muted,
              small_, box.w - (textX - box.x) - reserved);
-        button({plan_.width - pad - kCloseBox, m.gap + 4, kCloseBox, kCloseBox}, "close", kClose,
+        button({plan_.width - pad - kCloseBox, m.gap, kCloseBox, kCloseBox}, "close", kClose,
                false, true);
     }
 
     void drawStatus() {
         const Metrics& m = plan_.metrics;
-        const Rect box {m.pad, plan_.statusTop, plan_.width - 2 * m.pad, m.statusHeight};
+        // Uma folga separa o cartão do bloco seguinte; cada linha tem a sua altura real.
+        const Rect box {m.pad, plan_.statusTop, plan_.width - 2 * m.pad,
+                        plan_.statusHeight - m.gap};
         paint(box, kCardRadius, Color::Card);
         const Color badge = toneColor(model_.badge);
-        dot(box.x + 14, box.y + m.gap + m.textHeight / 2 + 3, 5, badge);
-        text(box.x + 28, box.y + m.gap + 3 + m.textHeight - 2, model_.headline, Color::Text,
-             normal_, box.w - 44);
+        const int top = box.y + m.gap;
+        dot(box.x + 14, top + m.textHeight / 2, 5, badge);
+        text(box.x + 28, top + normal_->ascent, model_.headline, Color::Text, normal_,
+             box.w - 44);
         if (!model_.subline.empty())
-            text(box.x + 28, box.y + m.gap + 3 + 2 * m.textHeight + 1, model_.subline,
+            text(box.x + 28, top + m.textHeight + normal_->ascent, model_.subline,
                  badge == Color::Muted ? Color::Muted : badge, normal_, box.w - 44);
-        int detailBottom = box.y + box.h - m.gap;
+        int detailBase = box.y + box.h - m.gap - small_->descent;
         if (!model_.evidence.empty()) {
-            text(box.x + 10, detailBottom - 2, model_.evidence, Color::Muted, small_, box.w - 20);
-            detailBottom -= m.smallHeight + 3;
+            text(box.x + 10, detailBase, model_.evidence, Color::Muted, small_, box.w - 20);
+            detailBase -= m.smallHeight;
         }
         if (!model_.detail.empty())
-            text(box.x + 10, detailBottom - 2, model_.detail, Color::Muted, small_, box.w - 20);
+            text(box.x + 10, detailBase, model_.detail, Color::Muted, small_, box.w - 20);
     }
 
     void drawBanner() {
@@ -356,7 +362,7 @@ private:
         if (!plan_.hasCredentials) return;
         const Metrics& m = plan_.metrics;
         const int pad = m.pad;
-        text(pad, plan_.credentialsTop + m.gap + m.smallHeight, model_.credentials.prompt,
+        text(pad, plan_.credentialsTop + m.gap + small_->ascent, model_.credentials.prompt,
              Color::Muted, small_, plan_.width - 2 * pad);
         const int fieldY = plan_.credentialsTop + m.gap * 2 + m.smallHeight;
         const Rect field {pad, fieldY, plan_.width - 2 * pad - 100, m.buttonHeight};
@@ -380,8 +386,8 @@ private:
         button({plan_.width - pad - 88, buttonY, 84, m.buttonHeight}, "secret:submit", "Ligar",
                true, !model_.credentials.busy);
         if (!model_.credentials.errorText.empty())
-            text(pad, buttonY + m.buttonHeight + m.smallHeight + 4, model_.credentials.errorText,
-                 Color::Danger, small_, plan_.width - 2 * pad);
+            text(pad, buttonY + m.buttonHeight + m.gap + small_->ascent,
+                 model_.credentials.errorText, Color::Danger, small_, plan_.width - 2 * pad);
     }
 
     void drawRow(const Row& row, Rect box) {
@@ -393,21 +399,24 @@ private:
         const int rightReserve = row.right.empty() ? 8 : 44;
         const int textX = box.x + m.pad + (row.hasBars ? 26 : 0);
         if (row.hasBars)
-            bars({box.x + 12, box.y + box.h - m.barsHeight - 6, m.barsWidth, m.barsHeight},
+            bars({box.x + 12, box.y + (box.h - m.barsHeight) / 2, m.barsWidth, m.barsHeight},
                  row.bars, row.inUse ? Color::Accent : Color::Text, Color::Border);
-        text(textX, box.y + m.gap + m.textHeight - 2, row.title,
+        // Título e subtítulo centrados no cartão, pelas medidas reais das fontes.
+        const int titleBase = box.y + (box.h - m.textHeight - m.smallHeight) / 2 + normal_->ascent;
+        const int subBase = titleBase + normal_->descent + small_->ascent;
+        text(textX, titleBase, row.title,
              row.enabled ? Color::Text : Color::Muted, normal_,
              box.w - (textX - box.x) - actionReserve - rightReserve);
         std::string sub = row.subtitle;
         if (sub.empty()) sub = row.disabledReason;   // o motivo diz-se em texto, não em %
         const Color subColor = row.tone == Tone::Error ? Color::Danger
                              : row.tone == Tone::Link ? Color::Accent : Color::Muted;
-        text(textX, box.y + m.gap + m.textHeight + m.smallHeight + 3, sub,
+        text(textX, subBase, sub,
              row.enabled ? subColor : Color::Muted, small_,
              box.w - (textX - box.x) - actionReserve - rightReserve);
         if (!row.right.empty())
             text(box.x + box.w - actionReserve - width(row.right, small_),
-                 box.y + box.h - m.gap - 2, row.right, Color::Muted, small_);
+                 subBase, row.right, Color::Muted, small_);
         int slot = 0;
         if (row.canForget) {
             const bool confirm = !row.profilePath.empty() && row.profilePath == forgetPath_ &&
@@ -423,16 +432,16 @@ private:
     void drawSections() {
         const Metrics& m = plan_.metrics;
         if (model_.ethernet.visible) {
-            text(m.pad, plan_.ethernetTop + m.gap + m.smallHeight, model_.ethernet.label,
-                 Color::Muted, small_, plan_.width - 2 * m.pad);
+            text(m.pad, baseline({0, plan_.ethernetTop, 0, m.sectionHeight}, small_),
+                 model_.ethernet.label, Color::Muted, small_, plan_.width - 2 * m.pad);
             for (std::size_t index = 0; index < model_.ethernet.rows.size(); ++index)
                 drawRow(model_.ethernet.rows[index], ethernetCard(plan_, index));
         }
         if (!model_.wifi.visible) return;
-        text(m.pad, plan_.wifiTop + m.gap + m.smallHeight, model_.wifi.label, Color::Muted,
-             small_, plan_.width - 2 * m.pad - 150);
-        const int scanX = plan_.width - m.pad - 70;
-        button({scanX, plan_.wifiTop + (m.sectionHeight - m.buttonHeight) / 2, 70,
+        text(m.pad, baseline({0, plan_.wifiTop, 0, m.sectionHeight}, small_), model_.wifi.label,
+             Color::Muted, small_, plan_.width - 2 * m.pad - 150);
+        const int scanX = plan_.width - m.pad - kScanWidth;
+        button({scanX, plan_.wifiTop + (m.sectionHeight - m.buttonHeight) / 2, kScanWidth,
                 m.buttonHeight}, "wifi:scan", "Procurar", false, model_.scanActionReason.empty());
         // Sem rádio não há interruptor: um controlo que não pode funcionar não se desenha.
         if (model_.wifi.hasToggle)
@@ -446,15 +455,19 @@ private:
         clip.width = static_cast<unsigned short>(plan_.width);
         clip.height = static_cast<unsigned short>(plan_.listHeight);
         XSetClipRectangles(display_, gc_, 0, 0, &clip, 1, Unsorted);
+        // O GC só recorta as formas; o texto é do Xft e tem o seu próprio recorte.
+        // Sem ele, as linhas roladas escreviam por cima do rodapé.
+        XftDrawSetClipRectangles(draw_, 0, 0, &clip, 1);
         for (std::size_t index = 0; index < model_.wifi.rows.size(); ++index)
             drawRow(model_.wifi.rows[index], rowCard(plan_, index));
         XSetClipMask(display_, gc_, None);
+        XftDrawSetClip(draw_, nullptr);
 
         if (plan_.listHeight > 0) {
             if (model_.wifi.rows.empty()) {
                 // O estado vazio é do modelo (ex.: "Nenhum adaptador Wi-Fi detetado.");
                 // um aviso transitório não o substitui.
-                text(m.pad, plan_.listTop + m.gap + m.smallHeight, model_.wifi.emptyMessage,
+                text(m.pad, plan_.listTop + m.gap + small_->ascent, model_.wifi.emptyMessage,
                      Color::Muted, small_, plan_.width - 2 * m.pad);
             } else if (maxScroll(plan_) > 0) {
                 const int stride = m.cardHeight + kCardGap;
@@ -464,9 +477,6 @@ private:
                                                     std::max(1, maxScroll(plan_));
                 paint({plan_.width - 8, y, 3, size}, 1, Color::AccentDeep);
             }
-            if (!model_.wifi.rows.empty() && !notice_.empty())
-                text(m.pad, plan_.footerTop - m.gap, notice_, Color::Muted, small_,
-                     plan_.width - 2 * m.pad);
         }
     }
 
@@ -533,8 +543,24 @@ private:
     }
 
     // ---------------- modelo / plano ----------------
-    void rebuild() { plan_ = buildPlan(model_, metricsFor(nigor_net_theme::fontsFor(fontPx_)),
-                                      width_, height_); }
+    static int lineHeight(const XftFont* font) { return font->ascent + font->descent; }
+    void rebuild() {
+        // Alturas de linha reais quando as fontes já estão abertas; antes disso, o nominal.
+        nigor_net_theme::Fonts lines = nigor_net_theme::fontsFor(fontPx_);
+        if (normal_ && small_ && heading_)
+            lines = {lineHeight(normal_), lineHeight(small_), lineHeight(heading_)};
+        plan_ = buildPlan(model_, metricsFor(lines), width_, height_);
+        // Cada atualização da rede refaz o plano: sem repor a posição, a lista
+        // voltava ao topo a cada segundo e a roda do rato parecia não funcionar.
+        applyScroll();
+    }
+    // clampScroll() lê plan_.scrollOffset: é preciso pôr lá primeiro a posição pedida.
+    // Antes fazia-se `plan_.scrollOffset = scroll_ = clampScroll(plan_)`, que limitava o
+    // valor ANTIGO (zero) e deitava fora o pedido — a roda e o Page Down nunca rolavam.
+    void applyScroll() {
+        plan_.scrollOffset = scroll_;
+        plan_.scrollOffset = scroll_ = clampScroll(plan_);
+    }
 
     void refresh() {
         if (!source_ || !source_->snapshot(snapshot_) || !guard_.apply(snapshot_)) {
@@ -704,7 +730,7 @@ private:
         if (top < plan_.listTop) scroll_ -= plan_.listTop - top;
         else if (top + control->rect.h > plan_.listTop + plan_.listHeight)
             scroll_ += top + control->rect.h - (plan_.listTop + plan_.listHeight);
-        plan_.scrollOffset = scroll_ = clampScroll(plan_);
+        applyScroll();
         controls_ = controlsFor(plan_, model_);
     }
 
@@ -730,7 +756,7 @@ private:
         if (event.button != Button1) {
             if (event.button != Button4 && event.button != Button5) return;
             scroll_ += event.button == Button5 ? 60 : -60;
-            plan_.scrollOffset = scroll_ = clampScroll(plan_);
+            applyScroll();
             controls_ = controlsFor(plan_, model_);
             dirty_ = true;
             return;
@@ -775,7 +801,7 @@ private:
         if (symbol == XK_Down) { moveFocus(1); return; }
         if (symbol == XK_Page_Up || symbol == XK_Page_Down) {
             scroll_ += (symbol == XK_Page_Down ? 1 : -1) * std::max(40, plan_.listHeight - 40);
-            plan_.scrollOffset = scroll_ = clampScroll(plan_);
+            applyScroll();
             controls_ = controlsFor(plan_, model_);
             dirty_ = true;
             return;
