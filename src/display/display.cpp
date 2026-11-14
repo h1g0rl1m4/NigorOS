@@ -8,15 +8,22 @@
 // Sem ecrã externo ligado aplica-se sempre "computador": nunca fica tudo apagado.
 //
 // uso: nigor-display apply        aplica o modo guardado
-//      nigor-display next         passa ao modo seguinte, guarda-o e avisa (Super+P)
+//      nigor-display next         passa ao modo seguinte, guarda-o e avisa
+//      nigor-display menu         lista dos modos para escolher (Super+P); outro Super+P
+//                                 com a lista aberta desce uma linha
 //      nigor-display watch        aplica e fica a ouvir: um cabo ligado ou desligado reaplica
 //      nigor-display plan [MODO]  só mostra os ecrãs e o comando xrandr, sem mudar nada
 //      nigor-display --selftest   decisão dos modos, sem X
 // Aplica com o xrandr (sem shell); a decisão é pura e testada.
 #include <X11/Xlib.h>
 #include <X11/extensions/Xrandr.h>
+#include <X11/keysym.h>
+#include <X11/extensions/shape.h>
 
 #include "appearance.h"
+#include "display_geometry.h"
+#include "ember.h"
+#include "text.h"
 
 #include <algorithm>
 #include <csignal>
@@ -24,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <sys/wait.h>
@@ -198,6 +206,160 @@ void toast(const std::string& text) {
     if (fork() == 0) { execl(bin.c_str(), bin.c_str(), text.c_str(), static_cast<char*>(nullptr)); _exit(127); }
 }
 
+// ---- lista dos modos (Super+P) ----
+const char* kTitles[4] = {"Só o ecrã do computador", "Duplicar", "Estender", "Só o segundo ecrã"};
+const char* kHints[4] = {"O segundo ecrã fica desligado", "Os dois ecrãs mostram o mesmo",
+                         "O segundo ecrã continua à direita", "O ecrã do computador desliga-se"};
+
+int menu(Display* d) {
+    const Window root = DefaultRootWindow(d);
+    // Uma só lista: um segundo Super+P com ela aberta desce uma linha.
+    const Atom owner = XInternAtom(d, "_NIGOR_DISPLAY_MENU", False);
+    if (const Window other = XGetSelectionOwner(d, owner); other != None) {
+        XEvent e{};
+        e.xclient.type = ClientMessage;
+        e.xclient.window = other;
+        e.xclient.message_type = owner;
+        e.xclient.format = 32;
+        XSendEvent(d, other, False, NoEventMask, &e);
+        XFlush(d);
+        return 0;
+    }
+    const auto outs = outputs(d);
+    int connected = 0;
+    for (const auto& o : outs) connected += o.connected;
+    const bool second = connected > 1;
+    const std::string saved = savedMode();
+    int current = 0;
+    for (int i = 0; i < 4; ++i) if (kModes[(size_t)i] == saved) current = i;
+    if (!second) current = 0;   // sem segundo ecrã está, de facto, só o do computador
+    int sel = current, hover = -1;
+
+    using namespace nigor_appearance;
+    const Tokens& t = tokens(light());
+    auto col = [&](const char* hex) { return ember::color(d, hex); };
+    const std::string fs = setting("appearance", "font_size");
+    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 16);
+    nigor_text::Font body = nigor_text::open(d, px), small = nigor_text::open(d, std::max(10, px - 2)),
+                     title = nigor_text::open(d, px + 2, true);
+    if (!body || !small || !title) return 1;
+
+    const int pad = s4, rowH = body.height() + small.height() + 2 * s2, gap = s1;
+    const int headH = title.height() + s1 + small.height() + s3;
+    const int W = 380, H = pad + headH + 4 * rowH + 3 * gap + pad;
+    const auto mon = nigor_display::primary(d);
+    XSetWindowAttributes a{};
+    a.override_redirect = True;
+    a.background_pixel = col(t.surface);
+    a.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | PointerMotionMask;
+    const Window win = XCreateWindow(d, root, mon.x + (mon.w - W) / 2, mon.y + (mon.h - H) / 2, W, H, 0,
+                                     CopyFromParent, InputOutput, CopyFromParent,
+                                     CWOverrideRedirect | CWBackPixel | CWEventMask, &a);
+    XStoreName(d, win, "NigorOS - segundo ecra");
+    XSetSelectionOwner(d, owner, win, CurrentTime);
+    const Pixmap mask = XCreatePixmap(d, win, W, H, 1);
+    const GC mgc = XCreateGC(d, mask, 0, nullptr);
+    XSetForeground(d, mgc, 0);
+    XFillRectangle(d, mask, mgc, 0, 0, W, H);
+    ember::rounded(d, mask, mgc, 0, 0, W, H, r2, 1);
+    XShapeCombineMask(d, win, ShapeBounding, 0, 0, mask, ShapeSet);
+    XFreeGC(d, mgc);
+    XFreePixmap(d, mask);
+    XMapRaised(d, win);
+    XSync(d, False);
+    // O atalho ainda pode ter o teclado: insiste até 3 s.
+    for (int i = 0; XGrabKeyboard(d, win, True, GrabModeAsync, GrabModeAsync, CurrentTime) != GrabSuccess; ++i) {
+        if (i > 600) return 1;
+        usleep(5000);
+    }
+    XGrabPointer(d, win, False, ButtonPressMask | PointerMotionMask, GrabModeAsync, GrabModeAsync, None, None,
+                 CurrentTime);
+    const GC gc = XCreateGC(d, win, 0, nullptr);
+    auto rowTop = [&](int i) { return pad + headH + i * (rowH + gap); };
+    auto enabled = [&](int i) { return second || i == 0; };
+
+    auto paint = [&] {
+        const Pixmap buf = XCreatePixmap(d, win, W, H, (unsigned)DefaultDepth(d, DefaultScreen(d)));
+        ember::rounded(d, buf, gc, 0, 0, W, H, 0, col(t.outline));
+        ember::rounded(d, buf, gc, 1, 1, W - 2, H - 2, r2 - 1, col(t.surface));
+        XSetForeground(d, gc, col(t.sheen));
+        XDrawLine(d, buf, gc, r2, 1, W - r2 - 1, 1);
+        XSetForeground(d, gc, col(t.text));
+        nigor_text::draw(d, buf, gc, title, pad, pad + title.ascent, "Segundo ecrã");
+        XSetForeground(d, gc, col(second ? t.textDim : t.error));
+        nigor_text::draw(d, buf, gc, small, pad, pad + title.height() + s1 + small.ascent,
+                         second ? "Escolhe como usar os ecrãs" : "Não há segundo ecrã ligado");
+        for (int i = 0; i < 4; ++i) {
+            const int y = rowTop(i);
+            const bool on = i == sel, en = enabled(i);
+            if (on || (i == hover && en)) {
+                ember::rounded(d, buf, gc, pad - s2, y, W - 2 * (pad - s2), rowH, r1, col(t.raised));
+            }
+            if (on) {   // a fita marca a linha escolhida
+                XSetForeground(d, gc, col(t.accentFill));
+                XFillRectangle(d, buf, gc, pad - s2, y + s1, 3, rowH - 2 * s1);
+            }
+            XSetForeground(d, gc, col(en ? t.text : t.textDim));
+            std::string head = kTitles[i];
+            if (i == current) head += "  · atual";
+            nigor_text::draw(d, buf, gc, body, pad + s2, y + s2 + body.ascent, head);
+            XSetForeground(d, gc, col(t.textDim));
+            nigor_text::draw(d, buf, gc, small, pad + s2, y + s2 + body.height() + small.ascent, kHints[i]);
+        }
+        XCopyArea(d, buf, win, gc, 0, 0, W, H, 0, 0);
+        XFreePixmap(d, buf);
+        XFlush(d);
+    };
+    auto choose = [&](int i) {
+        if (!enabled(i)) return -1;
+        const std::string mode = kModes[(size_t)i];
+        XDestroyWindow(d, win);
+        XFlush(d);
+        if (i == current) return 0;
+        saveMode(mode);
+        notify(d);
+        const bool ok = run(plan(mode, outs));
+        toast(ok ? label(mode) : "Não foi possível mudar o modo do ecrã");
+        return ok ? 0 : 1;
+    };
+    auto rowAt = [&](int y) {
+        for (int i = 0; i < 4; ++i) if (y >= rowTop(i) && y < rowTop(i) + rowH) return i;
+        return -1;
+    };
+    auto step = [&](int delta) {
+        for (int k = 0; k < 4; ++k) {
+            sel = (sel + delta + 4) % 4;
+            if (enabled(sel)) break;
+        }
+        paint();
+    };
+
+    paint();
+    for (;;) {
+        XEvent e;
+        XNextEvent(d, &e);
+        if (e.type == Expose) paint();
+        else if (e.type == ClientMessage && e.xclient.message_type == owner) step(1);
+        else if (e.type == MotionNotify) {
+            const int r = rowAt(e.xmotion.y);
+            if (r != hover) { hover = r; paint(); }
+        } else if (e.type == ButtonPress) {
+            const int r = e.xbutton.x >= 0 && e.xbutton.x < W ? rowAt(e.xbutton.y) : -1;
+            if (r < 0) return 0;               // clique fora fecha
+            if (const int res = choose(r); res >= 0) return res;
+        } else if (e.type == KeyPress) {
+            const KeySym k = XLookupKeysym(&e.xkey, 0);
+            if (k == XK_Escape) return 0;
+            if (k == XK_Down || k == XK_Tab || k == XK_p) step(1);
+            else if (k == XK_Up || k == XK_ISO_Left_Tab) step(-1);
+            else if (k >= XK_1 && k <= XK_4) { if (const int res = choose((int)(k - XK_1)); res >= 0) return res; }
+            else if (k == XK_Return || k == XK_KP_Enter || k == XK_space) {
+                if (const int res = choose(sel); res >= 0) return res;
+            }
+        }
+    }
+}
+
 std::string connectedKey(const std::vector<Output>& outs) {
     std::string k;
     for (const auto& o : outs) if (o.connected) k += o.name + ";";
@@ -209,13 +371,14 @@ std::string connectedKey(const std::vector<Output>& outs) {
 int main(int argc, char** argv) {
     const std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd == "--selftest") return selftest();
-    if (cmd != "apply" && cmd != "next" && cmd != "watch" && cmd != "plan") {
-        std::fprintf(stderr, "uso: nigor-display apply|next|watch|plan [MODO]|--selftest\n");
+    if (cmd != "apply" && cmd != "next" && cmd != "watch" && cmd != "plan" && cmd != "menu") {
+        std::fprintf(stderr, "uso: nigor-display apply|next|menu|watch|plan [MODO]|--selftest\n");
         return 2;
     }
     Display* d = XOpenDisplay(nullptr);
     if (!d) return 1;
     if (cmd == "apply") return run(plan(savedMode(), outputs(d))) ? 0 : 1;
+    if (cmd == "menu") return menu(d);
     if (cmd == "plan") {
         const auto outs = outputs(d);
         for (const auto& o : outs)

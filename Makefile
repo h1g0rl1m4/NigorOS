@@ -48,8 +48,8 @@ $(OUT)/nigor-toast: src/toast/toast.cpp $(UI)
 $(OUT)/nigor-tray: src/tray/tray.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
 # Modos do segundo ecrã (aplica com o xrandr).
-$(OUT)/nigor-display: src/display/display.cpp src/ui/appearance.h
-	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ -lX11 -lXrandr
+$(OUT)/nigor-display: src/display/display.cpp $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 
 check: all
 	$(OUT)/nigor-wm --selftest | tail -1
