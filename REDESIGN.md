@@ -190,3 +190,38 @@ os pacotes `libxft` e uma fonte sans (hoje resolve para Noto Sans).
 - Não ensaiado: um sistema sem nenhuma fonte instalada (o recuo foi forçado
   pela variável, não pela falta real de fontes).
 - Nada instalado em `/nigor`.
+
+## Fase 3 — barra de tarefas
+
+Só desenho, em `src/bar/taskbar.cpp`. Lógica, auto-ocultar, ícones, rede e som
+ficaram intocados. O ficheiro vivo `/nigor/src/bar/taskbar.cpp` tinha o mesmo
+hash da Fase 0 antes de começar (nenhuma outra sessão o alterou).
+
+- **Paleta**: as duas cópias da carga de cores e as constantes `kBar*`
+  (violeta do `ember.h`, mais `#e88ea6` e `#d16a86`) foram substituídas por uma
+  função `applyPalette()` que lê `tokens()`. Não sobra nenhuma cor fixa no
+  ficheiro (o único hex é um valor de teste do leitor de XPM).
+- **Laca**: fundo `bg`; no topo, 1 px de `outline` e logo abaixo 1 px de
+  `sheen` (a luz que vem de cima).
+- **Emblema**: assenta diretamente na laca, sem a caixa com contorno, e passa a
+  estar centrado na altura da barra.
+- **Botões de janela**: sem caixa em repouso. Sob o cursor ou ativa: superfície
+  `raised` com raio `r1` e fio `sheen` no topo.
+- **A fita**: a janela ativa leva uma faixa de 3 px na base da barra. O corpo é
+  o `accent_color` do utilizador (por omissão `accentFill`) e o fio de cima é
+  `accent`. É o único carmesim na barra.
+- **Tooltip**: contorno `outline`, superfície `raised`, fio `sheen`; cantos
+  retos (a janela não é recortada, os cantos redondos mostravam o fundo).
+
+Não feito nesta fase: o movimento da fita (deslizar 120 ms entre botões). A
+barra não tem temporizador de animação e acrescentá-lo mexe no ciclo de
+eventos; fica como proposta separada.
+
+Capturas: `capturas/barra-{dark,light}-antes-depois.png` (em cima a Fase 2, em
+baixo a Fase 3, ampliado 3x) e `capturas/fase3-{dark,light}-sessao.png`.
+
+Verificação: `make OUT=build check` 0 falhas (barra: 39 checks), sem avisos novos.
+Não ensaiado no Xephyr: tooltip, estado sob o cursor, auto-ocultar, barra no topo.
+
+Instalar (depois de aprovado): `sudo ~/nigor-redesign/tools/instalar.sh bar`
+Reverter: `sudo cp -a /nigor/bin/nigor-bar.pre-redesign /nigor/bin/nigor-bar`

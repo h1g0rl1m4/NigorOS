@@ -1,0 +1,26 @@
+#!/bin/sh
+# Instala em /nigor um componente já aprovado do redesign. Corre com sudo.
+# uso: sudo tools/instalar.sh COMPONENTE   (bar, wm, settings, switcher, desktop, login)
+# O binário atual fica em /nigor/bin/nigor-X.pre-redesign (só na primeira vez).
+# Reverter: sudo cp -a /nigor/bin/nigor-X.pre-redesign /nigor/bin/nigor-X
+# O binário novo só entra em uso no próximo login; nada é reiniciado aqui.
+set -eu
+RAIZ=$(cd "$(dirname "$0")/.." && pwd)
+C=${1:?componente}
+case "$C" in
+    bar) FONTE=src/bar ;;
+    wm|settings|switcher|desktop|login) FONTE=src/$C ;;
+    *) echo "componente desconhecido: $C" >&2; exit 2 ;;
+esac
+NOVO=$RAIZ/build/nigor-$C
+ALVO=/nigor/bin/nigor-$C
+[ -x "$NOVO" ] || { echo "falta $NOVO (corre: make OUT=build)" >&2; exit 1; }
+[ -e "$ALVO.pre-redesign" ] || cp -a "$ALVO" "$ALVO.pre-redesign"
+install -m 755 "$NOVO" "$ALVO"
+# Fontes do componente e o desenho partilhado, para /nigor poder recompilar.
+cp -a "$RAIZ/$FONTE/." "/nigor/$FONTE/"
+cp -a "$RAIZ/src/ui/." /nigor/src/ui/
+install -m 644 "$RAIZ/Makefile" /nigor/Makefile
+install -m 644 "$RAIZ/REDESIGN.md" /nigor/REDESIGN.md
+chown -R root:root "/nigor/$FONTE" /nigor/src/ui /nigor/Makefile /nigor/REDESIGN.md "$ALVO"
+cmp "$NOVO" "$ALVO" && echo "instalado: $ALVO (anterior em $ALVO.pre-redesign)"

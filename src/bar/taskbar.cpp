@@ -81,15 +81,6 @@ bool eventNeedsRedraw(int type, Window eventWindow, Atom atom,
 
 namespace {
 
-// ---- paleta Flow (superfícies que estavam cozidas no ELF antigo) ----
-constexpr const char* kBarBg = ember::background;
-constexpr const char* kBarSurface = ember::surface;
-constexpr const char* kBarSurfaceStrong = ember::raised;
-constexpr const char* kBarBorder = ember::border;
-constexpr const char* kBarText = ember::text;
-constexpr const char* kBarMuted = ember::muted;
-constexpr const char* kBarAccentSoft = "#e88ea6";
-constexpr const char* kFallbackAccent = "#d16a86";
 
 // ---- estado global mínimo ----
 Display* dpy = nullptr;
@@ -97,7 +88,9 @@ Window barWin = 0;
 GC gc = 0;
 int scr = 0;
 int screenW = 0, screenH = 0, barX = 0, barY = 0, rootH = 0, randrBase = -1;
-unsigned long cBg, cSurface, cStrong, cBorder, cText, cMuted, cAccent, cAccentSoft;
+// Cores da barra, todas dos tokens (appearance.h). cRibbon é a fita: o acento
+// escolhido pelo utilizador, com o fio de luz cRibbonHi por cima.
+unsigned long cBg, cRaised, cOutline, cSheen, cText, cMuted, cRibbon, cRibbonHi;
 Atom aType, aTypeDock, aStrut, aStrutPartial, aHidden, aClientList, aActive,
      aWmName, aNetWmName, aUtf8, aSupported, aNetWmIcon, aCells;
 nigor_text::Font font;
@@ -1360,15 +1353,19 @@ void updateTooltip(int index) {
     x += barX;
     if (!tipWin) {
         tipWin = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), (unsigned)x, (unsigned)y,
-                                     (unsigned)w, (unsigned)h, 0, cBorder, cBg);
+                                     (unsigned)w, (unsigned)h, 0, cOutline, cBg);
         XStoreName(dpy, tipWin, "NigorOS Tooltip");
         XSetWindowAttributes attr{};
         attr.override_redirect = True;
         XChangeWindowAttributes(dpy, tipWin, CWOverrideRedirect, &attr);
     }
     XMoveResizeWindow(dpy, tipWin, x, y, (unsigned)w, (unsigned)h);
-    ember::rounded(dpy, tipWin, gc, 0, 0, w, h, 6, cBorder);
-    ember::rounded(dpy, tipWin, gc, 1, 1, w - 2, h - 2, 5, cStrong);
+    XSetForeground(dpy, gc, cOutline);
+    XFillRectangle(dpy, tipWin, gc, 0, 0, w, h);
+    XSetForeground(dpy, gc, cRaised);
+    XFillRectangle(dpy, tipWin, gc, 1, 1, w - 2, h - 2);
+    XSetForeground(dpy, gc, cSheen);
+    XDrawLine(dpy, tipWin, gc, 1, 1, w - 2, 1);
     XSetForeground(dpy, gc, cText);
     nigor_text::draw(dpy, tipWin, gc, font, padX,
                      nigor_text::baseline(padY - 1, h - 2 * padY + 2, font), text);
@@ -1387,19 +1384,20 @@ void drawBar() {
     // fundo
     XSetForeground(dpy, gc, cBg);
     XFillRectangle(dpy, target, gc, 0, 0, screenW, barH);
-    XSetForeground(dpy, gc, cBorder);
+    // Lábio da laca: contorno e, logo abaixo, o fio de luz que vem de cima.
+    XSetForeground(dpy, gc, cOutline);
     XDrawLine(dpy, target, gc, 0, 0, screenW, 0);
+    XSetForeground(dpy, gc, cSheen);
+    XDrawLine(dpy, target, gc, 0, 1, screenW, 1);
 
-    // Identity and launcher: wine foundation, ember highlight, not a flat block.
-    ember::rounded(dpy,target,gc,pad,pad,gBar.startW-2*pad,sh,8,cBorder);
-    ember::rounded(dpy,target,gc,pad+1,pad+1,gBar.startW-2*pad-2,sh-2,7,cSurface);
+    // O emblema assenta diretamente na laca, sem caixa à volta.
     if (gStartLogo.ok()) {
         const int box = std::max(8, sh - 8);
         const Image fitted = fitToBox(gStartLogo, box);
         const int px = pad + 1 + (gBar.startW - 2 * pad - 2 - box) / 2;
-        blitIcon(target, fitted, px, pad + 1, box, pixelToRgb(cSurface));
+        blitIcon(target, fitted, px, pad + 1 + (sh - 2 - box) / 2, box, pixelToRgb(cBg));
     } else {
-        ember::mark(dpy,target,gc,pad+2,barH/2-8,cAccentSoft);
+        ember::mark(dpy,target,gc,pad+2,barH/2-8,cRibbonHi);
         XSetForeground(dpy,gc,cText);
         nigor_text::draw(dpy,target,gc,font,gBar.labelX,nigor_text::baseline(0,barH,font),"NigorOS");
     }
@@ -1475,13 +1473,20 @@ void drawBar() {
         if (x + cw > screenW - rightReserve - gBar.cellGap) break;
         const bool active = (w == act);
         const bool hovered = ((int)index == hoverIndex);
-        const unsigned long fill = (active || hovered) ? cStrong : cSurface;
-        ember::rounded(dpy,target,gc,x,inset,cw,cellCh,6,(active||hovered)?cBorder:cSurface);
-        ember::rounded(dpy,target,gc,x+1,inset+1,cw-2,cellCh-2,5,fill);
+        const unsigned long fill = (active || hovered) ? cRaised : cBg;
+        if (active || hovered) {
+            ember::rounded(dpy,target,gc,x,inset,cw,cellCh,nigor_appearance::r1,fill);
+            XSetForeground(dpy, gc, cSheen);
+            XDrawLine(dpy, target, gc, x + nigor_appearance::r1, inset,
+                      x + cw - nigor_appearance::r1 - 1, inset);
+        }
         if (active) {
-            XSetForeground(dpy, gc, cAccent);
-            XFillRectangle(dpy, target, gc, x + 2, barH - inset - 3,
-                           std::max(1, cw - 4), 2);
+            // A fita: 3 px na base da barra, corpo no acento e fio especular por cima.
+            const int rx0 = x + nigor_appearance::s1, rw = std::max(1, cw - 2 * nigor_appearance::s1);
+            XSetForeground(dpy, gc, cRibbon);
+            XFillRectangle(dpy, target, gc, rx0, barH - 3, rw, 3);
+            XSetForeground(dpy, gc, cRibbonHi);
+            XDrawLine(dpy, target, gc, rx0, barH - 3, rx0 + rw - 1, barH - 3);
         }
         const int ix = x + (cw - iconPx) / 2, iy = inset + (cellCh - iconPx) / 2;
         if (glyph.ok())
@@ -1693,18 +1698,23 @@ nigor_text::Font loadFont() {
     return nigor_text::open(dpy, px);
 }
 
+void applyPalette() {
+    const nigor_appearance::Tokens& t = nigor_appearance::tokens(nigor_appearance::light());
+    const std::string accent = cfg("appearance", "accent_color");
+    cBg = hexColor(t.bg, BlackPixel(dpy, scr));
+    cRaised = hexColor(t.raised, cBg);
+    cOutline = hexColor(t.outline, WhitePixel(dpy, scr));
+    cSheen = hexColor(t.sheen, cOutline);
+    cText = hexColor(t.text, WhitePixel(dpy, scr));
+    cMuted = hexColor(t.textDim, cText);
+    cRibbonHi = hexColor(t.accent, cText);
+    cRibbon = hexColor(accent.empty() ? t.accentFill : accent.c_str(),
+                       hexColor(t.accentFill, cRibbonHi));
+}
+
 void reloadBarConfig() {
     loadConfig();
-    const std::string accent = cfg("appearance", "accent_color");
-    cBg = hexColor(nigor_appearance::light() ? "#F8F4F6" : kBarBg, BlackPixel(dpy, scr));
-    cSurface = hexColor(nigor_appearance::light() ? "#FFFFFF" : kBarSurface, cBg);
-    cStrong = hexColor(nigor_appearance::light() ? "#EADFE5" : kBarSurfaceStrong, cBg);
-    cBorder = hexColor(nigor_appearance::light() ? "#B5A1AC" : kBarBorder, WhitePixel(dpy, scr));
-    cText = hexColor(nigor_appearance::light() ? "#251B20" : kBarText, WhitePixel(dpy, scr));
-    cMuted = hexColor(nigor_appearance::light() ? "#5E4E57" : kBarMuted, cText);
-    cAccentSoft = hexColor(nigor_appearance::light() ? "#8F294C" : kBarAccentSoft, cText);
-    cAccent = hexColor(accent.empty() ? kFallbackAccent : accent.c_str(),
-                       hexColor(kFallbackAccent, cBorder));
+    applyPalette();
     nigor_text::Font nextFont = loadFont();
     if (nextFont) {
         nigor_text::close(dpy, font);
@@ -1963,16 +1973,7 @@ int main(int argc, char** argv) {
     aCells = XInternAtom(dpy, "_NIGOR_BAR_CELLS", False);
     signal(SIGHUP, onConfigHup);
 
-    std::string accent = cfg("appearance", "accent_color");
-    cBg = hexColor(nigor_appearance::light() ? "#F8F4F6" : kBarBg, BlackPixel(dpy, scr));
-    cSurface = hexColor(nigor_appearance::light() ? "#FFFFFF" : kBarSurface, cBg);
-    cStrong = hexColor(nigor_appearance::light() ? "#EADFE5" : kBarSurfaceStrong, cBg);
-    cBorder = hexColor(nigor_appearance::light() ? "#B5A1AC" : kBarBorder, WhitePixel(dpy, scr));
-    cText = hexColor(nigor_appearance::light() ? "#251B20" : kBarText, WhitePixel(dpy, scr));
-    cMuted = hexColor(nigor_appearance::light() ? "#5E4E57" : kBarMuted, cText);
-    cAccentSoft = hexColor(nigor_appearance::light() ? "#8F294C" : kBarAccentSoft, cText);
-    cAccent = hexColor(accent.empty() ? kFallbackAccent : accent.c_str(),
-                       hexColor(kFallbackAccent, cBorder));
+    applyPalette();
 
     if (!loadImageFile(NIGOR_START_LOGO_PATH, gStartLogo) || !gStartLogo.ok()) {
         gStartLogo = Image{};
@@ -1987,7 +1988,7 @@ int main(int argc, char** argv) {
     if (barH < gBar.minHeight) barH = gBar.minHeight;
 
     barWin = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), 0, 0, screenW,
-                                 barH, 0, cBorder, cBg);
+                                 barH, 0, cOutline, cBg);
     XStoreName(dpy, barWin, "NigorOS Bar");
     XSetClassHint(dpy, barWin, new XClassHint{const_cast<char*>("nigor-bar"),
                                               const_cast<char*>("NigorBar")});
