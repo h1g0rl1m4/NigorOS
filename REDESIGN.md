@@ -225,3 +225,36 @@ Não ensaiado no Xephyr: tooltip, estado sob o cursor, auto-ocultar, barra no to
 
 Instalar (depois de aprovado): `sudo ~/nigor-redesign/tools/instalar.sh bar`
 Reverter: `sudo cp -a /nigor/bin/nigor-bar.pre-redesign /nigor/bin/nigor-bar`
+
+## Fase 4 — janelas (WM)
+
+Só desenho, em `src/wm/wm.cpp`: as cores carregadas em `loadWmConfig` /
+`applyWmConfig` e o corpo de `drawFrameTitle`. Foco, eventos, EWMH, geometria
+e redimensionamento ficaram intocados (33 linhas novas, 21 removidas).
+
+- **Paleta**: tokens em vez do violeta do `ember.h` e dos hex soltos
+  (`#d16a86`, `#4a2732`, `#F1D4DD`…). Não sobra nenhuma cor fixa no ficheiro.
+- **Degrau de tom**: a barra de título da janela ativa é `surface`; as
+  inativas recuam para `bg`, com texto e glifos em `textDim`.
+- **A fita**: a janela ativa leva 3 px no topo da barra de título. Corpo na cor
+  `active_border_color` do utilizador (por omissão `accentFill`), fio de cima
+  em `accent`. As inativas levam só o fio `sheen`.
+- **Botões**: só glifos, sem a caixa arredondada atrás de cada um. O fechar
+  leva `accent` na janela ativa.
+- **Separador** entre barra de título e conteúdo: `outline`.
+- As chaves `active_border_color` e `inactive_border_color` continuam a mandar
+  na moldura. A borda inativa cinzento-azulada que ainda se vê nas capturas é o
+  valor por omissão `#596273` de `settings.conf`; muda na fase das Definições.
+
+Capturas: `capturas/janelas-{dark,light}-antes-depois.png` (esquerda antes,
+direita depois) e `capturas/fase4-{dark,light}-sessao.png`.
+
+Verificação: `make OUT=build check` 0 falhas, sem avisos novos.
+Não ensaiado no Xephyr: janelas maximizadas, borda 0, apps com barra própria,
+redimensionar e arrastar com o binário novo (a lógica não mudou, mas não foi
+exercitada à mão).
+
+Instalar (depois de aprovado): `sudo ~/nigor-redesign/tools/instalar.sh wm`
+Reverter: `sudo cp -a /nigor/bin/nigor-wm.pre-redesign /nigor/bin/nigor-wm`
+Se a sessão não arrancar após instalar: Ctrl+Alt+F2, entrar, correr o comando
+de reverter e reiniciar.

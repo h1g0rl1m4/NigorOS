@@ -147,10 +147,11 @@ int gBorderWidth = 2, gTitlebarH = 22;
 int gTitlebarConfigured = 22;
 int bwOf(const Frame& f) { return f.bare ? 0 : gBorderWidth; }
 int tbhOf(const Frame& f) { return f.bare ? 0 : gTitlebarH; }
-std::string gAccent = "#d16a86", gInactive = ember::border, gTitlebarBg = ember::surface;
-std::string gTitleFg = ember::text, gTitleFgDim = ember::muted;
-unsigned long cAccent, cInactive, cTitlebar, cTitleFg, cTitleFgDim;
-unsigned long cButton, cCloseButton, cCloseGlyph;
+// Cores das molduras: tokens (appearance.h). gAccent/gInactive são as bordas
+// que o utilizador pode escolher em window_manager.*_border_color.
+std::string gAccent, gInactive;
+unsigned long cAccent, cInactive, cTitlebar, cTitlebarDim, cTitleFg, cTitleFgDim;
+unsigned long cOutline, cSheen, cRibbonHi;
 int gBarH = 30;
 bool gDebug = false;
 
@@ -181,10 +182,9 @@ void dbg(const char* fmt, ...) {
 std::string cfg(const std::string& section,const std::string& key) { return nigor_appearance::setting(section,key); }
 
 void loadWmConfig() {
-    const bool light=nigor_appearance::light();
-    gTitlebarBg=light ? "#FFFFFF" : ember::surface;
-    gTitleFg=light ? "#251B20" : ember::text;
-    gTitleFgDim=light ? "#5E4E57" : ember::muted;
+    const nigor_appearance::Tokens& t = nigor_appearance::tokens(nigor_appearance::light());
+    gAccent = t.accentFill;
+    gInactive = t.outline;
     std::string v;
     v = cfg("window_manager", "border_width");
     if (!v.empty()) gBorderWidth = atoi(v.c_str());
@@ -233,12 +233,14 @@ void applyWmConfig() {
     loadWmConfig();
     cAccent = hexColor(gAccent.c_str());
     cInactive = hexColor(gInactive.c_str());
-    cTitlebar = hexColor(gTitlebarBg.c_str());
-    cTitleFg = hexColor(gTitleFg.c_str());
-    cTitleFgDim = hexColor(gTitleFgDim.c_str());
-    cButton = hexColor(nigor_appearance::light() ? "#EADFE5" : ember::raised);
-    cCloseButton = hexColor(nigor_appearance::light() ? "#F1D4DD" : "#4a2732");
-    cCloseGlyph = hexColor(nigor_appearance::light() ? "#8F294C" : ember::fire);
+    const nigor_appearance::Tokens& t = nigor_appearance::tokens(nigor_appearance::light());
+    cTitlebar = hexColor(t.surface);
+    cTitlebarDim = hexColor(t.bg);
+    cTitleFg = hexColor(t.text);
+    cTitleFgDim = hexColor(t.textDim);
+    cOutline = hexColor(t.outline);
+    cSheen = hexColor(t.sheen);
+    cRibbonHi = hexColor(t.accent);
     applyWmFont();
     applyTitlebarMetrics();
     for (auto& [c, f] : frames) {
@@ -392,17 +394,28 @@ void drawFrameTitle(const Frame& f) {
     const int textX = iconX + 16 + std::max(8, tm.gap);
     const int rightReserve = bw + tm.pad + 30;
     bool active = f.client == activeClient;
-    // fundo da barra de título
-    XSetForeground(dpy, gc, cTitlebar);
+    // Barra de título: a janela ativa sobe um degrau de tom (surface); as
+    // outras recuam para o fundo (bg).
+    XSetForeground(dpy, gc, active ? cTitlebar : cTitlebarDim);
     XFillRectangle(dpy, f.frame, gc, bw, bw, f.w - 2 * bw, tbh);
+    if (active) {
+        // A fita marca o foco: fio especular em cima, corpo no acento por baixo.
+        XSetForeground(dpy, gc, cAccent);
+        XFillRectangle(dpy, f.frame, gc, bw, bw, f.w - 2 * bw, 3);
+        XSetForeground(dpy, gc, cRibbonHi);
+        XDrawLine(dpy, f.frame, gc, bw, bw, f.w - bw - 1, bw);
+    } else {
+        XSetForeground(dpy, gc, cSheen);
+        XDrawLine(dpy, f.frame, gc, bw, bw, f.w - bw - 1, bw);
+    }
     // moldura completa (accent se ativa)
     XSetForeground(dpy, gc, active ? cAccent : cInactive);
     XDrawRectangle(dpy, f.frame, gc, 0, 0, f.w - 1, f.h - 1);
     if (bw > 0)
         XDrawRectangle(dpy, f.frame, gc, bw - 1, bw - 1, f.w - 2 * bw + 1,
                        f.h - 2 * bw + 1);
-    ember::icon(dpy,f.frame,gc,6,iconX,bw+std::max(1,(tbh-16)/2),active?cAccent:cTitleFgDim);
-    XSetForeground(dpy,gc,cInactive);
+    ember::icon(dpy,f.frame,gc,6,iconX,bw+std::max(1,(tbh-16)/2),active?cRibbonHi:cTitleFgDim);
+    XSetForeground(dpy,gc,cOutline);
     XDrawLine(dpy,f.frame,gc,bw,bw+tbh-1,f.w-bw-1,bw+tbh-1);
     // título
     std::string t = clientTitle(f.client);
@@ -415,9 +428,8 @@ void drawFrameTitle(const Frame& f) {
     for (int i = 0; i < 3; ++i) {
         int cx = buttonStart + i * TITLE_BUTTON_WIDTH + TITLE_BUTTON_WIDTH / 2;
         int cy = bw + tbh / 2;
-        ember::rounded(dpy,f.frame,gc,cx-9,cy-8,18,16,4,
-                       i==2?cCloseButton:cButton);
-        XSetForeground(dpy, gc, i == 2 ? cCloseGlyph : cTitleFg);
+        // Só glifos, sem caixa: fechar leva o acento na janela ativa.
+        XSetForeground(dpy, gc, !active ? cTitleFgDim : i == 2 ? cRibbonHi : cTitleFg);
         if (i == 0) XDrawLine(dpy, f.frame, gc, cx - 4, cy + 3, cx + 4, cy + 3);
         else if (i == 1) XDrawRectangle(dpy, f.frame, gc, cx - 4, cy - 4, 8, 8);
         else {
