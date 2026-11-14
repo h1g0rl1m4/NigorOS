@@ -80,3 +80,22 @@ seu leitor para o resto.
 ## Reversão
 
 Nada foi instalado ainda. Repor tudo: `sudo cp -a /nigor.backup-20261114-fase0/. /nigor/`.
+
+## Capturas "antes" (Xephyr :2, 1280x800)
+
+`tools/ensaio.sh antes` → `capturas/antes-{dark,light}-{sessao,definicoes}.png`.
+O ensaio usa uma configuração isolada (`XDG_CONFIG_HOME` temporário,
+`NIGOR_LOCAL` = cópia de trabalho); não toca na sessão viva.
+
+O que as capturas mostram além do inventário:
+
+- Fundo do ensaio em azul-ardósia `#171923`: é a cor de recurso de
+  `settings.conf` (o wallpaper é posto por `nigor-wallpaper`, que o ensaio não
+  corre). Quem arrancar sem wallpaper vê azul.
+- Borda da janela inativa em cinzento-azulado (`#596273`).
+- Definições no tema claro: fundo e controlos cinzento-azulados, sem tom vinho.
+- Voz: as Definições estão em português do Brasil e sem acentos ("Definicoes",
+  "Personalizacao", "Seu espaco, seu jeito", "Alteracoes salvas"). A identidade
+  pede português de Portugal; corrige-se na fase das Definições, junto com o Xft.
+- Login e painéis de som/rede: capturas ficam para as respetivas fases (o login
+  agarra o teclado e precisa de um ensaio próprio).
