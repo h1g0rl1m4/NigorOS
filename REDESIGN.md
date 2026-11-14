@@ -99,3 +99,55 @@ O que as capturas mostram além do inventário:
   pede português de Portugal; corrige-se na fase das Definições, junto com o Xft.
 - Login e painéis de som/rede: capturas ficam para as respetivas fases (o login
   agarra o teclado e precisa de um ensaio próprio).
+
+## Fase 1 — sistema de tokens (sem mudança visual)
+
+`src/ui/appearance.h` passa a ser a fonte de verdade:
+
+| Token | Escuro | Claro | Uso |
+|---|---|---|---|
+| `bg` | `#141014` | `#F8F4F6` | fundo |
+| `surface` | `#24171D` | `#FFFFFF` | painel, menu, barra de título |
+| `raised` | `#39232E` | `#EADFE5` | elevado / sob o cursor |
+| `sunken` | `#100C10` | `#EDE4E9` | carris, campos |
+| `outline` | `#3A2833` | `#B5A1AC` | contornos, separadores |
+| `text` | `#F5F0F2` | `#251B20` | texto |
+| `textDim` | `#A99AA1` | `#5E4E57` | texto secundário |
+| `accentFill` | `#9B284D` | `#E6BDCC` | preenchimento de estado ativo |
+| `accent` | `#C64A70` | `#8F294C` | a fita: foco, seleção, glifos |
+| `error` | `#E4737C` | `#A51D35` | erro |
+| `warn` | `#E0A96A` | `#805500` | aviso |
+| `sheen` | `#4A3340` | `#FFFFFF` | fio de luz no topo (novo) |
+
+Raio `r0 r1 r2` = 0 / 4 / 8. Espaçamento `s1…s5` = 4 / 8 / 12 / 16 / 24.
+
+`panel()` mantém a assinatura e a ordem dos 11 valores (contrato com os painéis
+de som e rede) mas é agora gerado a partir de `tokens()`. Os valores são os
+mesmos de antes, por isso nada muda no ecrã.
+
+### Contraste medido (WCAG 2.x), `nigor-settings --selftest`
+
+| Par | Escuro: bg / surface / raised / sunken | Claro: bg / surface / raised / sunken |
+|---|---|---|
+| texto | 16.72 / 15.33 / 12.81 / 17.22 | 15.33 / 16.72 / 12.88 / 13.43 |
+| texto secundário | 7.02 / 6.44 / 5.38 / 7.23 | 7.13 / 7.77 / 5.99 / 6.24 |
+| texto sobre `accentFill` | 6.64 | 9.96 |
+| erro (bg / surface / raised) | 6.32 / 5.79 / 4.84 | 6.81 / 7.43 / 5.73 |
+| aviso (bg / surface / raised) | 9.02 / 8.27 / 6.91 | 5.99 / 6.53 / 5.03 |
+| fita `accent` (bg / surface / raised) | 4.14 / 3.80 / 3.17 | 7.44 / 8.11 / 6.25 |
+
+Todo o texto fica ≥ 4.5:1. **Exceção consciente:** o `accent` escuro `#C64A70`
+não chega a 4.5:1, por isso é regra do sistema que ele só se usa como elemento
+gráfico (fita, foco, glifo; mínimo 3:1), nunca como cor de texto corrido. O
+valor não se pode mudar porque os painéis de som e rede o têm fixo. O self-test
+falha se algum par descer abaixo do mínimo.
+
+### Verificação da fase
+
+- `make OUT=build check`: 0 falhas em todos; sem avisos novos.
+- wm, desktop, login, switcher e wobbly: binários byte-idênticos aos instalados.
+- Capturas no Xephyr iguais às da Fase 0, exceto o texto de CPU/RAM/relógio da barra.
+- Apagados: `src/ui/fluent.h`, `src/mixer/mixer.cpp`, `src/network/network.cpp`
+  (código morto; não há mais nenhum `#4cc2ff` na árvore).
+- Nada instalado em `/nigor`. Os componentes ainda não leem `tokens()`: isso
+  acontece na fase de cada um.

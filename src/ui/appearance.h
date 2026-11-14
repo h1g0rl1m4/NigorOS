@@ -56,10 +56,54 @@ inline void notify(Display* display) {
 inline bool changed(Display* display,const XEvent& event) {
     return event.type==PropertyNotify && event.xproperty.window==DefaultRootWindow(display) && event.xproperty.atom==atom(display);
 }
+// ---- Tokens de desenho: a única fonte de cores, raios e espaçamentos ----
+// "Seda sobre laca": laca mate preto-ameixa, uma luz de cima (sheen), e o
+// carmesim como fita que marca estado. Ver REDESIGN.md.
+struct Tokens {
+    const char* bg;          // fundo (barra, área de trabalho sem imagem)
+    const char* surface;     // superfície (painel, menu, barra de título)
+    const char* raised;      // superfície elevada / sob o cursor
+    const char* sunken;      // rebaixado (carris, campos)
+    const char* outline;     // contorno e separadores
+    const char* text;
+    const char* textDim;     // texto secundário
+    const char* accentFill;  // preenchimento de estado ativo (texto por cima = text)
+    const char* accent;      // a fita: foco, seleção, glifos (não é cor de texto corrido)
+    const char* error;
+    const char* warn;
+    const char* sheen;       // fio de luz no topo das superfícies elevadas
+};
+inline const Tokens& tokens(bool isLight) {
+    static const Tokens dark={"#141014","#24171D","#39232E","#100C10","#3A2833","#F5F0F2","#A99AA1",
+                              "#9B284D","#C64A70","#E4737C","#E0A96A","#4A3340"};
+    // No claro, o estado ativo é um rosa-pálido para o texto escuro continuar legível.
+    static const Tokens day={"#F8F4F6","#FFFFFF","#EADFE5","#EDE4E9","#B5A1AC","#251B20","#5E4E57",
+                             "#E6BDCC","#8F294C","#A51D35","#805500","#FFFFFF"};
+    return isLight?day:dark;
+}
+// Escalas partilhadas (px). Raio: reto / controlos / painéis e menus.
+constexpr int r0=0, r1=4, r2=8;
+constexpr int s1=4, s2=8, s3=12, s4=16, s5=24;
+// Contraste WCAG 2.x entre duas cores "#RRGGBB" (1..21).
+inline double luminance(const char* hex) {
+    double sum=0; const double weight[3]={0.2126,0.7152,0.0722};
+    for(int i=0;i<3;++i) {
+        const double c=std::strtol(std::string(hex+1+2*i,2).c_str(),nullptr,16)/255.0;
+        sum+=weight[i]*(c<=0.03928 ? c/12.92 : __builtin_pow((c+0.055)/1.055,2.4));
+    }
+    return sum;
+}
+inline double contrast(const char* a,const char* b) {
+    const double x=luminance(a),y=luminance(b);
+    return ((x>y?x:y)+0.05)/((x>y?y:x)+0.05);
+}
+// Ordem histórica dos painéis de som e rede (não recompiláveis): não alterar.
 inline const std::array<const char*,11>& panel(bool isLight) {
-    static const std::array<const char*,11> dark={"#141014","#24171D","#9B284D","#C64A70","#F5F0F2","#A99AA1","#39232E","#100C10","#3A2833","#E4737C","#E0A96A"};
-    // Active surfaces use a pale rose so the common dark foreground stays legible.
-    static const std::array<const char*,11> day={"#F8F4F6","#FFFFFF","#E6BDCC","#8F294C","#251B20","#5E4E57","#EADFE5","#EDE4E9","#B5A1AC","#A51D35","#805500"};
+    static const auto make=[](const Tokens& t) {
+        return std::array<const char*,11>{t.bg,t.surface,t.accentFill,t.accent,t.text,t.textDim,
+                                          t.raised,t.sunken,t.outline,t.error,t.warn};
+    };
+    static const std::array<const char*,11> dark=make(tokens(false)),day=make(tokens(true));
     return isLight?day:dark;
 }
 }

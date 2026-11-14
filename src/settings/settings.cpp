@@ -680,6 +680,31 @@ static int selftest() {
     setenv("NIGOR_USER_CONF", tmpl, 1);
     check(rowAt(W, 100) == -1 && rowAt(500, H) == -1,
           "cliques fora da janela nao editam configuracao");
+    // Tokens: a ordem de panel() é contrato com os painéis de som e rede, e o
+    // texto tem de ter contraste >= 4.5:1 (a fita/acento, que é gráfico, >= 3:1).
+    for (bool light : {false, true}) {
+        const auto& t = nigor_appearance::tokens(light);
+        const auto& p = nigor_appearance::panel(light);
+        check(p[0] == t.bg && p[3] == t.accent && p[4] == t.text && p[10] == t.warn,
+              "panel() segue os tokens na ordem historica");
+        auto pair = [&](const char* name, const char* fg, const char* bg, double floor) {
+            const double ratio = nigor_appearance::contrast(fg, bg);
+            printf("%s contraste %s %s: %.2f (min %.1f)\n", ratio >= floor ? "PASS" : "FAIL",
+                   light ? "claro" : "escuro", name, ratio, floor);
+            if (ratio < floor) ++failures;
+        };
+        for (const char* bg : {t.bg, t.surface, t.raised, t.sunken}) {
+            pair("texto", t.text, bg, 4.5);
+            pair("texto secundario", t.textDim, bg, 4.5);
+        }
+        pair("texto sobre ativo", t.text, t.accentFill, 4.5);
+        for (const char* bg : {t.bg, t.surface, t.raised}) {
+            pair("erro", t.error, bg, 4.5);
+            pair("aviso", t.warn, bg, 4.5);
+            pair("fita", t.accent, bg, 3.0);
+        }
+    }
+    check(nigor_appearance::contrast("#000000", "#FFFFFF") > 20.9, "contraste preto/branco = 21");
     printf("settings selftest: %d falhas\n", failures);
     return failures ? 1 : 0;
 }
