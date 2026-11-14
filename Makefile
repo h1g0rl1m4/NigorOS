@@ -22,8 +22,8 @@ $(OUT)/nigor-wm: src/wm/wm.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 $(OUT)/nigor-desktop: src/desktop/desktop.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
-$(OUT)/nigor-login: src/login/main.cpp
-	$(CXX) $(CXXFLAGS) $< -o $@ -lX11 -lpam
+$(OUT)/nigor-login: src/login/main.cpp src/ui/appearance.h
+	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ -lX11 -lpam
 $(OUT)/nigor-switcher: src/switcher/switcher.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXrender $(XFT_L)
 $(OUT)/nigor-settings: src/settings/settings.cpp $(UI)

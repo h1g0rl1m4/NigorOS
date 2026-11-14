@@ -1,5 +1,6 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/cursorfont.h>
 #include <X11/keysym.h>
 #include <security/pam_appl.h>
 
@@ -16,6 +17,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "appearance.h"
+
 namespace {
 constexpr int kWindowWidth = 440;
 constexpr int kWindowHeight = 340;
@@ -30,21 +33,21 @@ constexpr std::size_t kPasswordSize = 128;
 #endif
 constexpr const char* kSessionStartPath = NIGOR_SESSION_START_PATH;
 
-// NigorOS design system — "Flow" (Ember). Superfícies em camadas azul-slate,
-// fio de acento brasa-rosada, tipografia própria. Ver docs/flow/DESIGN.md.
-// Nota: o greeter corre antes da sessão (como root) e por isso usa a paleta
-// FIXA do sistema abaixo, espelhando os padrões de etc/nigor/settings.conf;
-// não lê o settings.conf do utilizador. Não existe variante clara.
-constexpr const char* kBackground = "#0f131a";
-constexpr const char* kSurface = "#161b25";
-constexpr const char* kFieldFill = "#1f2632";
-constexpr const char* kBorder = "#2a3341";
-constexpr const char* kAccent = "#d16a86";
-constexpr const char* kAccentBright = "#e88ea6";
-constexpr const char* kText = "#eaf0f7";
-constexpr const char* kTextMuted = "#9aa7b8";
-constexpr const char* kTextFaint = "#7b8798";
-constexpr const char* kDanger = "#e0798a";
+// Paleta: os tokens escuros do sistema (src/ui/appearance.h, "Seda sobre laca").
+// O greeter corre antes da sessão, como root: usa só as constantes de tokens(),
+// nunca lê o settings.conf de ninguém, não tem variante clara e mantém as
+// fontes bitmap do X (nada de Xft/fontconfig num processo root).
+const nigor_appearance::Tokens& kTokens = nigor_appearance::tokens(false);
+const char* const kBackground = kTokens.bg;
+const char* const kSurface = kTokens.surface;
+const char* const kFieldFill = kTokens.sunken;
+const char* const kBorder = kTokens.outline;
+const char* const kAccent = kTokens.accentFill;     // corpo da fita
+const char* const kAccentBright = kTokens.accent;   // fio da fita e foco
+const char* const kSheen = kTokens.sheen;
+const char* const kText = kTokens.text;
+const char* const kTextMuted = kTokens.textDim;
+const char* const kDanger = kTokens.error;
 
 Display* display = nullptr;
 Window root = 0;
@@ -114,8 +117,13 @@ void drawLogin() {
     XFillRectangle(display, window, gc, 28, 24, 384, 296);
     XSetForeground(display, gc, color(kBorder));
     XDrawRectangle(display, window, gc, 28, 24, 383, 295);
+    // A fita no topo do cartão: corpo no acento, fio especular por cima.
     XSetForeground(display, gc, color(kAccent));
-    XFillRectangle(display, window, gc, 28, 24, 384, 4);
+    XFillRectangle(display, window, gc, 28, 24, 384, 3);
+    XSetForeground(display, gc, color(kAccentBright));
+    XDrawLine(display, window, gc, 28, 24, 411, 24);
+    XSetForeground(display, gc, color(kSheen));
+    XDrawLine(display, window, gc, 29, 27, 410, 27);
 
     drawCentered(74, "NigorOS", color(kText), fontTitle);
     drawCentered(96, "Nova Igor Operating System", color(kTextMuted),
@@ -134,7 +142,7 @@ void drawLogin() {
     }
     drawCentered(298, "Tab alterna campos  |  Enter confirma",
                  color(kTextMuted), fontBody);
-    drawCentered(316, "Esc limpa os campos", color(kTextFaint), fontBody);
+    drawCentered(316, "Esc limpa os campos", color(kTextMuted), fontBody);
     XFlush(display);
 }
 
@@ -462,6 +470,8 @@ int main() {
 
     XSetWindowBackground(display, root, color(kBackground));
     XClearWindow(display, root);
+    // Seta em vez do "X" que o servidor X mostra por omissão sobre o fundo.
+    XDefineCursor(display, root, XCreateFontCursor(display, XC_left_ptr));
     window = XCreateSimpleWindow(display, root,
         (screenWidth - kWindowWidth) / 2,
         (screenHeight - kWindowHeight) / 2,

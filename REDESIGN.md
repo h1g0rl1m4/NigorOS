@@ -349,3 +349,35 @@ Instalar: `sudo ~/nigor-redesign/tools/instalar.sh switcher` e
 Reverter: `sudo cp -a /nigor/bin/nigor-switcher.pre-redesign /nigor/bin/nigor-switcher`
 e `sudo cp -a /nigor/bin/nigor-desktop.pre-redesign /nigor/bin/nigor-desktop`
 (o switcher foi criado nesta sessão; o `.pre-redesign` dele é a versão de 13 de novembro).
+
+## Fase 7 — login
+
+`src/login/main.cpp`: só as constantes de cor, a faixa no topo do cartão e o
+cursor. Nenhuma linha de PAM, de arranque da sessão, de Xauthority ou de
+tratamento da palavra-passe foi alterada (`git diff` da fase: 0 linhas com
+pam/setuid/exec/fork/password/xauth).
+
+- **Paleta**: o azul-ardósia "Flow" (`#0f131a` `#161b25` `#1f2632` `#2a3341`
+  `#7b8798` `#9aa7b8` `#eaf0f7`) deu lugar aos tokens escuros, lidos de
+  `appearance.h` (constantes; o greeter continua a não ler configuração de
+  ninguém). Campos em `sunken`, contornos em `outline`, erro em `error`.
+- **A fita** no topo do cartão: corpo `accentFill`, fio `accent`, e o fio
+  `sheen` por baixo. O campo ativo tem contorno duplo em `accent` (foco visível).
+- **Cursor**: seta (`left_ptr`) sobre o fundo, em vez do "X" do servidor.
+- **Fontes**: ficam bitmap de propósito. O greeter corre como root antes da
+  sessão; não se lhe acrescenta Xft/fontconfig. O binário continua a depender
+  só de libX11 e libpam.
+- Não tem tema claro (já não tinha).
+
+Captura: `capturas/login-antes-depois.png` (desenhado no Xephyr com
+`tools/euid0.c`, um shim só de ensaio que faz o processo passar a verificação
+de root para desenhar; não dá privilégio e nunca é instalado).
+
+Verificação: compila sem avisos; `make OUT=build check` 0 falhas.
+**Não ensaiado:** autenticação e arranque de sessão com o binário novo. Isso
+exige root; no Xephyr só foi verificado o desenho, sem escrever nos campos.
+
+Instalar (só depois de confirmar que Ctrl+Alt+F2 dá um terminal de texto):
+`sudo ~/nigor-redesign/tools/instalar.sh login`
+Reverter, a partir do TTY se o ecrã de login falhar:
+`sudo cp -a /nigor/bin/nigor-login.pre-redesign /nigor/bin/nigor-login` e reiniciar.
