@@ -29,13 +29,14 @@
 
 namespace {
 
-// ---- paleta (colorList do original + Flow) ----
+// ---- cores oferecidas ao utilizador no seletor (valores de configuração, não
+// cores da interface): a família da marca, do preto-ameixa ao rosa-pálido.
 const char* kPalette[] = {
-    "#0e1016", "#12141c", "#171923", "#18202c", "#1f2632", "#292e3b",
-    "#344054", "#353b4b", "#4b5363", "#667085", "#9aa3b2", "#b8c0cc",
-    "#c7cedb", "#d8dee8", "#e6eaf0", "#eef2f7", "#f5f6f8", "#fafbfc",
-    "#ffffff", "#722f37", "#8f3d4a", "#9b4652", "#d16a86", "#e88ea6",
-    "#0a7a24", "#66bb6a", "#c62828", "#ef5350", "#8b0000", "#e0798a",
+    "#100C10", "#141014", "#24171D", "#39232E", "#3A2833", "#4A3340",
+    "#5E4E57", "#A99AA1", "#B5A1AC", "#EADFE5", "#F8F4F6", "#FFFFFF",
+    "#4A1F25", "#722f37", "#8F294C", "#9B284D", "#C64A70", "#E6BDCC",
+    "#d16a86", "#e88ea6", "#eea0ad", "#E4737C", "#A51D35", "#8b0000",
+    "#E0A96A", "#805500", "#251B20", "#F5F0F2", "#000000", "#e0798a",
 };
 constexpr int nPalette = sizeof kPalette / sizeof kPalette[0];
 
@@ -187,49 +188,49 @@ std::vector<Page> pages;
 void buildPages() {
     pages.clear();
     {
-        Page p{"Personalizacao", "Tema, cores e fonte", {}};
+        Page p{"Personalização", "Tema, cores e letra", {}};
         p.rows.push_back({"Claro ou escuro", "tema", "appearance", "theme",
                           "", {"dark", "light"}, 0, 0, 1, CHOICE});
         p.rows.push_back({"Cor de destaque", "", "appearance", "accent_color",
                           "", {}, 0, 0, 1, COLOR});
-        p.rows.push_back({"Tamanho da fonte", "em pontos", "appearance",
+        p.rows.push_back({"Tamanho da letra", "em píxeis", "appearance",
                           "font_size", "", {}, 10, 16, 2, STEPPER});
         pages.push_back(p);
     }
     {
-        Page p{"Area de trabalho", "Icones, grelha e wallpaper", {}};
-        p.rows.push_back({"Mostrar icones", "", "desktop", "show_icons", "",
+        Page p{"Área de trabalho", "Ícones, grelha e imagem de fundo", {}};
+        p.rows.push_back({"Mostrar ícones", "", "desktop", "show_icons", "",
                           {}, 0, 0, 1, TOGGLE});
         p.rows.push_back({"Mostrar grelha", "", "desktop", "show_grid", "",
                           {}, 0, 0, 1, TOGGLE});
-        p.rows.push_back({"Icones", "px", "desktop", "icon_size", "", {}, 32,
+        p.rows.push_back({"Tamanho dos ícones", "em píxeis", "desktop", "icon_size", "", {}, 32,
                           96, 8, STEPPER});
         p.rows.push_back({"Cor das etiquetas", "", "desktop", "label_color",
                           "", {}, 0, 0, 1, COLOR});
         p.rows.push_back({"Imagem de fundo", "", "wallpaper", "path", "",
                           {}, 0, 0, 1, ACTION});
-        p.rows.push_back({"Ajuste da imagem", "como a imagem preenche o ecra",
+        p.rows.push_back({"Ajuste da imagem", "como a imagem preenche o ecrã",
                           "wallpaper", "mode", "",
                           {"fill", "center", "tile", "max", "scale"}, 0, 0,
                           1, CHOICE});
-        p.rows.push_back({"Cor de fallback", "", "wallpaper", "fallback_color",
+        p.rows.push_back({"Cor de fundo sem imagem", "", "wallpaper", "fallback_color",
                           "", {}, 0, 0, 1, COLOR});
         pages.push_back(p);
     }
     {
-        Page p{"Barra de tarefas", "Posicao e conteudo", {}};
-        p.rows.push_back({"Posicao da barra", "onde a barra fica no ecra",
+        Page p{"Barra de tarefas", "Posição e conteúdo", {}};
+        p.rows.push_back({"Posição da barra", "onde a barra fica no ecrã",
                           "taskbar", "position", "", {"bottom", "top"}, 0, 0,
                           1, CHOICE});
-        p.rows.push_back({"Altura da barra", "em pixels", "taskbar", "height",
+        p.rows.push_back({"Altura da barra", "em píxeis", "taskbar", "height",
                           "", {}, 22, 56, 2, STEPPER});
-        p.rows.push_back({"Mostrar relogio", "hora no canto da barra",
+        p.rows.push_back({"Mostrar relógio", "hora no canto da barra",
                           "taskbar", "show_clock", "", {}, 0, 0, 1, TOGGLE});
         p.rows.push_back({"Mostrar segundos", "", "taskbar", "show_seconds",
                           "", {}, 0, 0, 1, TOGGLE});
         p.rows.push_back({"Percentagem atual do processador", "", "taskbar",
                           "show_cpu", "", {}, 0, 0, 1, TOGGLE});
-        p.rows.push_back({"Memoria usada/total", "", "taskbar", "show_ram",
+        p.rows.push_back({"Memória usada", "", "taskbar", "show_ram",
                           "", {}, 0, 0, 1, TOGGLE});
         p.rows.push_back({"Mostrar nome do dispositivo", "", "taskbar",
                           "show_hostname", "", {}, 0, 0, 1, TOGGLE});
@@ -238,11 +239,11 @@ void buildPages() {
         pages.push_back(p);
     }
     {
-        Page p{"Janelas", "Molduras e barra de titulo", {}};
-        p.rows.push_back({"Altura da barra de titulo", "18-36 px",
+        Page p{"Janelas", "Molduras e barra de título", {}};
+        p.rows.push_back({"Altura da barra de título", "18 a 36 píxeis",
                           "window_manager", "titlebar_height", "", {}, 18, 36,
                           2, STEPPER});
-        p.rows.push_back({"Espessura da moldura", "px", "window_manager",
+        p.rows.push_back({"Espessura da moldura", "em píxeis", "window_manager",
                           "border_width", "", {}, 0, 6, 1, STEPPER});
         p.rows.push_back({"Cor da moldura ativa", "", "window_manager",
                           "active_border_color", "", {}, 0, 0, 1, COLOR});
@@ -253,12 +254,12 @@ void buildPages() {
         pages.push_back(p);
     }
     {
-        Page p{"Sistema", "Informacao da sessao", {}};
+        Page p{"Sistema", "Informação da sessão", {}};
         char host[128] = "?";
         gethostname(host, sizeof host);
         p.rows.push_back({"Nome do dispositivo", host, "", "", "", {}, 0, 0,
                           1, INFO});
-        p.rows.push_back({"Pagina inicial", "home do browser", "desktop",
+        p.rows.push_back({"Página inicial", "do navegador", "desktop",
                           "homepage", "", {}, 0, 0, 1, INFO});
         pages.push_back(p);
     }
@@ -269,7 +270,10 @@ Display* dpy = nullptr;
 Window win = 0;
 GC gc = 0;
 int scr = 0;
+// Tokens (appearance.h). cAccent é a cor de destaque escolhida pelo utilizador
+// (corpo da fita e toggle ligado); cRibbonHi é o fio de luz da fita.
 unsigned long cBg, cSurface, cStrong, cBorder, cText, cMuted, cAccent;
+unsigned long cRibbonHi, cError, cKnob;
 nigor_text::Font font, titleFont;
 int W = 820;
 int H = 520, scrollRows = 0;
@@ -324,52 +328,59 @@ void drawAll() {
             XFillRectangle(dpy, buf, gc, 0, ny - 18, NAVW, ROWH);
             XSetForeground(dpy, gc, cAccent);
             XFillRectangle(dpy, buf, gc, 0, ny - 18, 3, ROWH);
+            XSetForeground(dpy, gc, cRibbonHi);
+            XDrawLine(dpy, buf, gc, 2, ny - 18, 2, ny - 18 + ROWH - 1);
         }
         ember::icon(dpy,buf,gc,navIcons[i],14,ny-12,
-                    (int)i == curPage ? cAccent : cMuted);
+                    (int)i == curPage ? cRibbonHi : cMuted);
         drawStr(buf, 40, ny, pages[i].name,
                 (int)i == curPage ? cText : cMuted);
         ny += ROWH;
     }
-    ember::mark(dpy,buf,gc,18,H-65,cAccent);
+    ember::mark(dpy,buf,gc,18,H-65,cRibbonHi);
     drawStr(buf,42,H-51,"NigorOS",cText);
     drawStr(buf,18,H-27,"Vinho. Brasa. Flow.",cMuted);
     // header página
     Page& pg = pages[curPage];
     drawStr(buf, NAVW + 24, 34, pg.name, cText, titleFont);
     drawStr(buf, NAVW + 24, 54, pg.sub, cMuted);
-    if(W>=760) { ember::rounded(dpy,buf,gc,W-166,20,142,28,8,cStrong);
-        drawStr(buf,W-154,39,"Seu espaco, seu jeito",cMuted); }
+    if(W>=760) {
+        const std::string motto = "O teu espaço, à tua maneira";
+        drawStr(buf,W-24-nigor_text::width(dpy,font,motto),39,motto,cMuted);
+    }
     XSetForeground(dpy,gc,cAccent);
     XFillRectangle(dpy,buf,gc,NAVW+24,65,32,3);
+    XSetForeground(dpy,gc,cRibbonHi);
+    XDrawLine(dpy,buf,gc,NAVW+24,65,NAVW+24+31,65);
     rowHits.clear();
     int y = 84 - scrollRows * (ROWH + 8);
     for (size_t ri = 0; ri < pg.rows.size(); ri++) {
         Row& r = pg.rows[ri];
         if(y < 76 || y+42 > H-48) { y += ROWH+8;continue; }
-        ember::rounded(dpy,buf,gc,NAVW+20,y,W-NAVW-40,42,8,cSurface);
-        drawStr(buf, NAVW + 32, y + 17, r.label, cText);
-        if (!r.hint.empty()) drawStr(buf, NAVW + 32, y + 33, r.hint, cMuted);
+        XSetForeground(dpy,gc,cBorder);
+        XDrawLine(dpy,buf,gc,NAVW+24,y+44,W-24,y+44);
+        drawStr(buf, NAVW + 24, y + 17, r.label, cText);
+        if (!r.hint.empty()) drawStr(buf, NAVW + 24, y + 33, r.hint, cMuted);
         std::string val = valueLabel(r);
         int cx = W - 200;
         switch (r.type) {
             case TOGGLE: {
                 bool on = get(r.sec, r.key) == "true";
                 ember::rounded(dpy,buf,gc,cx,y+8,44,22,11,on?cAccent:cBorder);
-                ember::rounded(dpy,buf,gc,on?cx+24:cx+3,y+11,17,16,8,cText);
-                drawStr(buf,cx+58,y+24,on?"Ativo":"Desativado",cMuted);
+                ember::rounded(dpy,buf,gc,on?cx+24:cx+3,y+11,17,16,8,on?cKnob:cMuted);
+                drawStr(buf,cx+58,y+24,on?"Ligado":"Desligado",on?cText:cMuted);
                 break;
             }
             case STEPPER:
-                ember::rounded(dpy,buf,gc,cx,y+6,108,28,6,cBorder);
-                ember::rounded(dpy,buf,gc,cx+1,y+7,106,26,5,cStrong);
+                ember::rounded(dpy,buf,gc,cx,y+6,108,28,nigor_appearance::r1,cBorder);
+                ember::rounded(dpy,buf,gc,cx+1,y+7,106,26,nigor_appearance::r1-1,cStrong);
                 drawStr(buf, cx + 8, y + 23, "- ", cMuted);
                 drawStr(buf, cx + 32, y + 24, val, cText);
                 drawStr(buf, cx + 80, y + 24, " +", cText);
                 break;
             case CHOICE:
-                ember::rounded(dpy,buf,gc,cx,y+6,150,28,6,cBorder);
-                ember::rounded(dpy,buf,gc,cx+1,y+7,148,26,5,cStrong);
+                ember::rounded(dpy,buf,gc,cx,y+6,150,28,nigor_appearance::r1,cBorder);
+                ember::rounded(dpy,buf,gc,cx+1,y+7,148,26,nigor_appearance::r1-1,cStrong);
                 drawStr(buf, cx + 8, y + 23, val + " >", cText);
                 break;
             case COLOR: {
@@ -382,7 +393,8 @@ void drawAll() {
                 break;
             }
             case ACTION:
-                ember::rounded(dpy,buf,gc,cx,y+6,150,28,7,cStrong);
+                ember::rounded(dpy,buf,gc,cx,y+6,150,28,nigor_appearance::r1,cBorder);
+                ember::rounded(dpy,buf,gc,cx+1,y+7,148,26,nigor_appearance::r1-1,cStrong);
                 drawStr(buf, cx + 12, y + 24, "Escolher imagem", cText);
                 break;
             case INFO:
@@ -416,28 +428,37 @@ void drawAll() {
     long now = time(nullptr);
     if (now < toastErrorUntil)
         drawStr(buf, NAVW + 20, H - 20,
-                toastApplyError ? "Salvo; aplicacao falhou" :
-                                  "Falha ao salvar; alteracao revertida",
-                cAccent);
+                toastApplyError ? "Guardado, mas não foi possível aplicar" :
+                                  "Não foi possível guardar; alteração desfeita",
+                cError);
     else if (now < toastUntil)
-        drawStr(buf, NAVW + 24, H - 20, "Salvo e aplicado", cAccent);
+        drawStr(buf, NAVW + 24, H - 20, "Guardado e aplicado", cText);
     else
         drawStr(buf,NAVW+24,H-20,(int)pg.rows.size()*(ROWH+8)>H-132 ?
-            "Roda do rato: mais opcoes" : "Alteracoes salvas automaticamente",cMuted);
+            "Roda do rato: mais opções" : "As alterações são guardadas automaticamente",cMuted);
     XCopyArea(dpy, buf, win, gc, 0, 0, W, H, 0, 0);
     XFreePixmap(dpy, buf);
     XFlush(dpy);
 }
 
+void loadPalette(bool light) {
+    const nigor_appearance::Tokens& t = nigor_appearance::tokens(light);
+    cBg = hexColor(t.bg, WhitePixel(dpy, scr));
+    cSurface = hexColor(t.surface, cBg);
+    cStrong = hexColor(t.raised, cBg);
+    cBorder = hexColor(t.outline, cBg);
+    cText = hexColor(t.text, BlackPixel(dpy, scr));
+    cMuted = hexColor(t.textDim, cText);
+    cRibbonHi = hexColor(t.accent, cText);
+    cError = hexColor(t.error, cText);
+    cAccent = hexColor(get("appearance", "accent_color", t.accentFill).c_str(), cRibbonHi);
+    // O botão do toggle tem de se ver sobre o destaque nos dois temas.
+    cKnob = hexColor(light ? t.surface : t.text, cText);
+}
+
 void applySettingsAppearance() {
     bool light = get("appearance", "theme", "dark") == "light";
-    cBg = hexColor(light ? "#f5f6f8" : ember::background, WhitePixel(dpy, scr));
-    cSurface = hexColor(light ? "#ffffff" : ember::surface, cBg);
-    cStrong = hexColor(light ? "#e6eaf0" : ember::raised, cBg);
-    cBorder = hexColor(light ? "#b8c0cc" : ember::border, cBg);
-    cText = hexColor(light ? "#0e1016" : ember::text, BlackPixel(dpy, scr));
-    cMuted = hexColor(light ? "#4b5363" : ember::muted, cText);
-    cAccent = hexColor(get("appearance", "accent_color", "#d16a86").c_str(), cBorder);
+    loadPalette(light);
     XSetWindowBackground(dpy, win, cBg);
     XSetWindowBorder(dpy, win, cBorder);
 }
@@ -724,18 +745,11 @@ int main(int argc, char** argv) {
     if (!font || !titleFont) { fprintf(stderr, "sem fonte\n"); return 1; }
     std::string theme = get("appearance", "theme", "dark");
     bool light = theme == "light";
-    cBg = hexColor(light ? "#f5f6f8" : ember::background, WhitePixel(dpy, scr));
-    cSurface = hexColor(light ? "#ffffff" : ember::surface, cBg);
-    cStrong = hexColor(light ? "#e6eaf0" : ember::raised, cBg);
-    cBorder = hexColor(light ? "#b8c0cc" : ember::border, cBg);
-    cText = hexColor(light ? "#0e1016" : ember::text, BlackPixel(dpy, scr));
-    cMuted = hexColor(light ? "#4b5363" : ember::muted, cText);
-    cAccent = hexColor(get("appearance", "accent_color", "#d16a86").c_str(),
-                       cBorder);
+    loadPalette(light);
     win = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), monitor.x+(monitor.w-W)/2,
                               monitor.y+std::max(0,(monitor.h-H)/2-16), W, H, 1,
                               cBorder, cBg);
-    XSetStandardProperties(dpy, win, "Definicoes do NigorOS", "nigor-settings",
+    XSetStandardProperties(dpy, win, "Definições do NigorOS", "nigor-settings",
                            None, nullptr, 0, nullptr);
     XClassHint ch{const_cast<char*>("nigor-settings"),
                   const_cast<char*>("Nigor-settings")};

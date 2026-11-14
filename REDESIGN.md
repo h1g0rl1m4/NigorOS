@@ -258,3 +258,52 @@ Instalar (depois de aprovado): `sudo ~/nigor-redesign/tools/instalar.sh wm`
 Reverter: `sudo cp -a /nigor/bin/nigor-wm.pre-redesign /nigor/bin/nigor-wm`
 Se a sessão não arrancar após instalar: Ctrl+Alt+F2, entrar, correr o comando
 de reverter e reiniciar.
+
+## Fase 5 — Definições
+
+`src/settings/settings.cpp` (só desenho e texto) e `etc/nigor/settings.conf`
+(três valores por omissão). O modelo de configuração, a gravação e a zona
+clicável de cada opção não mudaram; os self-tests de clique continuam a passar.
+
+- **Paleta**: tokens em vez dos neutros azulados (`#f5f6f8`, `#e6eaf0`,
+  `#b8c0cc`, `#4b5363`, `#0e1016`) e do violeta do `ember.h`; a carga de cores
+  duplicada passou para uma função `loadPalette()`.
+- **Navegação**: página ativa um degrau acima (`raised`) com a fita à esquerda
+  (corpo na cor de destaque do utilizador, fio `accent`).
+- **Opções**: lista plana com separadores `outline`, em vez de um cartão
+  arredondado por opção. Controlos com raio `r1`.
+- **Toggle**: ligado = cor de destaque com botão claro; desligado = `outline`
+  com botão `textDim`. Rótulo "Ligado" / "Desligado".
+- **Mensagens de estado**: sucesso em `text`, erro em `error`. Antes usavam a
+  cor de destaque como cor de texto, o que com `#722f37` no escuro era ilegível.
+- **Lema** à direita sem caixa; a fita sublinha o título da página.
+- **Seletor de cores**: as 30 cores oferecidas passam a ser a família da marca
+  (preto-ameixa → rosa-pálido, vinhos, carmesins) em vez de azul-ardósia e
+  cinzentos frios. São valores que o utilizador escolhe, não cores da interface.
+- **Voz**: tudo em português de Portugal e com acentos ("Definições",
+  "Personalização", "Área de trabalho", "ecrã", "píxeis", "Guardado e
+  aplicado", "O teu espaço, à tua maneira"…). O título da janela passou a
+  "Definições do NigorOS"; nenhum outro componente depende do título antigo.
+- **`settings.conf` do sistema**: `fallback_color` e `desktop_background`
+  `#171923` → `#141014`; `inactive_border_color` `#596273` → `#3A2833`. As
+  chaves e o formato são os mesmos. Quem já tem estes valores gravados na
+  camada do utilizador mantém os seus.
+
+Ferramenta nova de ensaio: `tools/clique.c` (XTest) para o `ensaio.sh` abrir a
+página "Janelas" no Xephyr.
+
+Capturas: `capturas/definicoes-{dark,light}-antes-depois.png` e
+`capturas/fase5-{dark,light}-definicoes-janelas.png`.
+
+Verificação: `make OUT=build check` 0 falhas, sem avisos novos.
+Não ensaiado no Xephyr: toggle no estado ligado, seletor de cores aberto,
+mensagens de estado, gravação de uma alteração.
+
+Reparado nas capturas e por tratar: no tema claro o altifalante da barra quase
+não se vê (o glifo é claro sobre fundo claro). Já era assim antes do redesign.
+
+Instalar (depois de aprovado): `sudo ~/nigor-redesign/tools/instalar.sh settings`
+e, para os valores por omissão,
+`sudo install -b -S .pre-redesign -m 644 ~/nigor-redesign/etc/nigor/settings.conf /nigor/etc/nigor/settings.conf`
+Reverter: `sudo cp -a /nigor/bin/nigor-settings.pre-redesign /nigor/bin/nigor-settings`
+e `sudo cp -a /nigor/etc/nigor/settings.conf.pre-redesign /nigor/etc/nigor/settings.conf`

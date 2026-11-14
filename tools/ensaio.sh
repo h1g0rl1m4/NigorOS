@@ -48,6 +48,15 @@ EOF
         "$BIN/nigor-settings" >/dev/null 2>&1 &
         sleep 2
         scrot -o "$OUT/$ETIQ-$TEMA-definicoes.png"
+        # Página "Janelas" (toggles e seletores), se o auxiliar de clique existir.
+        if [ -x "$RAIZ/build/clique" ]; then
+            eval "$(xwininfo -name 'Definições do NigorOS' 2>/dev/null | awk '/Absolute upper-left X/{print "WX="$4} /Absolute upper-left Y/{print "WY="$4}')"
+            if [ -n "${WX:-}" ]; then
+                "$RAIZ/build/clique" $((WX + 60)) $((WY + 160))
+                sleep 1
+                scrot -o "$OUT/$ETIQ-$TEMA-definicoes-janelas.png"
+            fi
+        fi
     )
     kill $XPID 2>/dev/null
     wait $XPID 2>/dev/null
