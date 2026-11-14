@@ -132,7 +132,12 @@ void collect() {
         stacking.assign(kids, kids + nk);
         if (kids) XFree(kids);
     }
+    const auto current = property(root, "_NET_CURRENT_DESKTOP", XA_CARDINAL, 1);
+    const long here = current.empty() ? 0 : (long)current[0];
     for (unsigned long c : property(root, "_NET_CLIENT_LIST", XA_WINDOW, 1024)) {
+        // Janelas de outras áreas não entram (sem a propriedade, ou em todas: entram).
+        const auto desk = property(c, "_NET_WM_DESKTOP", XA_CARDINAL, 1);
+        if (!desk.empty() && (long)desk[0] != here && desk[0] != 0xFFFFFFFFul) continue;
         Item it;
         it.client = it.frame = c;
         kids = nullptr;
@@ -342,14 +347,197 @@ int selftest() {
     return fails ? 1 : 0;
 }
 
+// ---------- vista geral das áreas de trabalho (Super+Tab) ----------
+// Um cartão por área com o esquema das suas janelas (retângulos à escala do ecrã,
+// com o título) e um cartão "+" que cria uma área nova. Enter ou clique muda de
+// área; Esc fecha. Pede tudo ao nigor-wm pelas mensagens EWMH.
+struct Sketch { int desktop = 0, x = 0, y = 0, w = 1, h = 1; std::string title; };
+
+void sendRoot(const char* name, long value) {
+    XEvent e{};
+    e.xclient.type = ClientMessage;
+    e.xclient.window = root;
+    e.xclient.message_type = XInternAtom(dpy, name, False);
+    e.xclient.format = 32;
+    e.xclient.data.l[0] = value;
+    e.xclient.data.l[1] = CurrentTime;
+    XSendEvent(dpy, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &e);
+    XFlush(dpy);
+}
+
+int workspaces() {
+    const auto cur = property(root, "_NET_CURRENT_DESKTOP", XA_CARDINAL, 1);
+    const auto num = property(root, "_NET_NUMBER_OF_DESKTOPS", XA_CARDINAL, 1);
+    const int current = cur.empty() ? 0 : (int)cur[0];
+    const int count = std::max(1, num.empty() ? 1 : (int)num[0]);
+    std::vector<Sketch> sketches;
+    for (unsigned long c : property(root, "_NET_CLIENT_LIST", XA_WINDOW, 1024)) {
+        const auto desk = property(c, "_NET_WM_DESKTOP", XA_CARDINAL, 1);
+        const auto state = property(c, "WM_STATE", XInternAtom(dpy, "WM_STATE", False), 1);
+        if (!state.empty() && state[0] == 3) continue;          // minimizada: não aparece no esquema
+        Window r, parent, *kids = nullptr; unsigned nk = 0;
+        Window frame = c;
+        if (XQueryTree(dpy, c, &r, &parent, &kids, &nk)) {
+            if (kids) XFree(kids);
+            if (parent && parent != root) frame = parent;
+        }
+        XWindowAttributes wa{};
+        if (!XGetWindowAttributes(dpy, frame, &wa)) continue;
+        sketches.push_back({desk.empty() ? 0 : (int)desk[0], wa.x, wa.y, std::max(1, wa.width),
+                            std::max(1, wa.height), titleOf(c)});
+    }
+
+    const auto mon = nigor_display::primary(dpy);
+    const int cards = count + 1;   // + o cartão "Nova área"
+    int thumbW = 0;
+    for (thumbH = std::clamp(mon.h / 5, 90, 220);; thumbH = thumbH * 4 / 5) {
+        thumbW = thumbH * mon.w / std::max(1, mon.h);
+        lay = layoutCards(std::vector<int>((size_t)cards, thumbW), thumbH, mon.w * 85 / 100);
+        if (lay.height <= mon.h * 85 / 100 || thumbH < 60) break;
+    }
+    sel = current;
+    const int cardH = kHeader + thumbH + 2 * kInner;
+
+    XSetWindowAttributes sa{};
+    sa.override_redirect = True;
+    sa.background_pixel = cPanel;
+    sa.event_mask = KeyPressMask | ButtonPressMask | ExposureMask;
+    Window win = XCreateWindow(dpy, root, mon.x + (mon.w - lay.width) / 2, mon.y + (mon.h - lay.height) / 2,
+                               lay.width, lay.height, 0, CopyFromParent, InputOutput, CopyFromParent,
+                               CWOverrideRedirect | CWBackPixel | CWEventMask, &sa);
+    XStoreName(dpy, win, "NigorOS - areas de trabalho");
+    const Atom lock = XInternAtom(dpy, "_NIGOR_WORKSPACES", False);
+    XSetSelectionOwner(dpy, lock, win, CurrentTime);
+    Pixmap mask = XCreatePixmap(dpy, win, lay.width, lay.height, 1);
+    GC mgc = XCreateGC(dpy, mask, 0, nullptr);
+    XSetForeground(dpy, mgc, 0);
+    XFillRectangle(dpy, mask, mgc, 0, 0, lay.width, lay.height);
+    ember::rounded(dpy, mask, mgc, 0, 0, lay.width, lay.height, nigor_appearance::r2, 1);
+    XShapeCombineMask(dpy, win, ShapeBounding, 0, 0, mask, ShapeSet);
+    XFreeGC(dpy, mgc);
+    XFreePixmap(dpy, mask);
+    XMapRaised(dpy, win);
+    XSync(dpy, False);
+    // O atalho ainda pode ter o teclado agarrado: insiste até 3 s.
+    for (int tries = 0; XGrabKeyboard(dpy, win, True, GrabModeAsync, GrabModeAsync, CurrentTime) != GrabSuccess; ++tries) {
+        if (tries > 600) return 1;
+        usleep(5000);
+    }
+    XGrabPointer(dpy, win, False, ButtonPressMask, GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
+
+    auto choose = [&](int i) {
+        if (i == count) {                     // "+": cria e muda para ela
+            sendRoot("_NET_NUMBER_OF_DESKTOPS", count + 1);
+            sendRoot("_NET_CURRENT_DESKTOP", count);
+        } else if (i != current) {
+            sendRoot("_NET_CURRENT_DESKTOP", i);
+        }
+        return 0;
+    };
+    auto paint = [&](Drawable d) {
+        GC gc = XCreateGC(dpy, d, 0, nullptr);
+        XSetForeground(dpy, gc, cOutline);
+        XFillRectangle(dpy, d, gc, 0, 0, lay.width, lay.height);
+        ember::rounded(dpy, d, gc, 1, 1, lay.width - 2, lay.height - 2, nigor_appearance::r2 - 1, cPanel);
+        XSetForeground(dpy, gc, cSheen);
+        XDrawLine(dpy, d, gc, nigor_appearance::r2, 1, lay.width - nigor_appearance::r2 - 1, 1);
+        for (int i = 0; i < cards; ++i) {
+            const Card& c = lay.cards[(size_t)i];
+            const bool on = i == sel;
+            if (on) {
+                ember::rounded(dpy, d, gc, c.x, c.y, c.w, cardH, nigor_appearance::r1, cCardSel);
+                XSetForeground(dpy, gc, cRibbon);
+                XFillRectangle(dpy, d, gc, c.x + kInner, c.y + cardH + 1, c.w - 2 * kInner, 3);
+                XSetForeground(dpy, gc, cRibbonHi);
+                XDrawLine(dpy, d, gc, c.x + kInner, c.y + cardH + 1, c.x + c.w - kInner - 1, c.y + cardH + 1);
+            }
+            std::string head = i == count ? "Nova área" : "Área " + std::to_string(i + 1);
+            if (i == current) head += " · atual";
+            XSetForeground(dpy, gc, on ? cText : cMuted);
+            nigor_text::draw(dpy, d, gc, font, c.x + kInner, nigor_text::baseline(c.y + 2, kHeader, font),
+                             nigor_text::fit(dpy, font, head, c.w - 2 * kInner));
+            const int ax = c.x + kInner, ay = c.y + kHeader + kInner, aw = c.w - 2 * kInner;
+            XSetForeground(dpy, gc, cThumbBg);
+            XFillRectangle(dpy, d, gc, ax, ay, aw, thumbH);
+            if (i == count) {                 // o "+" desenhado, não uma letra
+                const int cx = ax + aw / 2, cy = ay + thumbH / 2, arm = std::min(aw, thumbH) / 6;
+                XSetForeground(dpy, gc, on ? cText : cMuted);
+                XSetLineAttributes(dpy, gc, 3, LineSolid, CapRound, JoinRound);
+                XDrawLine(dpy, d, gc, cx - arm, cy, cx + arm, cy);
+                XDrawLine(dpy, d, gc, cx, cy - arm, cx, cy + arm);
+                XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
+                continue;
+            }
+            int shown = 0;
+            for (const Sketch& k : sketches) {
+                if (k.desktop != i) continue;
+                ++shown;
+                const int x = ax + (k.x - mon.x) * aw / mon.w, y = ay + (k.y - mon.y) * thumbH / mon.h;
+                const int w = std::max(6, k.w * aw / mon.w), h = std::max(6, k.h * thumbH / mon.h);
+                XSetForeground(dpy, gc, cOutline);
+                XFillRectangle(dpy, d, gc, x, y, w, h);
+                XSetForeground(dpy, gc, cCardSel);
+                XFillRectangle(dpy, d, gc, x + 1, y + 1, std::max(1, w - 2), std::max(1, h - 2));
+                if (h > font.height() + 4 && w > 24) {
+                    XSetForeground(dpy, gc, cText);
+                    nigor_text::draw(dpy, d, gc, font, x + 4, y + 2 + font.ascent,
+                                     nigor_text::fit(dpy, font, k.title, w - 8));
+                }
+            }
+            if (!shown) {
+                const std::string empty = "Sem janelas";
+                XSetForeground(dpy, gc, cMuted);
+                nigor_text::draw(dpy, d, gc, font, ax + (aw - nigor_text::width(dpy, font, empty)) / 2,
+                                 nigor_text::baseline(ay, thumbH, font), empty);
+            }
+        }
+        XFreeGC(dpy, gc);
+    };
+
+    Pixmap buf = XCreatePixmap(dpy, win, lay.width, lay.height, DefaultDepth(dpy, scr));
+    GC gc = XCreateGC(dpy, win, 0, nullptr);
+    bool dirty = true;
+    for (;;) {
+        if (dirty && !XPending(dpy)) {
+            paint(buf);
+            XCopyArea(dpy, buf, win, gc, 0, 0, lay.width, lay.height, 0, 0);
+            XFlush(dpy);
+            dirty = false;
+        }
+        XEvent ev;
+        XNextEvent(dpy, &ev);
+        if (ev.type == Expose) dirty = true;
+        else if (ev.type == KeyPress) {
+            const KeySym ks = XLookupKeysym(&ev.xkey, 0);
+            int step = 0;
+            if (ks == XK_Tab) step = (ev.xkey.state & ShiftMask) ? -1 : 1;
+            else if (ks == XK_ISO_Left_Tab || ks == XK_Left || ks == XK_Up) step = -1;
+            else if (ks == XK_Right || ks == XK_Down) step = 1;
+            else if (ks == XK_Return || ks == XK_KP_Enter || ks == XK_space) return choose(sel);
+            else if (ks == XK_Escape) return 0;
+            if (step) { sel = (sel + step + cards) % cards; dirty = true; }
+        } else if (ev.type == ButtonPress) {
+            for (int i = 0; i < cards; ++i) {
+                const Card& c = lay.cards[(size_t)i];
+                if (ev.xbutton.x >= c.x && ev.xbutton.x < c.x + c.w && ev.xbutton.y >= c.y &&
+                    ev.xbutton.y < c.y + cardH)
+                    return choose(i);
+            }
+            return 0;   // clique fora dos cartões fecha
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool reverse = false;
     const char* dumpPath = nullptr;
+    bool overview = false;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--selftest")) return selftest();
         if (!strcmp(argv[i], "--reverse")) reverse = true;
+        if (!strcmp(argv[i], "--workspaces")) overview = true;
         if (!strcmp(argv[i], "--dump") && i + 1 < argc) dumpPath = argv[++i];
     }
     dpy = XOpenDisplay(nullptr);
@@ -362,8 +550,8 @@ int main(int argc, char** argv) {
     const Atom lock = XInternAtom(dpy, "_NIGOR_SWITCHER", False);
     if (!dumpPath && XGetSelectionOwner(dpy, lock) != None) return 0;
 
-    collect();
-    if (items.empty()) return 0;
+    if (!overview) collect();
+    if (!overview && items.empty()) return 0;
     const int n = (int)items.size();
     // Shift premido conta como --reverse: o atalho pode chegar pelo mesmo comando.
     reverse = reverse || anyDown({XK_Shift_L, XK_Shift_R});
@@ -385,6 +573,11 @@ int main(int argc, char** argv) {
     const std::string fs = nigor_appearance::setting("appearance", "font_size");
     font = nigor_text::open(dpy, fs.empty() ? 12 : atoi(fs.c_str()));
 
+    if (overview) {
+        // Segundo Super+Tab com a vista aberta: a primeira trata dele (ignora).
+        if (XGetSelectionOwner(dpy, XInternAtom(dpy, "_NIGOR_WORKSPACES", False)) != None) return 0;
+        return workspaces();
+    }
     const auto mon = nigor_display::primary(dpy);
     computeLayout(mon);
     if (dumpPath) return dump(dumpPath);

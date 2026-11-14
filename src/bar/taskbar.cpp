@@ -1250,6 +1250,18 @@ Image gSecurityIcon;
 HitBox gTrayBox{0, 0};
 Atom aTrayCount = None;
 unsigned long gTrayCount = 0;
+// Áreas de trabalho (publicadas pelo nigor-wm): a barra só lista as janelas da atual.
+Atom aCurDesktop = None, aNumDesktops = None, aWmDesktop = None;
+long readCardinal(Window w, Atom a, long fallback) {
+    Atom type = None; int format = 0; unsigned long n = 0, after = 0; unsigned char* p = nullptr;
+    long v = fallback;
+    if (XGetWindowProperty(dpy, w, a, 0, 1, False, XA_CARDINAL, &type, &format, &n, &after, &p) ==
+            Success && p) {
+        if (n == 1 && format == 32) v = *reinterpret_cast<long*>(p);
+        XFree(p);
+    }
+    return v;
+}
 void readTrayCount() {
     gTrayCount = 0;
     Atom type = None; int format = 0; unsigned long n = 0, after = 0; unsigned char* p = nullptr;
@@ -1510,11 +1522,23 @@ void drawBar() {
     // sem texto permanente (o nome aparece na tooltip ao passar o rato). A
     // geometria é publicada em _NIGOR_BAR_CELLS para inspeção externa.
     cells.clear();
-    const std::vector<Window> clients = clientList();
+    const long desktop = readCardinal(RootWindow(dpy, scr), aCurDesktop, 0);
+    const long desktops = readCardinal(RootWindow(dpy, scr), aNumDesktops, 1);
+    std::vector<Window> clients;
+    for (const Window w : clientList())   // sem _NET_WM_DESKTOP (ou -1 = todas) aparece sempre
+        if (const long d = readCardinal(w, aWmDesktop, -1); d < 0 || d == desktop || d == 0xFFFFFFFF)
+            clients.push_back(w);
     const Window act = activeWindow();
     syncIconSubscriptions(clients);
     pruneWindowIcons(clients);
     int x = gBar.startW + gBar.cellGap;
+    if (desktops > 1) {
+        // Indicador da área: "2/4", logo a seguir ao emblema.
+        const std::string where = std::to_string(desktop + 1) + "/" + std::to_string(desktops);
+        XSetForeground(dpy, gc, cMuted);
+        nigor_text::draw(dpy, target, gc, font, x, nigor_text::baseline(0, barH, font), where);
+        x += textW(where) + gBar.cellGap * 2;
+    }
     const int inset = gBar.cellInset, cellCh = barH - 2 * inset;
     const int iconPx = std::max(8, cellCh - 2 * std::max(2, gBar.cellGap / 2));
     std::vector<std::string> appKeys;
@@ -2168,6 +2192,9 @@ int main(int argc, char** argv) {
     aNetWmIcon = XInternAtom(dpy, "_NET_WM_ICON", False);
     aCells = XInternAtom(dpy, "_NIGOR_BAR_CELLS", False);
     aTrayCount = XInternAtom(dpy, "_NIGOR_TRAY_COUNT", False);
+    aCurDesktop = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
+    aNumDesktops = XInternAtom(dpy, "_NET_NUMBER_OF_DESKTOPS", False);
+    aWmDesktop = XInternAtom(dpy, "_NET_WM_DESKTOP", False);
     readTrayCount();
     signal(SIGHUP, onConfigHup);
 
@@ -2219,6 +2246,9 @@ int main(int argc, char** argv) {
                 ev.xproperty.window == RootWindow(dpy, scr) &&
                 ev.xproperty.atom == aHidden)
                 updateBarGeometry();
+            if (ev.type == PropertyNotify && ev.xproperty.window == RootWindow(dpy, scr) &&
+                (ev.xproperty.atom == aCurDesktop || ev.xproperty.atom == aNumDesktops))
+                dirty = true;
             if (ev.type == PropertyNotify && ev.xproperty.window == RootWindow(dpy, scr) &&
                 ev.xproperty.atom == aTrayCount) {
                 readTrayCount();

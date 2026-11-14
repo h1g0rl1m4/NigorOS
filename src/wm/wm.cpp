@@ -122,7 +122,21 @@ struct Frame {
     unsigned long ignoreUnmaps = 0;
     int barShift = 0;  // px que a barra visível empurrou a janela; desfeito ao esconder
     bool bare = false;  // a aplicação desenha a sua própria barra de título
+    int desktop = 0;    // área de trabalho (_NET_WM_DESKTOP)
 };
+
+// Áreas de trabalho: começa com uma; cresce por pedido (vista geral, Super+→ na
+// última não cria) e as vazias no fim desaparecem quando se sai delas.
+constexpr int kMaxDesktops = 16;
+int gDesktop = 0, gDesktopCount = 1;
+
+// Número de áreas depois de mudar para `current`: as vazias do fim desaparecem,
+// mas nunca a atual nem uma que tenha janelas.
+int trimDesktopCount(const std::vector<int>& used, int count, int current) {
+    int need = current + 1;
+    for (const int d : used) need = std::max(need, d + 1);
+    return std::clamp(std::min(need, count), 1, kMaxDesktops);
+}
 
 Frame* gResize = nullptr;
 void endResize();
@@ -346,7 +360,7 @@ void setWMState(Window c, int state) {
 // borda do ecrã está ao alcance), quase sem roubar cliques ao conteúdo.
 void syncGrip(const Frame& f) {
     if (!f.grip) return;
-    if (f.minimized) { XUnmapWindow(dpy, f.grip); return; }
+    if (f.minimized || f.desktop != gDesktop) { XUnmapWindow(dpy, f.grip); return; }
     XMoveResizeWindow(dpy, f.grip, f.x - GRAB, f.y - GRAB, f.w + 2 * GRAB,
                       f.h + 2 * GRAB);
     XRectangle outer{0, 0, (unsigned short)(f.w + 2 * GRAB), (unsigned short)(f.h + 2 * GRAB)};
@@ -537,9 +551,11 @@ void removeMinimized(Window c) {
                     minimized.end());
 }
 
+void switchDesktop(int d);
 void restoreWindow(Window c) {
     auto it = frames.find(c);
     if (it == frames.end()) return;
+    if (it->second.desktop != gDesktop) switchDesktop(it->second.desktop);
     it->second.minimized = false;
     removeMinimized(c);
     syncGrip(it->second);
@@ -577,11 +593,13 @@ void raiseDocks() {
     if(children) XFree(children);
 }
 
+std::map<int, Window> gLastActive;   // última janela ativa em cada área
 void setActiveWindow(Window c) {
     if (!c) return;
     auto it = frames.find(c);
     if (it == frames.end()) return;
     activeClient = c;
+    gLastActive[it->second.desktop] = c;
     XRaiseWindow(dpy, it->second.frame);
     XRaiseWindow(dpy, it->second.grip);  // anel recortado, logo acima do frame
     raiseDocks();
@@ -607,8 +625,17 @@ void setActiveWindow(Window c) {
 void focusNextVisible(Window skip) {
     std::vector<Window> vis;
     for (auto& [c, f] : frames)
-        if (!f.minimized && c != skip) vis.push_back(c);
-    if (vis.empty()) return;
+        if (!f.minimized && c != skip && f.desktop == gDesktop) vis.push_back(c);
+    if (vis.empty()) {
+        // Nada visível nesta área: ninguém fica com o foco.
+        activeClient = 0;
+        const long none = None;
+        XChangeProperty(dpy, root, aActive, XA_WINDOW, 32, PropModeReplace,
+                        (unsigned char*)&none, 1);
+        XSetInputFocus(dpy, PointerRoot, RevertToPointerRoot, CurrentTime);
+        for (auto& [k, f] : frames) { (void)k; drawFrameTitle(f); }
+        return;
+    }
     auto nxt = std::find(vis.begin(), vis.end(), activeClient);
     if (nxt == vis.end() || activeClient == skip) nxt = vis.begin();
     else ++nxt;
@@ -664,6 +691,7 @@ void frameWindow(Window c) {
     Frame f;
     f.client = c;
     f.bare = wantsOwnTitlebar(c);
+    f.desktop = gDesktop;
     int bw = bwOf(f), tbh = tbhOf(f);
     f.w = wa.width + 2 * bw;
     f.h = wa.height + tbh + 2 * bw;
@@ -712,6 +740,9 @@ void frameWindow(Window c) {
                            CWOverrideRedirect | CWEventMask, &ga);
     syncGrip(f);
     setWMState(c, 1);
+    const long desk = f.desktop;
+    XChangeProperty(dpy, c, XInternAtom(dpy, "_NET_WM_DESKTOP", False), XA_CARDINAL, 32,
+                    PropModeReplace, (unsigned char*)&desk, 1);
     frames[c] = f;
     frameToClient[f.frame] = c;
     gripToClient[f.grip] = c;
@@ -744,7 +775,7 @@ void unframeWindow(Window c, bool destroyed = false) {
     updateClientList();
     if (activeClient == c) {
         activeClient = 0;
-        if (!frames.empty()) setActiveWindow(frames.begin()->first);
+        focusNextVisible(c);
     }
     XFlush(dpy);
 }
@@ -876,10 +907,98 @@ void onBarVisibility() {
     XFlush(dpy);
 }
 
+Atom aNumDesktops, aCurDesktop, aWmDesktop, aShowingDesktop;
+std::vector<Window> gShowDesktopHidden;   // janelas que o Super+D minimizou
+
+void publishCardinal(Window w, Atom a, long v) {
+    XChangeProperty(dpy, w, a, XA_CARDINAL, 32, PropModeReplace, (unsigned char*)&v, 1);
+}
+void publishDesktops() {
+    publishCardinal(root, aNumDesktops, gDesktopCount);
+    publishCardinal(root, aCurDesktop, gDesktop);
+}
+void applyDesktopVisibility(Frame& f) {
+    if (f.desktop == gDesktop && !f.minimized) XMapWindow(dpy, f.frame);
+    else XUnmapWindow(dpy, f.frame);   // o cliente continua mapeado dentro da moldura
+    syncGrip(f);
+}
+void setShowingDesktop(bool on) {
+    if (on) {
+        gShowDesktopHidden.clear();
+        for (auto& [c, f] : frames)
+            if (f.desktop == gDesktop && !f.minimized) gShowDesktopHidden.push_back(c);
+        for (const Window c : gShowDesktopHidden) minimizeWindow(c);
+    } else {
+        for (const Window c : gShowDesktopHidden) {
+            auto it = frames.find(c);
+            if (it != frames.end() && it->second.minimized && it->second.desktop == gDesktop)
+                restoreWindow(c);
+        }
+        gShowDesktopHidden.clear();
+    }
+    publishCardinal(root, aShowingDesktop, on ? 1 : 0);
+    XFlush(dpy);
+}
+// Super+D: com janelas visíveis minimiza-as todas; sem nenhuma, repõe as que minimizou.
+void toggleShowingDesktop() {
+    bool anyVisible = false;
+    for (auto& [c, f] : frames) { (void)c; anyVisible |= f.desktop == gDesktop && !f.minimized; }
+    setShowingDesktop(anyVisible);
+}
+void switchDesktop(int d) {
+    d = std::clamp(d, 0, gDesktopCount - 1);
+    if (d == gDesktop) return;
+    gShowDesktopHidden.clear();
+    publishCardinal(root, aShowingDesktop, 0);
+    if (gResize) endResize();
+    gDesktop = d;
+    for (auto& [c, f] : frames) { (void)c; applyDesktopVisibility(f); }
+    std::vector<int> used;
+    for (auto& [c, f] : frames) { (void)c; used.push_back(f.desktop); }
+    gDesktopCount = trimDesktopCount(used, gDesktopCount, gDesktop);
+    publishDesktops();
+    const auto last = gLastActive.find(d);
+    if (last != gLastActive.end() && frames.count(last->second) && !frames[last->second].minimized &&
+        frames[last->second].desktop == d)
+        setActiveWindow(last->second);
+    else
+        focusNextVisible(0);
+    XFlush(dpy);
+}
+void setDesktopCount(int n) {
+    std::vector<int> used;
+    for (auto& [c, f] : frames) { (void)c; used.push_back(f.desktop); }
+    int need = gDesktop + 1;
+    for (const int d : used) need = std::max(need, d + 1);
+    gDesktopCount = std::clamp(n, need, kMaxDesktops);
+    publishDesktops();
+}
+void moveToDesktop(Window c, int d) {
+    auto it = frames.find(c);
+    if (it == frames.end()) return;
+    d = std::clamp(d, 0, kMaxDesktops - 1);
+    if (d >= gDesktopCount) setDesktopCount(d + 1);
+    it->second.desktop = d;
+    publishCardinal(c, aWmDesktop, d);
+    applyDesktopVisibility(it->second);
+    if (activeClient == c && d != gDesktop) focusNextVisible(c);
+    XFlush(dpy);
+}
+
 void handleClientMessage(XClientMessageEvent& ev) {
+    if (ev.message_type == aCurDesktop && ev.format == 32) { switchDesktop((int)ev.data.l[0]); return; }
+    if (ev.message_type == aNumDesktops && ev.format == 32) { setDesktopCount((int)ev.data.l[0]); return; }
+    if (ev.message_type == aWmDesktop && ev.format == 32) { moveToDesktop(ev.window, (int)ev.data.l[0]); return; }
+    if (ev.message_type == aShowingDesktop && ev.format == 32) {
+        // 0 e 1 como no EWMH; 2 (do nigor-wm --msg show-desktop) alterna.
+        if (ev.data.l[0] == 2) toggleShowingDesktop();
+        else setShowingDesktop(ev.data.l[0] != 0);
+        return;
+    }
     if (ev.message_type == aActive && ev.format == 32) {
         Window c = ev.window;
         if (frames.count(c)) {
+            if (frames[c].desktop != gDesktop) switchDesktop(frames[c].desktop);
             if (frames[c].minimized) restoreWindow(c);
             else setActiveWindow(c);
         }
@@ -981,12 +1100,69 @@ static int selftest() {
         cascadePos(8, 0, x, y);
         check(x == 40 && y == 40, "cascade recomeça após 8 janelas");
     }
+    check(trimDesktopCount({0, 0}, 3, 0) == 1, "áreas vazias do fim desaparecem ao sair");
+    check(trimDesktopCount({0, 2}, 3, 0) == 3, "uma área com janelas fica");
+    check(trimDesktopCount({}, 4, 2) == 3, "a área atual nunca desaparece");
+    check(trimDesktopCount({}, 0, 0) == 1, "há sempre pelo menos uma área");
     printf("wm selftest: %d falhas\n", fails);
     return fails ? 1 : 0;
 }
 
+// nigor-wm --msg ORDEM: fala com o nigor-wm em execução (é o que os atalhos chamam).
+// show-desktop | desktop-next | desktop-prev | desktop-new | desktop N | move-next | move-prev
+static int sendMessage(int argc, char** argv) {
+    Display* d = XOpenDisplay(nullptr);
+    if (!d) return 1;
+    const Window r = DefaultRootWindow(d);
+    auto get = [&](const char* name, long fallback) {
+        Atom type; int format; unsigned long n, after; unsigned char* p = nullptr;
+        long v = fallback;
+        if (XGetWindowProperty(d, r, XInternAtom(d, name, False), 0, 1, False, AnyPropertyType, &type,
+                               &format, &n, &after, &p) == Success && p) {
+            if (n == 1) v = *(long*)p;
+            XFree(p);
+        }
+        return v;
+    };
+    auto send = [&](Window w, const char* name, long value) {
+        XEvent e{};
+        e.xclient.type = ClientMessage;
+        e.xclient.window = w;
+        e.xclient.message_type = XInternAtom(d, name, False);
+        e.xclient.format = 32;
+        e.xclient.data.l[0] = value;
+        e.xclient.data.l[1] = CurrentTime;
+        XSendEvent(d, r, False, SubstructureRedirectMask | SubstructureNotifyMask, &e);
+    };
+    const std::string order = argc > 2 ? argv[2] : "";
+    const long cur = get("_NET_CURRENT_DESKTOP", 0), count = get("_NET_NUMBER_OF_DESKTOPS", 1);
+    const Window active = (Window)get("_NET_ACTIVE_WINDOW", 0);
+    int status = 0;
+    if (order == "show-desktop") send(r, "_NET_SHOWING_DESKTOP", 2);
+    else if (order == "desktop-next") { if (cur + 1 < count) send(r, "_NET_CURRENT_DESKTOP", cur + 1); }
+    else if (order == "desktop-prev") { if (cur > 0) send(r, "_NET_CURRENT_DESKTOP", cur - 1); }
+    else if (order == "desktop-new") {
+        send(r, "_NET_NUMBER_OF_DESKTOPS", count + 1);
+        send(r, "_NET_CURRENT_DESKTOP", count);
+    } else if (order == "desktop" && argc > 3) send(r, "_NET_CURRENT_DESKTOP", atol(argv[3]));
+    else if ((order == "move-next" || order == "move-prev") && active) {
+        const long to = order == "move-next" ? cur + 1 : cur - 1;
+        if (to >= 0 && to < kMaxDesktops) {
+            send(active, "_NET_WM_DESKTOP", to);     // a janela vai e a vista segue-a
+            send(r, "_NET_CURRENT_DESKTOP", to);
+        }
+    } else {
+        fprintf(stderr, "uso: nigor-wm --msg show-desktop|desktop-next|desktop-prev|desktop-new|"
+                        "desktop N|move-next|move-prev\n");
+        status = 2;
+    }
+    XCloseDisplay(d);
+    return status;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "--selftest")) return selftest();
+    if (argc > 1 && !strcmp(argv[1], "--msg")) return sendMessage(argc, argv);
     gDebug = getenv("NIGOR_WM_DEBUG") != nullptr;
     dpy = XOpenDisplay(nullptr);
     if (!dpy) { fprintf(stderr, "nigor-wm: sem display\n"); return 1; }
@@ -1019,6 +1195,10 @@ int main(int argc, char** argv) {
     aGtkExtents = XInternAtom(dpy, "_GTK_FRAME_EXTENTS", False);
     aMoveResize = XInternAtom(dpy, "_NET_WM_MOVERESIZE", False);
     aChangeState = XInternAtom(dpy, "WM_CHANGE_STATE", False);
+    aNumDesktops = XInternAtom(dpy, "_NET_NUMBER_OF_DESKTOPS", False);
+    aCurDesktop = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
+    aWmDesktop = XInternAtom(dpy, "_NET_WM_DESKTOP", False);
+    aShowingDesktop = XInternAtom(dpy, "_NET_SHOWING_DESKTOP", False);
 
     XSetErrorHandler(xErrorHandler);
     XSelectInput(dpy, root,
@@ -1047,12 +1227,15 @@ int main(int argc, char** argv) {
     // Sem esta lista as aplicações assumem que mover/maximizar não existem e
     // a barra de título delas fica sem efeito.
     Atom supported[] = {aSupporting, aClientList, aActive, aClose, aNetWMState,
-                        aMaxV, aMaxH, aMoveResize, aGtkExtents};
+                        aMaxV, aMaxH, aMoveResize, aGtkExtents, aNumDesktops,
+                        aCurDesktop, aWmDesktop, aShowingDesktop};
     XChangeProperty(dpy, root, XInternAtom(dpy, "_NET_SUPPORTED", False), XA_ATOM,
                     32, PropModeReplace, (unsigned char*)supported,
                     sizeof supported / sizeof supported[0]);
 
     signal(SIGHUP, onConfigHup);
+    publishDesktops();
+    publishCardinal(root, aShowingDesktop, 0);
     frameExistingWindows();
 
     for (;;) {
