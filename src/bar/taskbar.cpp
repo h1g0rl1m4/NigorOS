@@ -67,6 +67,9 @@
 #ifndef NIGOR_SECURITY_EXECUTABLE
 #define NIGOR_SECURITY_EXECUTABLE "/nigor/bin/nigor-security"
 #endif
+#ifndef NIGOR_TRAY_EXECUTABLE
+#define NIGOR_TRAY_EXECUTABLE "/nigor/bin/nigor-tray"
+#endif
 
 namespace nigor_bar {
 // Child-frame ConfigureNotify events arrive on the root subscription during
@@ -1242,6 +1245,20 @@ HitBox gWifiBox{0, 0};
 // A barra nunca consulta o estado — quem o faz é o painel, num processo próprio.
 HitBox gSecurityBox{0, 0};
 Image gSecurityIcon;
+// Bandeja: a seta só aparece quando o nigor-tray guarda algum ícone
+// (_NIGOR_TRAY_COUNT na raiz, publicado por ele).
+HitBox gTrayBox{0, 0};
+Atom aTrayCount = None;
+unsigned long gTrayCount = 0;
+void readTrayCount() {
+    gTrayCount = 0;
+    Atom type = None; int format = 0; unsigned long n = 0, after = 0; unsigned char* p = nullptr;
+    if (XGetWindowProperty(dpy, RootWindow(dpy, scr), aTrayCount, 0, 1, False, XA_CARDINAL, &type,
+                           &format, &n, &after, &p) == Success && p) {
+        if (n == 1 && format == 32) gTrayCount = *reinterpret_cast<unsigned long*>(p);
+        XFree(p);
+    }
+}
 void loadSecurityIcon() {
     gSecurityIcon = Image{};
     if (access("/usr/bin/cybersafe-nigor-status", X_OK) == 0 &&
@@ -1485,6 +1502,7 @@ void drawBar() {
     rightReserve += speakerW + speakerGap;
     rightReserve += wifiW + gBar.glyphGap;
     if (gSecurityIcon.ok()) rightReserve += wifiW + gBar.glyphGap;
+    if (gTrayCount > 0) rightReserve += wifiW / 2 + gBar.glyphGap;
     if (!info.empty()) rightReserve += textW(info) + gBar.glyphGap;
     if (!host.empty()) rightReserve += textW(host);
 
@@ -1624,6 +1642,18 @@ void drawBar() {
         gSecurityBox = {rx - wifiW, wifiW + 4};
         blitIcon(target, fitted, rx - wifiW, (barH - wifiW) / 2, wifiW, pixelToRgb(cBg), gSecurityBlit);
         rx -= wifiW + gBar.glyphGap;
+    }
+    // Seta da bandeja: um chevron para cima, do tamanho de meio ícone.
+    gTrayBox = {0, 0};
+    if (gTrayCount > 0) {
+        const int aw = wifiW / 2, cx = rx - aw / 2, cy = barH / 2;
+        gTrayBox = {rx - aw - 4, aw + 8};
+        XSetForeground(dpy, gc, cText);
+        XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
+        XDrawLine(dpy, target, gc, cx - aw / 3, cy + aw / 6, cx, cy - aw / 6);
+        XDrawLine(dpy, target, gc, cx, cy - aw / 6, cx + aw / 3, cy + aw / 6);
+        XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
+        rx -= aw + gBar.glyphGap;
     }
     if (!info.empty()) {
         const int tw = textW(info);
@@ -2137,6 +2167,8 @@ int main(int argc, char** argv) {
     aSupported = XInternAtom(dpy, "_NET_SUPPORTED", False);
     aNetWmIcon = XInternAtom(dpy, "_NET_WM_ICON", False);
     aCells = XInternAtom(dpy, "_NIGOR_BAR_CELLS", False);
+    aTrayCount = XInternAtom(dpy, "_NIGOR_TRAY_COUNT", False);
+    readTrayCount();
     signal(SIGHUP, onConfigHup);
 
     applyPalette();
@@ -2187,6 +2219,11 @@ int main(int argc, char** argv) {
                 ev.xproperty.window == RootWindow(dpy, scr) &&
                 ev.xproperty.atom == aHidden)
                 updateBarGeometry();
+            if (ev.type == PropertyNotify && ev.xproperty.window == RootWindow(dpy, scr) &&
+                ev.xproperty.atom == aTrayCount) {
+                readTrayCount();
+                dirty = true;
+            }
             if (ev.type == PropertyNotify && iconSubscriptions.count(ev.xproperty.window) &&
                 ev.xproperty.atom == aNetWmIcon) {
                 // A aplicação mudou o próprio ícone: refazer só esta entrada, sem
@@ -2236,6 +2273,9 @@ int main(int argc, char** argv) {
                 } else if (boxHit(gWifiBox, ev.xbutton.x)) {
                     // rede: painel Network Flow ancorado acima deste ícone
                     launchAnchoredNetwork();
+                } else if (boxHit(gTrayBox, ev.xbutton.x)) {
+                    // programas em segundo plano: o nigor-tray mostra ou esconde o painel
+                    launchAnchored(NIGOR_TRAY_EXECUTABLE, "nigor-tray", gTrayBox);
                 } else if (boxHit(gSecurityBox, ev.xbutton.x)) {
                     // CyberSafe: painel de estado; um segundo clique fecha-o
                     launchAnchored(NIGOR_SECURITY_EXECUTABLE, "nigor-security", gSecurityBox);

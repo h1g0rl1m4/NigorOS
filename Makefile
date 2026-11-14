@@ -14,7 +14,7 @@ XFT_C    := $(shell pkg-config --cflags xft)
 XFT_L    := $(shell pkg-config --libs xft)
 UI       := $(wildcard src/ui/*.h)
 NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
-BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security toast)
+BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security toast tray)
 
 all: $(BINS)
 
@@ -44,6 +44,9 @@ $(OUT)/nigor-security: src/security/security_panel.cpp $(UI) src/network/ui_clie
 # Aviso curto (usado pelo Ctrl+C do terminal).
 $(OUT)/nigor-toast: src/toast/toast.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+# Bandeja de sistema (programas em segundo plano, protocolo XEmbed).
+$(OUT)/nigor-tray: src/tray/tray.cpp $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
 
 check: all
 	$(OUT)/nigor-wm --selftest | tail -1
@@ -52,6 +55,7 @@ check: all
 	$(OUT)/nigor-wobbly --selftest | tail -1
 	NIGOR_SETTINGS_TEST=1 $(OUT)/nigor-settings --selftest | tail -1
 	$(OUT)/nigor-security --selftest | tail -1
+	$(OUT)/nigor-tray --selftest | tail -1
 	bin/nigor-theme-sync --selftest | tail -1
 
 limpar:

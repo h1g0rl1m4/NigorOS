@@ -194,6 +194,13 @@ sleep 0.5
 nigor_start_component nigor-hotkeys.service nigor-hotkeys /nigor/bin/nigor-hotkeys /tmp/nigor-hotkeys.log
 sleep 0.3
 
+# 5.2. Bandeja de sistema (programas em segundo plano): tem de existir antes de
+# as aplicações arrancarem, para os ícones delas terem onde se acoplar.
+if [ -x /nigor/bin/nigor-tray ]; then
+    /nigor/bin/nigor-tray >/tmp/nigor-tray.log 2>&1 &
+    nigor_startup_log "component_spawned name=nigor-tray pid=$!"
+fi
+
 # 5.5. Janelas "gelatina" ao arrastar. Fica sempre a correr e so atua quando
 # [window_manager] wobbly=true (Definicoes > Janelas); parado nao gasta nada.
 if [ -x /nigor/bin/nigor-wobbly ]; then
