@@ -45,6 +45,11 @@ EOF
         xterm -geometry 50x10+520+330 -T "Segunda janela" -e sh -c 'sleep 60' &
         sleep 2
         scrot -o "$OUT/$ETIQ-$TEMA-sessao.png"
+        # Alt+Tab: o switcher desenha para um ficheiro, sem agarrar o teclado.
+        if "$BIN/nigor-switcher" --dump "$OUT/$ETIQ-$TEMA-switcher.ppm" >/dev/null 2>&1; then
+            ffmpeg -loglevel error -y -i "$OUT/$ETIQ-$TEMA-switcher.ppm" "$OUT/$ETIQ-$TEMA-switcher.png"
+        fi
+        rm -f "$OUT/$ETIQ-$TEMA-switcher.ppm"
         "$BIN/nigor-settings" >/dev/null 2>&1 &
         sleep 2
         scrot -o "$OUT/$ETIQ-$TEMA-definicoes.png"

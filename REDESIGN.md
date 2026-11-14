@@ -307,3 +307,45 @@ e, para os valores por omissão,
 `sudo install -b -S .pre-redesign -m 644 ~/nigor-redesign/etc/nigor/settings.conf /nigor/etc/nigor/settings.conf`
 Reverter: `sudo cp -a /nigor/bin/nigor-settings.pre-redesign /nigor/bin/nigor-settings`
 e `sudo cp -a /nigor/etc/nigor/settings.conf.pre-redesign /nigor/etc/nigor/settings.conf`
+
+## Fase 6 — switcher (Alt+Tab) e desktop
+
+Só desenho, em `src/switcher/switcher.cpp` e `src/desktop/desktop.cpp`.
+Seleção, teclado, arrastar ícones, abrir e eliminar ficaram intocados.
+
+**Switcher**
+- Paleta dos tokens; painel de laca com contorno `outline`, fio `sheen` e raio `r2`.
+- A janela escolhida sobe um degrau (`raised`, raio `r1`) e leva a fita na
+  base, em vez do anel de 3 px à volta do cartão. Corpo da fita = cor de
+  destaque do utilizador (como na barra), fio `accent`.
+- Fundo das miniaturas: `sunken`.
+
+**Desktop**
+- Valores por omissão de fundo, etiqueta e destaque vêm dos tokens (as chaves
+  do utilizador continuam a mandar).
+- Glifos de tipo de ficheiro sem verde `#66bb6a`, ciano `#4fb0c6` nem
+  castanhos: usam a cor da etiqueta e o par da fita (`accent` + destaque).
+- Azulejo atrás do glifo: uma camada só, raio `r2`, fio `sheen`. Escolhe a
+  laca (escura ou clara) que mais contrasta com a cor da etiqueta — com a
+  etiqueta branca habitual fica escuro nos dois temas. Antes, no tema claro, o
+  glifo branco ficava sobre rosa-pálido e mal se via.
+- Ícone escolhido: `raised` com a fita na base, em vez do anel de destaque.
+- Grelha e contorno do menu de contexto em `outline`; menu em `surface`/`text`.
+- As cargas de cor duplicadas passaram para `loadColors()`.
+
+`tools/ensaio.sh` passou a capturar o switcher (`--dump`).
+
+Capturas: `capturas/switcher-fase6.png` (escuro em cima, claro em baixo),
+`capturas/desktop-antes-depois.png` (feita antes da correção do azulejo no tema
+claro; o estado final vê-se em `capturas/fase6-light-sessao.png`).
+
+Verificação: `make OUT=build check` 0 falhas, sem avisos novos.
+Não ensaiado no Xephyr: ícone escolhido, glifos de pasta/imagem/arquivo (o
+ensaio só tem a Lixeira), menu de contexto, grelha, switcher com janela
+minimizada.
+
+Instalar: `sudo ~/nigor-redesign/tools/instalar.sh switcher` e
+`sudo ~/nigor-redesign/tools/instalar.sh desktop`
+Reverter: `sudo cp -a /nigor/bin/nigor-switcher.pre-redesign /nigor/bin/nigor-switcher`
+e `sudo cp -a /nigor/bin/nigor-desktop.pre-redesign /nigor/bin/nigor-desktop`
+(o switcher foi criado nesta sessão; o `.pre-redesign` dele é a versão de 13 de novembro).

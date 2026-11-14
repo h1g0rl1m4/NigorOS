@@ -79,7 +79,8 @@ std::vector<Item> items;
 Layout lay;
 int thumbH = 160, sel = 0;
 nigor_text::Font font;
-unsigned long cPanel, cCard, cCardSel, cRing, cText, cMuted, cThumbBg;
+// Tokens (appearance.h). cRibbon/cRibbonHi: a fita que marca a janela escolhida.
+unsigned long cPanel, cCardSel, cOutline, cSheen, cRibbon, cRibbonHi, cText, cMuted, cThumbBg;
 
 int ignoreErrors(Display*, XErrorEvent*) { return 0; }  // janelas podem fechar a meio
 
@@ -196,15 +197,27 @@ void draw(Drawable d) {
     GC gc = XCreateGC(dpy, d, 0, nullptr);
     Picture dst = XRenderCreatePicture(
         dpy, d, XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr)), 0, nullptr);
-    XSetForeground(dpy, gc, cPanel);
+    // Painel de laca: contorno, superfície e o fio de luz no topo.
+    XSetForeground(dpy, gc, cOutline);
     XFillRectangle(dpy, d, gc, 0, 0, lay.width, lay.height);
+    ember::rounded(dpy, d, gc, 1, 1, lay.width - 2, lay.height - 2, nigor_appearance::r2 - 1, cPanel);
+    XSetForeground(dpy, gc, cSheen);
+    XDrawLine(dpy, d, gc, nigor_appearance::r2, 1, lay.width - nigor_appearance::r2 - 1, 1);
     const int cardH = kHeader + thumbH + 2 * kInner;
     for (size_t i = 0; i < items.size(); ++i) {
         const Item& it = items[i];
         const Card& c = lay.cards[i];
         const bool on = (int)i == sel;
-        if (on) ember::rounded(dpy, d, gc, c.x - 3, c.y - 3, c.w + 6, cardH + 6, 11, cRing);
-        ember::rounded(dpy, d, gc, c.x, c.y, c.w, cardH, 8, on ? cCardSel : cCard);
+        if (on) {
+            // Escolhida: sobe um degrau de tom e leva a fita na base.
+            ember::rounded(dpy, d, gc, c.x, c.y, c.w, cardH, nigor_appearance::r1, cCardSel);
+            XSetForeground(dpy, gc, cSheen);
+            XDrawLine(dpy, d, gc, c.x + nigor_appearance::r1, c.y, c.x + c.w - nigor_appearance::r1 - 1, c.y);
+            XSetForeground(dpy, gc, cRibbon);
+            XFillRectangle(dpy, d, gc, c.x + kInner, c.y + cardH + 1, c.w - 2 * kInner, 3);
+            XSetForeground(dpy, gc, cRibbonHi);
+            XDrawLine(dpy, d, gc, c.x + kInner, c.y + cardH + 1, c.x + c.w - kInner - 1, c.y + cardH + 1);
+        }
         // cabeçalho: ícone + título truncado
         drawIcon(dst, it, c.x + kInner, c.y + (kHeader - 16) / 2 + 2, 16, d, gc);
         std::string t = it.title;
@@ -349,13 +362,18 @@ int main(int argc, char** argv) {
     sel = n == 1 ? 0 : reverse ? n - 1 : 1;
 
     const bool light = nigor_appearance::light();
-    cPanel = ember::color(dpy, light ? "#F8F4F6" : ember::surface);
-    cCard = cPanel;
-    cCardSel = ember::color(dpy, light ? "#EADFE5" : ember::raised);
-    cRing = ember::color(dpy, light ? "#8F294C" : ember::fire);
-    cText = ember::color(dpy, light ? "#251B20" : ember::text);
-    cMuted = ember::color(dpy, light ? "#5E4E57" : ember::muted);
-    cThumbBg = ember::color(dpy, light ? "#E4D8DE" : ember::background);
+    const nigor_appearance::Tokens& tk = nigor_appearance::tokens(light);
+    cPanel = ember::color(dpy, tk.surface);
+    cCardSel = ember::color(dpy, tk.raised);
+    cOutline = ember::color(dpy, tk.outline);
+    cSheen = ember::color(dpy, tk.sheen);
+    // Corpo da fita: a cor de destaque do utilizador, como na barra.
+    const std::string accent = nigor_appearance::setting("appearance", "accent_color");
+    cRibbon = ember::color(dpy, accent.empty() ? tk.accentFill : accent.c_str());
+    cRibbonHi = ember::color(dpy, tk.accent);
+    cText = ember::color(dpy, tk.text);
+    cMuted = ember::color(dpy, tk.textDim);
+    cThumbBg = ember::color(dpy, tk.sunken);
     const std::string fs = nigor_appearance::setting("appearance", "font_size");
     font = nigor_text::open(dpy, fs.empty() ? 12 : atoi(fs.c_str()));
 
@@ -379,7 +397,7 @@ int main(int argc, char** argv) {
     GC mgc = XCreateGC(dpy, mask, 0, nullptr);
     XSetForeground(dpy, mgc, 0);
     XFillRectangle(dpy, mask, mgc, 0, 0, lay.width, lay.height);
-    ember::rounded(dpy, mask, mgc, 0, 0, lay.width, lay.height, 14, 1);
+    ember::rounded(dpy, mask, mgc, 0, 0, lay.width, lay.height, nigor_appearance::r2, 1);
     XShapeCombineMask(dpy, win, ShapeBounding, 0, 0, mask, ShapeSet);
     XFreeGC(dpy, mgc);
     XFreePixmap(dpy, mask);

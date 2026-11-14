@@ -60,8 +60,12 @@ int barMargin = 30;
 bool barTop = false, barHidden = false;
 int labelBaselineOffset = 0;    // base do rótulo, relativa a i.y
 int labelShadowOffset = 1;      // deslocamento da sombra do rótulo
-std::string bgColor = ember::background, labelColor = ember::text, accentColor = "#d16a86";
-unsigned long cBg, cLabel, cAccent, cSel, cTile, cTileRaised;
+// bgColor/labelColor/accentColor são escolhas do utilizador (settings.conf);
+// o resto vem dos tokens (appearance.h).
+std::string bgColor = nigor_appearance::tokens(false).bg,
+            labelColor = nigor_appearance::tokens(false).text,
+            accentColor = nigor_appearance::tokens(false).accentFill;
+unsigned long cBg, cLabel, cAccent, cSel, cTile, cOutline, cSheen, cRibbonHi, cMenuBg, cMenuText;
 std::vector<Icon> icons;
 constexpr int kDragThreshold = 5;
 struct IconDrag {
@@ -493,13 +497,13 @@ void drawScriptGlyph(int x, int y) {
 }
 void drawImageGlyph(int x, int y) {
     pageWithFold(x, y, 34, 44, cLabel);
-    XSetForeground(dpy, gc, hexColor("#66bb6a", cAccent));
+    XSetForeground(dpy, gc, cRibbonHi);
     XPoint m[3] = {(short)(x + 6), (short)(y + 36), (short)(x + 16),
                    (short)(y + 20), (short)(x + 28), (short)(y + 36)};
     XFillPolygon(dpy, win, gc, m, 3, Complex, CoordModeOrigin);
 }
 void drawArchiveGlyph(int x, int y) {
-    XSetForeground(dpy, gc, hexColor("#b68163", cAccent));
+    XSetForeground(dpy, gc, cAccent);
     XFillRectangle(dpy, win, gc, x, y + 6, 34, 38);
     XSetForeground(dpy, gc, cBg);
     for (int i = 0; i < 4; i++)
@@ -507,18 +511,18 @@ void drawArchiveGlyph(int x, int y) {
 }
 void drawWindowsGlyph(int x, int y) {
     drawFileGlyph(x, y);
-    XSetForeground(dpy, gc, hexColor("#4fb0c6", cAccent));
+    XSetForeground(dpy, gc, cRibbonHi);
     XFillRectangle(dpy, win, gc, x + 8, y + 14, 7, 7);
     XFillRectangle(dpy, win, gc, x + 18, y + 14, 7, 7);
     XFillRectangle(dpy, win, gc, x + 8, y + 24, 7, 7);
     XFillRectangle(dpy, win, gc, x + 18, y + 24, 7, 7);
 }
 void drawFolderGlyph(int x, int y, bool open) {
-    XSetForeground(dpy, gc, hexColor("#cf9c7b", cAccent));
+    XSetForeground(dpy, gc, cRibbonHi);
     XFillRectangle(dpy, win, gc, x, y + 8, 38, 30);
     XFillRectangle(dpy, win, gc, x + 2, y + 4, 14, 6);
     if (open) {
-        XSetForeground(dpy, gc, hexColor("#efc09f", cAccent));
+        XSetForeground(dpy, gc, cAccent);
         XFillRectangle(dpy, win, gc, x + 4, y + 16, 34, 22);
     }
 }
@@ -539,11 +543,20 @@ void drawIconAt(const Icon& i) {
     int cx = i.x + gridStep / 2;
     if (i.selected) {
         // O realce cobre exatamente o que a célula contém: tile + rótulo.
-        ember::rounded(dpy,win,gc,i.x,i.y,gridStep-6,gridStep,9,cAccent);
-        ember::rounded(dpy,win,gc,i.x+1,i.y+1,gridStep-8,std::max(1,gridStep-2),8,cSel);
+        ember::rounded(dpy,win,gc,i.x,i.y,gridStep-6,gridStep,nigor_appearance::r2,cSel);
+        // A fita marca o ícone escolhido, na base da célula.
+        XSetForeground(dpy, gc, cAccent);
+        XFillRectangle(dpy, win, gc, i.x + nigor_appearance::r2, i.y + gridStep - 3,
+                       gridStep - 6 - 2 * nigor_appearance::r2, 3);
+        XSetForeground(dpy, gc, cRibbonHi);
+        XDrawLine(dpy, win, gc, i.x + nigor_appearance::r2, i.y + gridStep - 3,
+                  i.x + gridStep - 7 - nigor_appearance::r2, i.y + gridStep - 3);
     }
-    ember::rounded(dpy,win,gc,cx-27,i.y+kTileTop,kTileSize,kTileSize,12,cTile);
-    ember::rounded(dpy,win,gc,cx-25,i.y+kTileTop+1,kTileSize-4,kTileSize-4,10,cTileRaised);
+    // Azulejo de laca atrás do glifo: uma só camada, com o fio de luz no topo.
+    ember::rounded(dpy,win,gc,cx-27,i.y+kTileTop,kTileSize,kTileSize,nigor_appearance::r2,cTile);
+    XSetForeground(dpy, gc, cSheen);
+    XDrawLine(dpy, win, gc, cx-27+nigor_appearance::r2, i.y+kTileTop,
+              cx-27+kTileSize-nigor_appearance::r2-1, i.y+kTileTop);
     switch (i.kind) {
         case 1: drawFolderGlyph(cx - 19, i.y + 6, false); break;
         case 2: drawImageGlyph(cx - 17, i.y + 6); break;
@@ -572,7 +585,7 @@ void repaint() {
     XClearWindow(dpy, win);
     if (showGrid) {
         const IconGrid grid = iconGrid();
-        XSetForeground(dpy, gc, hexColor("#2a3341", cBg));
+        XSetForeground(dpy, gc, cOutline);
         const int top = grid.firstRow * gridStep;
         const int bottom = top + grid.rows * gridStep;
         for (int x = 0; x <= grid.columns * gridStep; x += gridStep)
@@ -649,14 +662,36 @@ int iconAt(int x, int y) {
     return -1;
 }
 
+void loadColors() {
+    const nigor_appearance::Tokens& t = nigor_appearance::tokens(nigor_appearance::light());
+    cBg = hexColor(bgColor.c_str(), BlackPixel(dpy, scr));
+    cLabel = hexColor(labelColor.c_str(), WhitePixel(dpy, scr));
+    cAccent = hexColor(accentColor.c_str(), cLabel);
+    cSel = hexColor(t.raised, cBg);
+    // O glifo é desenhado na cor da etiqueta (escolha do utilizador, pensada
+    // para o wallpaper): o azulejo usa a laca do tema que mais contrasta com ela.
+    const bool valid = labelColor.size() == 7 && labelColor[0] == '#' &&
+                       labelColor.find_first_not_of("0123456789abcdefABCDEF", 1) == std::string::npos;
+    const nigor_appearance::Tokens& dark = nigor_appearance::tokens(false);
+    const nigor_appearance::Tokens& day = nigor_appearance::tokens(true);
+    const nigor_appearance::Tokens& tile =
+        valid && nigor_appearance::contrast(labelColor.c_str(), day.surface) >
+                     nigor_appearance::contrast(labelColor.c_str(), dark.surface) ? day : dark;
+    cTile = hexColor(tile.surface, cBg);
+    cOutline = hexColor(t.outline, cBg);
+    cSheen = hexColor(tile.sheen, cOutline);
+    cRibbonHi = hexColor(t.accent, cAccent);
+    cMenuBg = hexColor(t.surface, cBg);
+    cMenuText = hexColor(t.text, cLabel);
+}
+
 void desktopMenu(int gx, int gy) {
     // menu simples override-redirect; seleção por clique
     const char* items[] = {"Abrir", "Renomear", "Criar pasta", "Criar ficheiro",
                            "Eliminar", "Organizar ícones"};
     int mw = 160, ih = 24, mh = 6 * ih + 4;
-    const unsigned long menuBg=hexColor(nigor_appearance::light() ? "#FFFFFF" : ember::surface,cBg);
-    const unsigned long menuText=hexColor(nigor_appearance::light() ? "#251B20" : ember::text,cLabel);
-    Window m = XCreateSimpleWindow(dpy, root, gx, gy, mw, mh, 1, cAccent, menuBg);
+    const unsigned long menuText=cMenuText;
+    Window m = XCreateSimpleWindow(dpy, root, gx, gy, mw, mh, 1, cOutline, cMenuBg);
     XSelectInput(dpy, m, ButtonPressMask | KeyPressMask | ExposureMask);
     XMapRaised(dpy, m);
     XGrabPointer(dpy, m, False, 0, GrabModeAsync, GrabModeAsync, None, None,
@@ -811,12 +846,7 @@ int main(int argc, char** argv) {
     readBarHidden();
 
     applyConfig();
-    cBg = hexColor(bgColor.c_str(), BlackPixel(dpy, scr));
-    cLabel = hexColor(labelColor.c_str(), WhitePixel(dpy, scr));
-    cAccent = hexColor(accentColor.c_str(), cLabel);
-    cSel = hexColor(nigor_appearance::light() ? "#EADFE5" : ember::raised, cBg);
-    cTile = hexColor(nigor_appearance::light() ? "#FFFFFF" : ember::surface, cBg);
-    cTileRaised = hexColor(nigor_appearance::light() ? "#EADFE5" : ember::raised, cBg);
+    loadColors();
     gc = XCreateGC(dpy, root, 0, nullptr);
     reloadFonts();
     updateIconMetrics();
@@ -857,12 +887,7 @@ int main(int argc, char** argv) {
             cancelIconDrag();
             readBarHidden();
             applyConfig();
-            cBg = hexColor(bgColor.c_str(), BlackPixel(dpy, scr));
-            cLabel = hexColor(labelColor.c_str(), WhitePixel(dpy, scr));
-            cAccent = hexColor(accentColor.c_str(), cLabel);
-            cSel = hexColor(nigor_appearance::light() ? "#EADFE5" : ember::raised,cBg);
-            cTile = hexColor(nigor_appearance::light() ? "#FFFFFF" : ember::surface,cBg);
-            cTileRaised = cSel;
+            loadColors();
             reloadFonts();
             updateIconMetrics();
             clampIconAll();
