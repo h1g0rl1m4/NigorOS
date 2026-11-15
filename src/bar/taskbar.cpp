@@ -1980,6 +1980,29 @@ void startSecurityPoller() {
         cybersafe::Client{}, std::chrono::seconds(60), [] { gSecurityFresh = true; });
     gSecurityPoller->start();
 }
+// Durante um jogo em ecrã inteiro a barra não consulta o CyberSafe (o cliente é um
+// processo Node: picos de CPU a cada minuto). A consulta pendente acaba noutra thread.
+bool gameCheckPending = false;   // um evento chegou dentro dos 250 ms: rever no batimento
+bool activeIsFullscreen() {
+    const Window w = activeWindow();
+    if (!w) return false;
+    Atom type = None; int fmt = 0; unsigned long n = 0, after = 0; unsigned char* p = nullptr;
+    bool full = false;
+    const Atom fs = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
+    if (XGetWindowProperty(dpy, w, XInternAtom(dpy, "_NET_WM_STATE", False), 0, 32, False, XA_ATOM, &type,
+                           &fmt, &n, &after, &p) == Success && p && fmt == 32)
+        for (unsigned long i = 0; i < n; ++i) full = full || reinterpret_cast<Atom*>(p)[i] == fs;
+    if (p) XFree(p);
+    return full;
+}
+void pauseSecurityForGames() {
+    const bool game = activeIsFullscreen();
+    if (game && gSecurityPoller) {
+        std::thread([p = std::move(gSecurityPoller)]() mutable { p.reset(); }).detach();
+    } else if (!game) {
+        startSecurityPoller();
+    }
+}
 // Lê o último estado quando a thread trouxe um novo; true se o ponto mudou.
 bool readSecurityTone() {
     if (!gSecurityPoller || !gSecurityFresh.exchange(false)) return false;
@@ -2586,6 +2609,16 @@ int main(int argc, char** argv) {
             if (nigor_bar::eventNeedsRedraw(ev.type, eventWindow, eventAtom, barWin,
                                     RootWindow(dpy, scr), aClientList, aActive))
                 dirty = true;
+            // Mudou a janela ativa, ou uma janela mudou de tamanho (entrar/sair de ecrã
+            // inteiro): revê a pausa do CyberSafe, no máximo 4 vezes por segundo.
+            if ((ev.type == PropertyNotify && ev.xproperty.window == RootWindow(dpy, scr) &&
+                 ev.xproperty.atom == aActive) ||
+                (ev.type == ConfigureNotify && ev.xconfigure.event == RootWindow(dpy, scr))) {
+                static auto lastCheck = std::chrono::steady_clock::time_point{};
+                const auto now = std::chrono::steady_clock::now();
+                if (now - lastCheck >= std::chrono::milliseconds(250)) { lastCheck = now; pauseSecurityForGames(); }
+                else gameCheckPending = true;
+            }
             if (ev.type == ButtonPress) {
                 for (auto& c : cells)
                     if (ev.xbutton.x >= c.x && ev.xbutton.x < c.x + c.w) {
@@ -2643,6 +2676,7 @@ int main(int argc, char** argv) {
             else if (tipShown >= 0) updateTooltip(-2);
         }
         int fd = ConnectionNumber(dpy);
+        if (gameCheckPending) { gameCheckPending = false; pauseSecurityForGames(); }
         tipTick();
         // Acordar só o necessário: escondida, espreita a borda a cada 100 ms; visível,
         // o rato a sair da barra (LeaveNotify) acorda o ciclo e o temporizador de 150 ms

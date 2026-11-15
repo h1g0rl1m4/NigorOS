@@ -150,7 +150,11 @@ fi
 # 0. Iniciar Compositor para eliminar flickering e rastros pretos (zero-tearing)
 # Sem VSync: evita que o compositor espere pelo próximo frame durante
 # arrastos rápidos, algo especialmente perceptível dentro da VirtualBox.
-picom -b --backend xrender --vsync --no-fading-openclose 2>/dev/null || picom -b --no-vsync 2>/dev/null || true
+# Configuração própria (etc/nigor/picom.conf): igual à do sistema mais unredir-if-possible,
+# para um jogo em ecrã inteiro ir direto ao ecrã sem passar pelo compositor.
+PICOM_CONF=/nigor/etc/nigor/picom.conf
+[ -f "$PICOM_CONF" ] || PICOM_CONF=/etc/xdg/picom.conf
+picom -b --config "$PICOM_CONF" --backend xrender --vsync --no-fading-openclose 2>/dev/null || picom -b --no-vsync 2>/dev/null || true
 
 # 1. Carregar papel de parede configurado
 if [ -x /nigor/bin/nigor-wallpaper-init ]; then

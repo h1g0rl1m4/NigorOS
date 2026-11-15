@@ -29,6 +29,8 @@
 #include <cstdarg>
 #include <cstring>
 #include <map>
+#include <fcntl.h>
+#include <sys/wait.h>
 #include <string>
 #include <vector>
 
@@ -280,6 +282,7 @@ bool readBarVisibility() {
 
 void updateConfinement();
 void setFullscreen(Frame& f, bool on);
+void gameMode(Window client, bool on);
 // Átomos _NIGOR_BAR_HIDDEN_<x>_<y> (barras dos ecrãs secundários), com cache.
 std::map<Atom, bool> gBarAtomCache;
 bool isSecondaryBarAtom(Atom a) {
@@ -804,6 +807,7 @@ void unframeWindow(Window c, bool destroyed = false) {
     if (it == frames.end()) return;
     if (gResize == &it->second) endResize();
     Frame f = it->second;
+    gameMode(c, false);   // um jogo que fecha em ecrã inteiro sai do modo de jogo
     frameToClient.erase(f.frame);
     frames.erase(it);
     if (!destroyed) {
@@ -958,8 +962,46 @@ void onBarVisibility() {
 }
 
 // ---------- ecrã inteiro e rato preso ao ecrã do jogo ----------
+// Modo de jogo: uma janela que pede ecrã inteiro é registada no gamemode (Feral), se
+// estiver instalado; enquanto houver uma, o processador fica em desempenho. O pedido
+// vai por D-Bus num processo à parte (gdbus), por isso o WM nunca espera por ele.
+std::map<Window, long> gGamePids;
+void gameMode(Window client, bool on) {
+    if (on == (gGamePids.count(client) > 0)) return;
+    long pid = 0;
+    if (on) {
+        Atom type = None; int fmt = 0; unsigned long n = 0, after = 0; unsigned char* p = nullptr;
+        if (XGetWindowProperty(dpy, client, XInternAtom(dpy, "_NET_WM_PID", False), 0, 1, False, XA_CARDINAL,
+                               &type, &fmt, &n, &after, &p) == Success && p && n == 1 && fmt == 32)
+            pid = *reinterpret_cast<long*>(p);
+        if (p) XFree(p);
+        if (pid <= 1) return;   // sem PID não há a quem dar o modo de jogo
+        gGamePids[client] = pid;
+    } else {
+        pid = gGamePids[client];
+        gGamePids.erase(client);
+    }
+    if (access("/usr/bin/gamemoded", X_OK) != 0 || access("/usr/bin/gdbus", X_OK) != 0) return;
+    const std::string method = std::string("com.feralinteractive.GameMode.") + (on ? "RegisterGame" : "UnregisterGame");
+    const std::string arg = std::to_string(pid);
+    const pid_t child = fork();
+    if (child == 0) {
+        if (fork() == 0) {
+            const int null = open("/dev/null", O_RDWR);
+            if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); }
+            execl("/usr/bin/gdbus", "gdbus", "call", "--session", "--dest", "com.feralinteractive.GameMode",
+                  "--object-path", "/com/feralinteractive/GameMode", "--method", method.c_str(), arg.c_str(),
+                  static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (child > 0) waitpid(child, nullptr, 0);
+}
+
 void setFullscreen(Frame& f, bool on) {
     if (on == f.fullscreen) return;
+    gameMode(f.client, on);
     if (on) {
         if (!f.maximized) saveRestoreGeometry(f);
         const auto m = nigor_display::containing(dpy, {f.x, f.y, f.w, f.h});
