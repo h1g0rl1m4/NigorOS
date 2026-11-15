@@ -981,15 +981,12 @@ void setFullscreen(Frame& f, bool on) {
     XFlush(dpy);
 }
 
-// Enquanto a janela ativa é um jogo em ecrã inteiro (ou uma janela sem moldura que
-// cobre o ecrã todo), o rato não sai desse ecrã. Barreiras XFixes: não roubam o rato
+// Enquanto a janela ativa está em ecrã inteiro (_NET_WM_STATE_FULLSCREEN, o que os
+// jogos pedem), o rato não sai desse ecrã. Só o pedido explícito conta: uma janela
+// sem moldura maximizada (Electron, browsers) também cobre o ecrã e não é um jogo. Barreiras XFixes: não roubam o rato
 // à aplicação. Minimizar, mudar de janela ou de área solta-o.
 bool gHasBarriers = false;
 std::vector<PointerBarrier> gBarriers;
-bool coversMonitor(const Frame& f) {
-    const auto m = nigor_display::containing(dpy, {f.x, f.y, f.w, f.h});
-    return f.x <= m.x && f.y <= m.y && f.x + f.w >= m.x + m.w && f.y + f.h >= m.y + m.h;
-}
 void updateConfinement() {
     if (!gHasBarriers) return;
     for (const PointerBarrier b : gBarriers) XFixesDestroyPointerBarrier(dpy, b);
@@ -997,7 +994,7 @@ void updateConfinement() {
     const auto it = frames.find(activeClient);
     if (it == frames.end()) return;
     const Frame& f = it->second;
-    if (f.minimized || f.desktop != gDesktop || !(f.fullscreen || (f.bare && coversMonitor(f)))) return;
+    if (f.minimized || f.desktop != gDesktop || !f.fullscreen) return;
     if (nigor_display::monitors(dpy).size() < 2) return;
     const auto m = nigor_display::containing(dpy, {f.x, f.y, f.w, f.h});
     const int x2 = m.x + m.w, y2 = m.y + m.h;
