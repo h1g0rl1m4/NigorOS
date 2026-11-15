@@ -2644,7 +2644,12 @@ int main(int argc, char** argv) {
         }
         int fd = ConnectionNumber(dpy);
         tipTick();
-        audio.wait(fd, autoHide || tipActive() ? 50 : 500);
+        // Acordar só o necessário: escondida, espreita a borda a cada 100 ms; visível,
+        // o rato a sair da barra (LeaveNotify) acorda o ciclo e o temporizador de 150 ms
+        // corre a 50 ms; parada, 500 ms chegam para o relógio e as leituras.
+        const int wakeMs = tipActive() || (autoHide && autoHideAwayTiming) ? 50
+                         : autoHide && barHidden() ? 100 : 500;
+        audio.wait(fd, wakeMs);
         if (std::chrono::steady_clock::now() > deadline) {
             blitFree();
             return 0;

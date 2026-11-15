@@ -121,8 +121,9 @@ elif [ -x "$USER_HOME/nigor-resolution" ]; then
 fi
 if [ -n "$RES_BIN" ]; then
     "$RES_BIN" >/dev/null 2>&1
-    # watcher: readapta quando o ecrã muda (monitor trocado, hotplug)
-    nohup "$RES_BIN" watch 1 >/dev/null 2>&1 &
+    # Sem "watch": perguntava ao xrandr de segundo a segundo (sonda os ecrãs e lê o
+    # EDID pelo cabo). O nigor-display watch (mais abaixo) reage por eventos RandR
+    # a cabos e mudanças de tamanho, e volta a gerar o fundo.
 fi
 # (wm-sync removido: o nigor-wm v2 tem reflow nativo; manter ambos duplica controlo)
 sleep 0.5

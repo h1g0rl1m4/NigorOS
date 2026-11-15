@@ -717,6 +717,11 @@ int main(int argc, char** argv) {
     for (const auto& o : outputs(d)) connected += o.connected;
     if (connected > 1) run(plan(savedMode(), outputs(d), savedSide()));
     ensureBars(d);
+    // O fundo é uma imagem do tamanho do ecrã: quando o tamanho total muda (modo,
+    // cabo, VirtualBox a redimensionar) volta a ser gerado. Antes era o
+    // nigor-resolution watch a fazê-lo, a perguntar ao xrandr de segundo a segundo.
+    auto rootSize = [&] { const auto r = nigor_display::rootRect(d); return std::make_pair(r.w, r.h); };
+    auto lastSize = rootSize();
     for (;;) {
         XEvent e;
         XNextEvent(d, &e);
@@ -730,5 +735,13 @@ int main(int argc, char** argv) {
             run(plan(savedMode(), outs, savedSide()));
         }
         ensureBars(d);
+        if (rootSize() != lastSize) {
+            lastSize = rootSize();
+            const char* local = std::getenv("NIGOR_LOCAL");
+            const std::string init = std::string(local && *local ? local : "/nigor") + "/bin/nigor-wallpaper-init";
+            const pid_t pid = fork();
+            if (pid == 0) { execl(init.c_str(), init.c_str(), static_cast<char*>(nullptr)); _exit(127); }
+            if (pid > 0) waitpid(pid, nullptr, 0);
+        }
     }
 }

@@ -32,6 +32,7 @@
 #include <map>
 #include <vector>
 
+#include <poll.h>
 #include <unistd.h>
 
 namespace {
@@ -203,11 +204,13 @@ GLXContext ctx = nullptr;
 Window overlay = 0;
 GLuint tex = 0;
 bool glReady = false, glFailed = false;
+bool glTouched = false;   // o driver já foi carregado (mesmo que o contexto tenha falhado)
 
 int xerror(Display*, XErrorEvent*) { return 0; }  // janelas fecham a meio de um arrasto
 
 bool initGL() {
     if (glReady || glFailed) return glReady;
+    glTouched = true;
     glFailed = true;
     const char* ext = glXQueryExtensionsString(dpy, scr);
     if (!ext || !strstr(ext, "GLX_EXT_texture_from_pixmap")) {
@@ -528,9 +531,32 @@ int main(int argc, char** argv) {
     bool on = enabled();
     std::map<Window, Rect> known;  // última geometria vista de cada janela de topo
 
+    auto idleSince = std::chrono::steady_clock::now();
     while (!quit) {
         // Parado, espera por eventos; a animar, corre a ~120 quadros/s.
         while (!quit && (XPending(dpy) || !drag.frame)) {
+            // O OpenGL (driver: ~30 MB, quase tudo LLVM) só carrega no primeiro arrasto e
+            // não há forma de o descarregar. Depois de 60 s sem arrastar, o programa
+            // recomeça-se a si próprio (mesmo PID) e volta a ocupar ~2 MB.
+            if (glTouched && !drag.frame && !XPending(dpy)) {
+                const char* t = getenv("NIGOR_WOBBLY_IDLE");   // segundos; só para ensaios
+                const auto left = std::chrono::seconds(t ? std::max(1, atoi(t)) : 60) -
+                                  (std::chrono::steady_clock::now() - idleSince);
+                pollfd fd{ConnectionNumber(dpy), POLLIN, 0};
+                if (left <= std::chrono::milliseconds(0) ||
+                    poll(&fd, 1, (int)std::chrono::duration_cast<std::chrono::milliseconds>(left).count()) == 0) {
+                    fprintf(stderr, "nigor-wobbly: sem arrastos há algum tempo, a libertar o OpenGL\n");
+                    if (overlay) XDestroyWindow(dpy, overlay);
+                    XCloseDisplay(dpy);   // larga a seleção _NIGOR_WOBBLY antes do exec
+                    // Pelo caminho real (não /proc/self/exe): o nome do processo continua
+                    // nigor-wobbly e o pkill -x das Definições/instalação continua a encontrá-lo.
+                    char self[4096];
+                    const ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+                    if (n > 0) { self[n] = '\0'; execv(self, argv); }
+                    _exit(1);             // sem exec não há wobbly: a sessão não depende dele
+                }
+                continue;
+            }
             XEvent ev;
             XNextEvent(dpy, &ev);
             if (nigor_appearance::changed(dpy, ev)) {
@@ -561,6 +587,7 @@ int main(int argc, char** argv) {
         if (drag.frame) {
             animate();
             usleep(8000);
+            idleSince = std::chrono::steady_clock::now();
         }
     }
     endDrag();
