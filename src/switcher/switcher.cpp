@@ -64,28 +64,29 @@ Layout layoutCards(const std::vector<int>& widths, int thumbH, int maxWidth) {
     return l;
 }
 
-// Álbum vertical ([window_manager] switcher_layout=vertical): uma coluna encostada
-// à esquerda do ecrã; o cartão do meio é o escolhido (escala 1) e os outros vão
-// encolhendo até aos extremos. `pos` é a posição (fracionária durante a animação).
+// Álbum: o cartão do meio é o escolhido (escala 1) e os outros vão encolhendo até
+// aos extremos. [window_manager] switcher_layout: vertical = coluna encostada à
+// esquerda do ecrã; horizontal = fila ao centro. `pos` é a posição (fracionária
+// durante a animação). Slot.y/h são o início e o tamanho ao longo do eixo do álbum.
 struct Slot { int y = 0, h = 0; double scale = 1; };
 double albumScale(double distance) { return std::max(0.3, 1.0 - 0.28 * std::fabs(distance)); }
-std::vector<Slot> albumSlots(int n, double pos, int thumb, int height) {
+std::vector<Slot> albumSlots(int n, double pos, int base, int fixed, int length) {
     std::vector<Slot> slots((size_t)n);
     std::vector<double> centre((size_t)n);
     double y = 0;
     for (int i = 0; i < n; ++i) {
         Slot& s = slots[(size_t)i];
         s.scale = albumScale(i - pos);
-        s.h = kHeader + (int)(thumb * s.scale) + 2 * kInner;
+        s.h = fixed + (int)(base * s.scale);
         centre[(size_t)i] = y + s.h / 2.0;
         s.y = (int)y;
         y += s.h + kGap;
     }
     if (!n) return slots;
-    // O ponto `pos` (entre os centros dos dois cartões vizinhos) fica a meio da altura.
+    // O ponto `pos` (entre os centros dos dois cartões vizinhos) fica a meio do eixo.
     const int a = std::clamp((int)std::floor(pos), 0, n - 1), b = std::min(a + 1, n - 1);
     const double t = std::clamp(pos - a, 0.0, 1.0);
-    const int shift = (int)std::lround(height / 2.0 - (centre[(size_t)a] * (1 - t) + centre[(size_t)b] * t));
+    const int shift = (int)std::lround(length / 2.0 - (centre[(size_t)a] * (1 - t) + centre[(size_t)b] * t));
     for (Slot& s : slots) s.y += shift;
     return slots;
 }
@@ -281,57 +282,47 @@ void drawCard(Picture dst, Drawable d, GC gc, const Item& it, int x, int y, int 
     XRenderFreePicture(dpy, src);
 }
 
-void draw(Drawable d) {
-    GC gc = XCreateGC(dpy, d, 0, nullptr);
-    Picture dst = XRenderCreatePicture(
-        dpy, d, XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr)), 0, nullptr);
-    panel(d, gc);
-    for (size_t i = 0; i < items.size(); ++i)
-        drawCard(dst, d, gc, items[i], lay.cards[i].x, lay.cards[i].y, lay.cards[i].w, thumbH, (int)i == sel);
-    XRenderFreePicture(dpy, dst);
-    XFreeGC(dpy, gc);
-}
-
 // Álbum: só os cartões que cabem; guarda onde ficaram para o clique.
 struct Placed { int index, x, y, w, h; };
 std::vector<Placed> placed;
 int albumThumb = 160;
+bool sideways = false;   // álbum horizontal
 void drawAlbum(Drawable d, double pos) {
     GC gc = XCreateGC(dpy, d, 0, nullptr);
     Picture dst = XRenderCreatePicture(
         dpy, d, XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr)), 0, nullptr);
     panel(d, gc);
     placed.clear();
-    const std::vector<Slot> slots = albumSlots((int)items.size(), pos, albumThumb, lay.height);
-    const int full = lay.width - 2 * kPad;
+    const int full = albumThumb * 16 / 10 + 2 * kInner;   // largura do cartão em tamanho inteiro
+    const int length = sideways ? lay.width : lay.height;
+    const std::vector<Slot> slots = sideways
+        ? albumSlots((int)items.size(), pos, full - 2 * kInner, 2 * kInner, length)
+        : albumSlots((int)items.size(), pos, albumThumb, kHeader + 2 * kInner, length);
     for (size_t i = 0; i < items.size(); ++i) {
         const Slot& s = slots[i];
-        if (s.y + s.h < 8 || s.y > lay.height - 8) continue;   // fora do painel (os das pontas saem cortados)
-        const int w = std::max(60, (int)(full * s.scale));
-        const int x = (lay.width - w) / 2;
-        drawCard(dst, d, gc, items[i], x, s.y, w, s.h - kHeader - 2 * kInner, (int)i == sel);
-        placed.push_back({(int)i, x, s.y, w, s.h});
+        if (s.y + s.h < 8 || s.y > length - 8) continue;   // fora do painel (os das pontas saem cortados)
+        const int th = (int)(albumThumb * s.scale);
+        const int w = sideways ? s.h : std::max(60, (int)(full * s.scale));
+        const int h = kHeader + th + 2 * kInner;
+        const int x = sideways ? s.y : (lay.width - w) / 2;
+        const int y = sideways ? (lay.height - h) / 2 : s.y;
+        drawCard(dst, d, gc, items[i], x, y, w, th, (int)i == sel);
+        placed.push_back({(int)i, x, y, w, h});
     }
     XRenderFreePicture(dpy, dst);
     XFreeGC(dpy, gc);
 }
 
-bool album = false;
 void computeLayout(const nigor_display::Rect& mon) {
-    album = nigor_appearance::setting("window_manager", "switcher_layout") == "vertical";
-    if (album) {
-        albumThumb = std::clamp(mon.h / 6, 110, 200);
-        lay = Layout{};
+    sideways = nigor_appearance::setting("window_manager", "switcher_layout") != "vertical";
+    albumThumb = std::clamp(mon.h / 6, 110, 200);
+    lay = Layout{};
+    if (sideways) {
+        lay.width = mon.w * 86 / 100;
+        lay.height = kHeader + albumThumb + 2 * kInner + 2 * kPad;
+    } else {
         lay.width = albumThumb * 16 / 10 + 2 * kInner + 2 * kPad;
         lay.height = mon.h * 86 / 100;
-        return;
-    }
-    for (thumbH = std::clamp(mon.h / 6, 90, 200);; thumbH = thumbH * 4 / 5) {
-        std::vector<int> widths;
-        for (auto& it : items)
-            widths.push_back(std::clamp(it.w * thumbH / it.h, thumbH * 4 / 5, thumbH * 2));
-        lay = layoutCards(widths, thumbH, mon.w * 85 / 100);
-        if (lay.height <= mon.h * 85 / 100 || thumbH < 70) break;
     }
 }
 
@@ -362,7 +353,7 @@ int activate() {
 
 int dump(const char* path) {
     Pixmap pm = XCreatePixmap(dpy, root, lay.width, lay.height, DefaultDepth(dpy, scr));
-    if (album) drawAlbum(pm, sel); else draw(pm);
+    drawAlbum(pm, sel);
     XImage* img = XGetImage(dpy, pm, 0, 0, lay.width, lay.height, AllPlanes, ZPixmap);
     FILE* f = img ? fopen(path, "wb") : nullptr;
     if (!f) return 1;
@@ -395,14 +386,14 @@ int selftest() {
     check(wrap.cards[2].y > wrap.cards[0].y && wrap.cards[1].y == wrap.cards[0].y,
           "terceiro cartão passa para a segunda linha");
     check(wrap.cards[2].x > wrap.cards[0].x, "linha incompleta fica centrada");
-    const auto al = albumSlots(7, 3.0, 200, 1000);
+    const auto al = albumSlots(7, 3.0, 200, kHeader + 2 * kInner, 1000);
     check(al[3].scale == 1.0 && std::abs(al[3].y + al[3].h / 2 - 500) <= 1, "álbum: o escolhido fica a meio, em tamanho inteiro");
     check(al[2].scale < al[3].scale && al[1].scale < al[2].scale && al[0].scale < al[1].scale &&
           al[4].scale == al[2].scale && al[6].scale == al[0].scale, "álbum: encolhe por igual para cima e para baixo");
     check(al[2].y + al[2].h <= al[3].y && al[3].y + al[3].h <= al[4].y, "álbum: os cartões não se sobrepõem");
-    const auto mid = albumSlots(7, 3.5, 200, 1000);
+    const auto mid = albumSlots(7, 3.5, 200, kHeader + 2 * kInner, 1000);
     check(mid[3].scale == mid[4].scale && mid[3].scale < 1.0, "álbum: a meio do deslize os dois vizinhos têm o mesmo tamanho");
-    check(albumSlots(0, 0, 200, 1000).empty() && albumScale(50) == 0.3, "álbum: vazio e escala mínima");
+    check(albumSlots(0, 0, 200, 0, 1000).empty() && albumScale(50) == 0.3, "álbum: vazio e escala mínima");
     check(pickIcon({16, 16}, 48).empty(), "ícone com dados em falta é ignorado");
     std::vector<unsigned long> two(2 + 1 + 2 + 4, 0);
     two[0] = 1; two[1] = 1; two[3] = 2; two[4] = 2;
@@ -653,7 +644,7 @@ int main(int argc, char** argv) {
     sa.override_redirect = True;
     sa.background_pixel = cPanel;
     sa.event_mask = KeyPressMask | KeyReleaseMask | ButtonPressMask | ExposureMask;
-    Window win = XCreateWindow(dpy, root, album ? mon.x + 12 : mon.x + (mon.w - lay.width) / 2,
+    Window win = XCreateWindow(dpy, root, sideways ? mon.x + (mon.w - lay.width) / 2 : mon.x + 12,
                                mon.y + (mon.h - lay.height) / 2, lay.width, lay.height, 0,
                                CopyFromParent, InputOutput, CopyFromParent,
                                CWOverrideRedirect | CWBackPixel | CWEventMask, &sa);
@@ -688,13 +679,13 @@ int main(int argc, char** argv) {
     Time lastWheel = 0;
     for (;;) {
         if (dirty && !XPending(dpy)) {
-            if (album) drawAlbum(buf, pos); else draw(buf);
+            drawAlbum(buf, pos);
             XCopyArea(dpy, buf, win, gc, 0, 0, lay.width, lay.height, 0, 0);
             XFlush(dpy);
             dirty = false;
         }
         // A deslizar: um quadro a cada ~16 ms sem ficar preso à espera de eventos.
-        if (album && pos != sel && !XPending(dpy)) {
+        if (pos != sel && !XPending(dpy)) {
             pollfd fd{ConnectionNumber(dpy), POLLIN, 0};
             if (poll(&fd, 1, 16) == 0) {
                 pos += (sel - pos) * 0.3;
@@ -728,24 +719,12 @@ int main(int argc, char** argv) {
                 dirty = true;
             }
         } else if (ev.type == ButtonPress && ev.xbutton.button == Button1) {
-            if (album) {
-                for (const Placed& c : placed)
-                    if (ev.xbutton.x >= c.x && ev.xbutton.x < c.x + c.w && ev.xbutton.y >= c.y &&
-                        ev.xbutton.y < c.y + c.h) {
-                        sel = c.index;
-                        return activate();
-                    }
-                return 0;
-            }
-            const int cardH = kHeader + thumbH + 2 * kInner;
-            for (int i = 0; i < n; ++i) {
-                const Card& c = lay.cards[i];
+            for (const Placed& c : placed)
                 if (ev.xbutton.x >= c.x && ev.xbutton.x < c.x + c.w && ev.xbutton.y >= c.y &&
-                    ev.xbutton.y < c.y + cardH) {
-                    sel = i;
+                    ev.xbutton.y < c.y + c.h) {
+                    sel = c.index;
                     return activate();
                 }
-            }
             return 0;  // clique fora dos cartões cancela
         }
     }
