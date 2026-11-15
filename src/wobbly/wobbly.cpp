@@ -38,15 +38,17 @@ namespace {
 
 // ---------- física (pura, testável sem X) ----------
 constexpr int G = 4;                 // grelha G x G de pontos
-constexpr double kHome = 30.0;       // mola fraca para a posição de repouso
-// Mola entre vizinhos e amortecimento seguem [window_manager] wobbly_intensity
-// (1 = quase rígida, 10 = muito gelatinosa; 5 = os valores originais 220 / 7).
-double kSpring = 220.0;
+// Molas e amortecimento seguem [window_manager] wobbly_intensity
+// (1 = quase rígida, 10 = muito gelatinosa; 5 = os valores originais 30 / 220 / 7).
+// A escala é larga de propósito: com passos pequenos a diferença não se via.
+double kHome = 30.0;       // mola para a posição de repouso
+double kSpring = 220.0;    // mola entre vizinhos
 double kFriction = 7.0;
 void setIntensity(int level) {
     level = std::clamp(level, 1, 10);
-    kSpring = 220.0 * std::pow(0.8, level - 5);    // 1: 537 … 10: 72
-    kFriction = 7.0 * std::pow(0.85, level - 5);   // 1: 13,4 … 10: 3,1
+    kHome = 30.0 * std::pow(0.72, level - 5);      // 1: 112 … 10: 5,8
+    kSpring = 220.0 * std::pow(0.62, level - 5);   // 1: 1489 … 10: 20
+    kFriction = 7.0 * std::pow(0.78, level - 5);   // 1: 18,9 … 10: 2,0
 }
 constexpr double kStep = 1.0 / 120;  // passo fixo de simulação (s)
 

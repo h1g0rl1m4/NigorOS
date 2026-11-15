@@ -16,6 +16,7 @@
 #include "text.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include <poll.h>
 #include <unistd.h>
 
 namespace {
@@ -36,17 +38,14 @@ struct Layout { int width = 0, height = 0; std::vector<Card> cards; };
 constexpr int kPad = 16, kGap = 10, kInner = 8, kHeader = 28;
 
 // Cartões em linhas centradas; `widths` são as larguras das miniaturas.
-// `vertical` ([window_manager] switcher_layout=vertical): uma coluna, um cartão
-// por linha, todos com a largura do mais largo.
-Layout layoutCards(const std::vector<int>& widths, int thumbH, int maxWidth, bool vertical = false) {
+Layout layoutCards(const std::vector<int>& widths, int thumbH, int maxWidth) {
     Layout l;
     const int cardH = kHeader + thumbH + 2 * kInner;
-    const int column = widths.empty() ? 0 : *std::max_element(widths.begin(), widths.end());
     std::vector<std::pair<size_t, int>> rows;  // (primeiro índice, largura da linha)
     int x = 0;
     for (size_t i = 0; i < widths.size(); ++i) {
-        const int cw = (vertical ? column : widths[i]) + 2 * kInner;
-        if (rows.empty() || vertical || x + kGap + cw > maxWidth - 2 * kPad) { rows.push_back({i, 0}); x = 0; }
+        const int cw = widths[i] + 2 * kInner;
+        if (rows.empty() || x + kGap + cw > maxWidth - 2 * kPad) { rows.push_back({i, 0}); x = 0; }
         else x += kGap;
         l.cards.push_back({x, (int)(rows.size() - 1) * (cardH + kGap), cw});
         x += cw;
@@ -63,6 +62,32 @@ Layout layoutCards(const std::vector<int>& widths, int thumbH, int maxWidth, boo
     l.width += 2 * kPad;
     l.height = (int)rows.size() * (cardH + kGap) - kGap + 2 * kPad;
     return l;
+}
+
+// Álbum vertical ([window_manager] switcher_layout=vertical): uma coluna encostada
+// à esquerda do ecrã; o cartão do meio é o escolhido (escala 1) e os outros vão
+// encolhendo até aos extremos. `pos` é a posição (fracionária durante a animação).
+struct Slot { int y = 0, h = 0; double scale = 1; };
+double albumScale(double distance) { return std::max(0.3, 1.0 - 0.28 * std::fabs(distance)); }
+std::vector<Slot> albumSlots(int n, double pos, int thumb, int height) {
+    std::vector<Slot> slots((size_t)n);
+    std::vector<double> centre((size_t)n);
+    double y = 0;
+    for (int i = 0; i < n; ++i) {
+        Slot& s = slots[(size_t)i];
+        s.scale = albumScale(i - pos);
+        s.h = kHeader + (int)(thumb * s.scale) + 2 * kInner;
+        centre[(size_t)i] = y + s.h / 2.0;
+        s.y = (int)y;
+        y += s.h + kGap;
+    }
+    if (!n) return slots;
+    // O ponto `pos` (entre os centros dos dois cartões vizinhos) fica a meio da altura.
+    const int a = std::clamp((int)std::floor(pos), 0, n - 1), b = std::min(a + 1, n - 1);
+    const double t = std::clamp(pos - a, 0.0, 1.0);
+    const int shift = (int)std::lround(height / 2.0 - (centre[(size_t)a] * (1 - t) + centre[(size_t)b] * t));
+    for (Slot& s : slots) s.y += shift;
+    return slots;
 }
 
 // ---------- X ----------
@@ -201,76 +226,111 @@ void drawIcon(Picture dst, const Item& it, int x, int y, int size, Drawable d, G
     XFreePixmap(dpy, pm);
 }
 
-void draw(Drawable d) {
-    GC gc = XCreateGC(dpy, d, 0, nullptr);
-    Picture dst = XRenderCreatePicture(
-        dpy, d, XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr)), 0, nullptr);
-    // Painel de laca: contorno, superfície e o fio de luz no topo.
+// Painel de laca: contorno, superfície e o fio de luz no topo.
+void panel(Drawable d, GC gc) {
     XSetForeground(dpy, gc, cOutline);
     XFillRectangle(dpy, d, gc, 0, 0, lay.width, lay.height);
     ember::rounded(dpy, d, gc, 1, 1, lay.width - 2, lay.height - 2, nigor_appearance::r2 - 1, cPanel);
     XSetForeground(dpy, gc, cSheen);
     XDrawLine(dpy, d, gc, nigor_appearance::r2, 1, lay.width - nigor_appearance::r2 - 1, 1);
-    const int cardH = kHeader + thumbH + 2 * kInner;
-    for (size_t i = 0; i < items.size(); ++i) {
-        const Item& it = items[i];
-        const Card& c = lay.cards[i];
-        const bool on = (int)i == sel;
-        if (on) {
-            // Escolhida: sobe um degrau de tom e leva a fita na base.
-            ember::rounded(dpy, d, gc, c.x, c.y, c.w, cardH, nigor_appearance::r1, cCardSel);
-            XSetForeground(dpy, gc, cSheen);
-            XDrawLine(dpy, d, gc, c.x + nigor_appearance::r1, c.y, c.x + c.w - nigor_appearance::r1 - 1, c.y);
-            XSetForeground(dpy, gc, cRibbon);
-            XFillRectangle(dpy, d, gc, c.x + kInner, c.y + cardH + 1, c.w - 2 * kInner, 3);
-            XSetForeground(dpy, gc, cRibbonHi);
-            XDrawLine(dpy, d, gc, c.x + kInner, c.y + cardH + 1, c.x + c.w - kInner - 1, c.y + cardH + 1);
-        }
-        // cabeçalho: ícone + título truncado
-        drawIcon(dst, it, c.x + kInner, c.y + (kHeader - 16) / 2 + 2, 16, d, gc);
-        std::string t = it.title;
-        const int room = c.w - 2 * kInner - 24;
-        t = nigor_text::fit(dpy, font, t, room);
-        XSetForeground(dpy, gc, on ? cText : cMuted);
-        nigor_text::draw(dpy, d, gc, font, c.x + kInner + 24,
-                         nigor_text::baseline(c.y + 2, kHeader, font), t);
-        // miniatura: cabe inteira na área, centrada
-        const int ax = c.x + kInner, ay = c.y + kHeader + kInner, aw = c.w - 2 * kInner;
-        XSetForeground(dpy, gc, cThumbBg);
-        XFillRectangle(dpy, d, gc, ax, ay, aw, thumbH);
-        if (it.minimized) {
-            const int s = std::min(64, thumbH / 2);
-            drawIcon(dst, it, ax + (aw - s) / 2, ay + (thumbH - s) / 2 - 8, s, d, gc);
-            const char* label = "minimizada";
-            XSetForeground(dpy, gc, cMuted);
+}
+
+// Um cartão (cabeçalho + miniatura de altura `th`) em (x, y) com largura w.
+void drawCard(Picture dst, Drawable d, GC gc, const Item& it, int x, int y, int w, int th0, bool on) {
+    const int cardH = kHeader + th0 + 2 * kInner;
+    if (on) {
+        // Escolhida: sobe um degrau de tom e leva a fita na base.
+        ember::rounded(dpy, d, gc, x, y, w, cardH, nigor_appearance::r1, cCardSel);
+        XSetForeground(dpy, gc, cSheen);
+        XDrawLine(dpy, d, gc, x + nigor_appearance::r1, y, x + w - nigor_appearance::r1 - 1, y);
+        XSetForeground(dpy, gc, cRibbon);
+        XFillRectangle(dpy, d, gc, x + kInner, y + cardH + 1, w - 2 * kInner, 3);
+        XSetForeground(dpy, gc, cRibbonHi);
+        XDrawLine(dpy, d, gc, x + kInner, y + cardH + 1, x + w - kInner - 1, y + cardH + 1);
+    }
+    // cabeçalho: ícone + título truncado
+    drawIcon(dst, it, x + kInner, y + (kHeader - 16) / 2 + 2, 16, d, gc);
+    XSetForeground(dpy, gc, on ? cText : cMuted);
+    nigor_text::draw(dpy, d, gc, font, x + kInner + 24, nigor_text::baseline(y + 2, kHeader, font),
+                     nigor_text::fit(dpy, font, it.title, w - 2 * kInner - 24));
+    // miniatura: cabe inteira na área, centrada
+    const int ax = x + kInner, ay = y + kHeader + kInner, aw = w - 2 * kInner;
+    XSetForeground(dpy, gc, cThumbBg);
+    XFillRectangle(dpy, d, gc, ax, ay, aw, th0);
+    if (it.minimized) {
+        const int sz = std::min(64, th0 / 2);
+        drawIcon(dst, it, ax + (aw - sz) / 2, ay + (th0 - sz) / 2 - 8, sz, d, gc);
+        const char* label = "minimizada";
+        XSetForeground(dpy, gc, cMuted);
+        if (th0 > 60)
             nigor_text::draw(dpy, d, gc, font, ax + (aw - nigor_text::width(dpy, font, label)) / 2,
-                             ay + thumbH - 10, label);
-            continue;
-        }
-        const double k = std::min((double)aw / it.w, (double)thumbH / it.h);
-        const int tw = std::max(1, (int)(it.w * k)), th = std::max(1, (int)(it.h * k));
-        XRenderPictureAttributes pa{};
-        pa.subwindow_mode = IncludeInferiors;
-        // shortcut: lê o conteúdo guardado pelo compositor (picom); sem compositor
-        // as partes tapadas saem erradas — aí seria preciso XCompositeRedirect.
-        XRenderPictFormat* format = XRenderFindVisualFormat(dpy, it.visual);
-        if (!format) continue;
-        Picture src = XRenderCreatePicture(dpy, it.frame, format, CPSubwindowMode, &pa);
-        XRenderComposite(dpy, PictOpOver, scaled(src, it.w, it.h, tw, th), None, dst, 0, 0, 0, 0,
-                         ax + (aw - tw) / 2, ay + (thumbH - th) / 2, tw, th);
-        XRenderFreePicture(dpy, src);
+                             ay + th0 - 10, label);
+        return;
+    }
+    const double k = std::min((double)aw / it.w, (double)th0 / it.h);
+    const int tw = std::max(1, (int)(it.w * k)), th = std::max(1, (int)(it.h * k));
+    XRenderPictureAttributes pa{};
+    pa.subwindow_mode = IncludeInferiors;
+    // shortcut: lê o conteúdo guardado pelo compositor (picom); sem compositor
+    // as partes tapadas saem erradas — aí seria preciso XCompositeRedirect.
+    XRenderPictFormat* format = XRenderFindVisualFormat(dpy, it.visual);
+    if (!format) return;
+    Picture src = XRenderCreatePicture(dpy, it.frame, format, CPSubwindowMode, &pa);
+    XRenderComposite(dpy, PictOpOver, scaled(src, it.w, it.h, tw, th), None, dst, 0, 0, 0, 0,
+                     ax + (aw - tw) / 2, ay + (th0 - th) / 2, tw, th);
+    XRenderFreePicture(dpy, src);
+}
+
+void draw(Drawable d) {
+    GC gc = XCreateGC(dpy, d, 0, nullptr);
+    Picture dst = XRenderCreatePicture(
+        dpy, d, XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr)), 0, nullptr);
+    panel(d, gc);
+    for (size_t i = 0; i < items.size(); ++i)
+        drawCard(dst, d, gc, items[i], lay.cards[i].x, lay.cards[i].y, lay.cards[i].w, thumbH, (int)i == sel);
+    XRenderFreePicture(dpy, dst);
+    XFreeGC(dpy, gc);
+}
+
+// Álbum: só os cartões que cabem; guarda onde ficaram para o clique.
+struct Placed { int index, x, y, w, h; };
+std::vector<Placed> placed;
+int albumThumb = 160;
+void drawAlbum(Drawable d, double pos) {
+    GC gc = XCreateGC(dpy, d, 0, nullptr);
+    Picture dst = XRenderCreatePicture(
+        dpy, d, XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr)), 0, nullptr);
+    panel(d, gc);
+    placed.clear();
+    const std::vector<Slot> slots = albumSlots((int)items.size(), pos, albumThumb, lay.height);
+    const int full = lay.width - 2 * kPad;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const Slot& s = slots[i];
+        if (s.y + s.h < 8 || s.y > lay.height - 8) continue;   // fora do painel (os das pontas saem cortados)
+        const int w = std::max(60, (int)(full * s.scale));
+        const int x = (lay.width - w) / 2;
+        drawCard(dst, d, gc, items[i], x, s.y, w, s.h - kHeader - 2 * kInner, (int)i == sel);
+        placed.push_back({(int)i, x, s.y, w, s.h});
     }
     XRenderFreePicture(dpy, dst);
     XFreeGC(dpy, gc);
 }
 
+bool album = false;
 void computeLayout(const nigor_display::Rect& mon) {
-    const bool vertical = nigor_appearance::setting("window_manager", "switcher_layout") == "vertical";
-    for (thumbH = std::clamp(mon.h / (vertical ? 8 : 6), 90, 200);; thumbH = thumbH * 4 / 5) {
+    album = nigor_appearance::setting("window_manager", "switcher_layout") == "vertical";
+    if (album) {
+        albumThumb = std::clamp(mon.h / 6, 110, 200);
+        lay = Layout{};
+        lay.width = albumThumb * 16 / 10 + 2 * kInner + 2 * kPad;
+        lay.height = mon.h * 86 / 100;
+        return;
+    }
+    for (thumbH = std::clamp(mon.h / 6, 90, 200);; thumbH = thumbH * 4 / 5) {
         std::vector<int> widths;
         for (auto& it : items)
             widths.push_back(std::clamp(it.w * thumbH / it.h, thumbH * 4 / 5, thumbH * 2));
-        lay = layoutCards(widths, thumbH, mon.w * 85 / 100, vertical);
+        lay = layoutCards(widths, thumbH, mon.w * 85 / 100);
         if (lay.height <= mon.h * 85 / 100 || thumbH < 70) break;
     }
 }
@@ -302,7 +362,7 @@ int activate() {
 
 int dump(const char* path) {
     Pixmap pm = XCreatePixmap(dpy, root, lay.width, lay.height, DefaultDepth(dpy, scr));
-    draw(pm);
+    if (album) drawAlbum(pm, sel); else draw(pm);
     XImage* img = XGetImage(dpy, pm, 0, 0, lay.width, lay.height, AllPlanes, ZPixmap);
     FILE* f = img ? fopen(path, "wb") : nullptr;
     if (!f) return 1;
@@ -335,10 +395,14 @@ int selftest() {
     check(wrap.cards[2].y > wrap.cards[0].y && wrap.cards[1].y == wrap.cards[0].y,
           "terceiro cartão passa para a segunda linha");
     check(wrap.cards[2].x > wrap.cards[0].x, "linha incompleta fica centrada");
-    const Layout col = layoutCards({300, 120, 200}, 100, 2000, true);
-    check(col.cards[1].y > col.cards[0].y && col.cards[2].y > col.cards[1].y &&
-          col.cards[0].x == col.cards[2].x && col.cards[1].w == 300 + 2 * kInner,
-          "vertical: uma coluna, cartões da mesma largura");
+    const auto al = albumSlots(7, 3.0, 200, 1000);
+    check(al[3].scale == 1.0 && std::abs(al[3].y + al[3].h / 2 - 500) <= 1, "álbum: o escolhido fica a meio, em tamanho inteiro");
+    check(al[2].scale < al[3].scale && al[1].scale < al[2].scale && al[0].scale < al[1].scale &&
+          al[4].scale == al[2].scale && al[6].scale == al[0].scale, "álbum: encolhe por igual para cima e para baixo");
+    check(al[2].y + al[2].h <= al[3].y && al[3].y + al[3].h <= al[4].y, "álbum: os cartões não se sobrepõem");
+    const auto mid = albumSlots(7, 3.5, 200, 1000);
+    check(mid[3].scale == mid[4].scale && mid[3].scale < 1.0, "álbum: a meio do deslize os dois vizinhos têm o mesmo tamanho");
+    check(albumSlots(0, 0, 200, 1000).empty() && albumScale(50) == 0.3, "álbum: vazio e escala mínima");
     check(pickIcon({16, 16}, 48).empty(), "ícone com dados em falta é ignorado");
     std::vector<unsigned long> two(2 + 1 + 2 + 4, 0);
     two[0] = 1; two[1] = 1; two[3] = 2; two[4] = 2;
@@ -589,7 +653,7 @@ int main(int argc, char** argv) {
     sa.override_redirect = True;
     sa.background_pixel = cPanel;
     sa.event_mask = KeyPressMask | KeyReleaseMask | ButtonPressMask | ExposureMask;
-    Window win = XCreateWindow(dpy, root, mon.x + (mon.w - lay.width) / 2,
+    Window win = XCreateWindow(dpy, root, album ? mon.x + 12 : mon.x + (mon.w - lay.width) / 2,
                                mon.y + (mon.h - lay.height) / 2, lay.width, lay.height, 0,
                                CopyFromParent, InputOutput, CopyFromParent,
                                CWOverrideRedirect | CWBackPixel | CWEventMask, &sa);
@@ -620,12 +684,24 @@ int main(int argc, char** argv) {
     Pixmap buf = XCreatePixmap(dpy, win, lay.width, lay.height, DefaultDepth(dpy, scr));
     GC gc = XCreateGC(dpy, win, 0, nullptr);
     bool dirty = true;
+    double pos = sel;          // posição mostrada no álbum; desliza até `sel`
+    Time lastWheel = 0;
     for (;;) {
         if (dirty && !XPending(dpy)) {
-            draw(buf);
+            if (album) drawAlbum(buf, pos); else draw(buf);
             XCopyArea(dpy, buf, win, gc, 0, 0, lay.width, lay.height, 0, 0);
             XFlush(dpy);
             dirty = false;
+        }
+        // A deslizar: um quadro a cada ~16 ms sem ficar preso à espera de eventos.
+        if (album && pos != sel && !XPending(dpy)) {
+            pollfd fd{ConnectionNumber(dpy), POLLIN, 0};
+            if (poll(&fd, 1, 16) == 0) {
+                pos += (sel - pos) * 0.3;
+                if (std::fabs(sel - pos) < 0.02) pos = sel;
+                dirty = true;
+                continue;
+            }
         }
         XEvent ev;
         XNextEvent(dpy, &ev);
@@ -643,7 +719,24 @@ int main(int argc, char** argv) {
         } else if (ev.type == KeyRelease) {
             const KeySym ks = XLookupKeysym(&ev.xkey, 0);
             if (ks == XK_Alt_L || ks == XK_Alt_R || ks == XK_Meta_L) return activate();
-        } else if (ev.type == ButtonPress) {
+        } else if (ev.type == ButtonPress && (ev.xbutton.button == Button4 || ev.xbutton.button == Button5)) {
+            // Roda do rato e dois dedos no touchpad (chegam como botões 4/5). O touchpad
+            // manda muitos seguidos: um passo a cada 70 ms, sem dar a volta nos extremos.
+            if (ev.xbutton.time - lastWheel >= 70) {
+                lastWheel = ev.xbutton.time;
+                sel = std::clamp(sel + (ev.xbutton.button == Button5 ? 1 : -1), 0, n - 1);
+                dirty = true;
+            }
+        } else if (ev.type == ButtonPress && ev.xbutton.button == Button1) {
+            if (album) {
+                for (const Placed& c : placed)
+                    if (ev.xbutton.x >= c.x && ev.xbutton.x < c.x + c.w && ev.xbutton.y >= c.y &&
+                        ev.xbutton.y < c.y + c.h) {
+                        sel = c.index;
+                        return activate();
+                    }
+                return 0;
+            }
             const int cardH = kHeader + thumbH + 2 * kInner;
             for (int i = 0; i < n; ++i) {
                 const Card& c = lay.cards[i];
