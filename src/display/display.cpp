@@ -47,7 +47,6 @@ const std::vector<std::string> kModes = {"computador", "duplicar", "estender", "
 // Onde fica o segundo ecrã em relação ao do computador (modo estender).
 enum Side { OnRight = 0, OnLeft, OnTop, OnBottom };
 const char* kSideKeys[4] = {"direita", "esquerda", "cima", "baixo"};
-const char* kSideFlags[4] = {"--right-of", "--left-of", "--above", "--below"};
 const char* kSideWords[4] = {"à direita", "à esquerda", "em cima", "em baixo"};
 Side sideOf(const std::string& key) {
     for (int i = 0; i < 4; ++i) if (key == kSideKeys[i]) return Side(i);
@@ -84,10 +83,11 @@ std::vector<std::string> plan(std::string mode, const std::vector<Output>& outs,
     if (!ext || std::find(kModes.begin(), kModes.end(), mode) == kModes.end()) mode = "computador";
     auto out = [&](const Output& o) { a.push_back("--output"); a.push_back(o.name); };
     // Ligar como principal sem mexer na resolução que o utilizador escolheu.
-    auto main = [&](const Output& o) {
+    // Sempre em 0x0 fora do «estender»: o modo anterior pode tê-lo deixado deslocado.
+    auto main = [&](const Output& o, const std::string& where = "0x0") {
         out(o);
         if (!o.active) a.push_back("--auto");
-        a.push_back("--primary");
+        a.insert(a.end(), {"--primary", "--pos", where, "--scale", "1x1"});
     };
     if (mode == "computador") {
         main(*pc);
@@ -98,8 +98,19 @@ std::vector<std::string> plan(std::string mode, const std::vector<Output>& outs,
         out(*ext); a.insert(a.end(), {"--auto", "--same-as", pc->name});
         if (pc->w > 0 && pc->h > 0) { a.push_back("--scale-from"); a.push_back(std::to_string(pc->w) + "x" + std::to_string(pc->h)); }
     } else if (mode == "estender") {
-        main(*pc);
-        out(*ext); a.insert(a.end(), {"--auto", kSideFlags[side], pc->name});
+        // Posições explícitas, lado a lado, sem sobreposição. A escala do «duplicar»
+        // (--scale-from) fica no ecrã até alguém a tirar: aqui volta a 1:1, senão o
+        // externo continua a fingir a resolução do computador e invade o outro.
+        const int pw = pc->w > 0 ? pc->w : 1920, ph = pc->h > 0 ? pc->h : 1080;
+        const int ew = ext->w > 0 ? ext->w : pw, eh = ext->h > 0 ? ext->h : ph;
+        int px = 0, py = 0, ex = 0, ey = 0;
+        if (side == OnRight) ex = pw;
+        else if (side == OnLeft) px = ew;
+        else if (side == OnTop) py = eh;
+        else ey = ph;
+        auto pos = [](int x, int y) { return std::to_string(x) + "x" + std::to_string(y); };
+        main(*pc, pos(px, py));
+        out(*ext); a.insert(a.end(), {"--auto", "--pos", pos(ex, ey), "--scale", "1x1"});
     } else {   // segundo
         main(*ext);
         out(*pc); a.push_back("--off");
@@ -122,23 +133,38 @@ int selftest() {
     const std::vector<Output> solo = {{"eDP-1", true, 1920, 1080}, {"HDMI-1", false}, {"DP-1", false}};
     const std::vector<Output> dois = {{"eDP-1", true, 1920, 1080}, {"HDMI-1", true, 2560, 1440}, {"DP-1", false}};
     for (const std::string& m : kModes)
-        check(join(plan(m, solo)) == "--output eDP-1 --auto --primary", "sem externo: sempre só o computador");
-    check(join(plan("computador", dois)) == "--output eDP-1 --auto --primary --output HDMI-1 --off", "computador");
+        check(join(plan(m, solo)) == "--output eDP-1 --auto --primary --pos 0x0 --scale 1x1", "sem externo: sempre só o computador");
+    check(join(plan("computador", dois)) == "--output eDP-1 --auto --primary --pos 0x0 --scale 1x1 --output HDMI-1 --off", "computador");
     check(join(plan("duplicar", dois)) ==
-          "--output eDP-1 --auto --primary --output HDMI-1 --auto --same-as eDP-1 --scale-from 1920x1080", "duplicar");
+          "--output eDP-1 --auto --primary --pos 0x0 --scale 1x1 --output HDMI-1 --auto --same-as eDP-1 --scale-from 1920x1080", "duplicar");
     check(join(plan("estender", dois)) ==
-          "--output eDP-1 --auto --primary --output HDMI-1 --auto --right-of eDP-1", "estender");
-    check(join(plan("segundo", dois)) == "--output HDMI-1 --auto --primary --output eDP-1 --off", "segundo");
+          "--output eDP-1 --auto --primary --pos 0x0 --scale 1x1 --output HDMI-1 --auto --pos 1920x0 --scale 1x1",
+          "estender: à direita, lado a lado, escala 1:1");
+    check(join(plan("segundo", dois)) == "--output HDMI-1 --auto --primary --pos 0x0 --scale 1x1 --output eDP-1 --off", "segundo");
     check(join(plan("lixo", dois)) == join(plan("computador", dois)), "modo desconhecido = computador");
     check(plan("estender", {{"HDMI-1", false}}).empty(), "nada ligado: não mexe");
     const std::vector<Output> secretaria = {{"DP-1", true, 1920, 1080}, {"HDMI-1", true, 1280, 1024}};
-    check(join(plan("segundo", secretaria)) == "--output HDMI-1 --auto --primary --output DP-1 --off",
+    check(join(plan("segundo", secretaria)) == "--output HDMI-1 --auto --primary --pos 0x0 --scale 1x1 --output DP-1 --off",
           "sem ecrã interno: o primeiro ligado faz de computador");
-    check(join(plan("computador", {{"eDP-1", true, 1920, 1080, true}})) == "--output eDP-1 --primary",
+    check(join(plan("computador", {{"eDP-1", true, 1920, 1080, true}})) == "--output eDP-1 --primary --pos 0x0 --scale 1x1",
           "ecrã já ligado mantém a resolução escolhida");
-    check(join(plan("estender", dois, OnLeft)) == "--output eDP-1 --auto --primary --output HDMI-1 --auto --left-of eDP-1" &&
-          join(plan("estender", dois, OnTop)).find("--above eDP-1") != std::string::npos &&
-          join(plan("estender", dois, OnBottom)).find("--below eDP-1") != std::string::npos, "estender para cada lado");
+    // dois: eDP 1920x1080, HDMI 2560x1440
+    check(join(plan("estender", dois, OnLeft)).find("eDP-1 --auto --primary --pos 2560x0") != std::string::npos &&
+          join(plan("estender", dois, OnLeft)).find("HDMI-1 --auto --pos 0x0") != std::string::npos, "estender à esquerda");
+    check(join(plan("estender", dois, OnTop)).find("eDP-1 --auto --primary --pos 0x1440") != std::string::npos &&
+          join(plan("estender", dois, OnTop)).find("HDMI-1 --auto --pos 0x0") != std::string::npos, "estender em cima");
+    check(join(plan("estender", dois, OnBottom)).find("HDMI-1 --auto --pos 0x1080") != std::string::npos, "estender em baixo");
+    {   // nenhum lado sobrepõe os dois ecrãs
+        bool apart = true;
+        for (int sd = 0; sd < 4; ++sd) {
+            const auto v = plan("estender", dois, Side(sd));
+            int p[2][2] = {}, k = 0;
+            for (size_t i = 0; i + 1 < v.size(); ++i) if (v[i] == "--pos" && k < 2) { std::sscanf(v[i + 1].c_str(), "%dx%d", &p[k][0], &p[k][1]); ++k; }
+            const int ax = p[0][0], ay = p[0][1], bx = p[1][0], by = p[1][1];
+            apart = apart && k == 2 && (ax + 1920 <= bx || bx + 2560 <= ax || ay + 1080 <= by || by + 1440 <= ay);
+        }
+        check(apart, "estender: os dois ecrãs nunca se sobrepõem");
+    }
     check(sideOf("esquerda") == OnLeft && sideOf("baixo") == OnBottom && sideOf("") == OnRight && sideOf("lixo") == OnRight,
           "posição guardada; desconhecida = direita");
     check(snapSide(300, 10, 3000, 2000) == OnRight && snapSide(-300, 50, 3000, 2000) == OnLeft &&
