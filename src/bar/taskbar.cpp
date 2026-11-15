@@ -11,7 +11,7 @@
 // --probe: sem strut, desenha um frame e sai (teste seguro na sessão viva).
 // Botões de tarefa (TASKBAR-ICONS-001): um botão por janela com o ícone da
 // aplicação — _NET_WM_ICON, senão WM_CLASS -> .desktop (Icon=) num tema de
-// ícones, senão um glifo geométrico. Tooltip com o nome ao passar o rato.
+// ícones, senão um glifo geométrico. Ao passar o rato: pré-visualização das janelas.
 // --selftest: lógica pura (PNG/XPM/.desktop/escala) sem X. --dump FICHEIRO:
 // descodifica um ícone e imprime os píxeis (auditoria dos descodificadores).
 // --icondebug: imprime no stderr, por janela, qual foi a fonte do ícone usada
@@ -20,6 +20,8 @@
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
+#include <X11/extensions/Xrender.h>
+#include <X11/extensions/shape.h>
 #include "ember.h"
 #include "text.h"
 #include "audio_client.h"
@@ -1389,56 +1391,272 @@ void refreshBarLayout() {
     startW = l.startW;
 }
 
-// ---- tooltip do botão ----
-// Uma janela override-redirect própria, como os flyouts do mixer/rede: a barra
-// é baixa demais para o nome da aplicação caber lá dentro.
-Window tipWin = 0;
-int tipShown = -1;
-void updateTooltip(int index) {
-    if (index == tipShown) return;
-    if (index < 0 || index >= (int)cells.size()) {
-        if (tipWin && tipShown >= 0) XUnmapWindow(dpy, tipWin);
-        tipShown = -1;
-        return;
+// ---- pré-visualização das janelas (ao passar o rato) ----
+// Como no Windows: parado ~350 ms sobre um botão, aparece por cima dele um cartão
+// por janela do grupo, com o título e a imagem atual da janela (lida ao picom, como
+// no Alt+Tab). Passar o rato para os cartões mantém-nos abertos; clicar num escolhe
+// a janela, o ✕ fecha-a. Sair dos dois fecha a vista depois de ~300 ms.
+// Pura: geometria dos cartões, encolhendo a altura das miniaturas até caberem em maxW.
+struct PreviewGeom { int w = 0, h = 0, thumbH = 0; std::vector<std::pair<int, int>> cards; };   // (x, largura)
+PreviewGeom previewGeometry(const std::vector<double>& aspects, int thumbH, int headH, int pad, int gap, int maxW) {
+    PreviewGeom g;
+    for (g.thumbH = thumbH;; g.thumbH = g.thumbH * 9 / 10) {
+        g.cards.clear();
+        int x = pad;
+        for (double a : aspects) {
+            const int tw = std::clamp((int)(g.thumbH * a), g.thumbH * 4 / 5, g.thumbH * 2);
+            const int cw = tw + 2 * nigor_appearance::s2;
+            g.cards.push_back({x, cw});
+            x += cw + gap;
+        }
+        g.w = x - (aspects.empty() ? 0 : gap) + pad;
+        if (g.w <= maxW || g.thumbH < 50) break;
     }
-    const Window win = cells[(size_t)index].win;
-    std::string text;
-    const auto icon = windowIcons.find(win);
-    if (icon != windowIcons.end()) text = icon->second.appName;
-    if (text.empty()) text = windowName(win);
-    if (text.empty()) {
-        if (tipWin && tipShown >= 0) XUnmapWindow(dpy, tipWin);
-        tipShown = -1;
-        return;
+    g.h = pad + headH + g.thumbH + nigor_appearance::s2 * 2 + pad;
+    return g;
+}
+
+Window tipWin = 0;          // a janela da pré-visualização
+int tipShown = -1;          // célula mostrada (-1 = fechada)
+int tipWanted = -1;         // célula sob o rato à espera do atraso
+bool tipPointerIn = false;  // o rato está dentro da pré-visualização
+std::chrono::steady_clock::time_point tipHoverAt, tipLeaveAt, tipPaintAt;
+std::vector<Window> tipWins;
+struct TipCard { int x, y, w, h; Window win; int cx, cy, cs; };   // cartão e o seu ✕
+std::vector<TipCard> tipCards;
+int tipHover = -1;
+bool tipHoverClose = false;
+int tipW = 0, tipH = 0;
+BlitCache gTipBlit;
+std::string windowName(Window w);
+Window activeWindow();
+
+Window frameOf(Window c) {
+    Window r = 0, parent = 0, *kids = nullptr;
+    unsigned nk = 0;
+    if (!XQueryTree(dpy, c, &r, &parent, &kids, &nk)) return c;
+    if (kids) XFree(kids);
+    return parent && parent != RootWindow(dpy, scr) ? parent : c;
+}
+
+void closeTip() {
+    if (tipWin && tipShown >= 0) XUnmapWindow(dpy, tipWin);
+    tipShown = -1;
+    tipCards.clear();
+    tipHover = -1;
+    tipPointerIn = false;
+}
+
+void paintTip() {
+    if (!tipWin || tipShown < 0) return;
+    using namespace nigor_appearance;
+    const Pixmap buf = XCreatePixmap(dpy, tipWin, (unsigned)tipW, (unsigned)tipH,
+                                     (unsigned)DefaultDepth(dpy, scr));
+    ember::rounded(dpy, buf, gc, 0, 0, tipW, tipH, 0, cOutline);
+    ember::rounded(dpy, buf, gc, 1, 1, tipW - 2, tipH - 2, r2 - 1, cRaised);
+    XSetForeground(dpy, gc, cSheen);
+    XDrawLine(dpy, buf, gc, r2, 1, tipW - r2 - 1, 1);
+    Picture dst = XRenderCreatePicture(dpy, buf, XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr)), 0, nullptr);
+    const Window act = activeWindow();
+    const int headH = font.height() + 2 * s2;
+    for (size_t i = 0; i < tipCards.size(); ++i) {
+        const TipCard& c = tipCards[i];
+        const bool hot = (int)i == tipHover;
+        if (hot) ember::rounded(dpy, buf, gc, c.x, c.y, c.w, c.h, r1, cOutline);
+        if (c.win == act) {   // a fita marca a janela ativa, na base do cartão
+            XSetForeground(dpy, gc, cRibbon);
+            XFillRectangle(dpy, buf, gc, c.x + s2, c.y + c.h - 3, c.w - 2 * s2, 3);
+            XSetForeground(dpy, gc, cRibbonHi);
+            XDrawLine(dpy, buf, gc, c.x + s2, c.y + c.h - 3, c.x + c.w - s2 - 1, c.y + c.h - 3);
+        }
+        // cabeçalho: ícone, título e (sob o rato) o ✕
+        int tx = c.x + s2;
+        const auto icon = windowIcons.find(c.win);
+        if (icon != windowIcons.end() && icon->second.glyph.ok()) {
+            static Image small;
+            small = fitToBox(icon->second.glyph, 16);
+            blitIcon(buf, small, tx, c.y + (headH - 16) / 2, 16, pixelToRgb(hot ? cOutline : cRaised), gTipBlit);
+            tx += 16 + s2;
+        }
+        std::string title = windowName(c.win);
+        if (title.empty()) title = "Janela sem título";
+        XSetForeground(dpy, gc, cText);
+        nigor_text::draw(dpy, buf, gc, font, tx, nigor_text::baseline(c.y, headH, font),
+                         nigor_text::fit(dpy, font, title, c.x + c.w - tx - (hot ? c.cs + s2 : s2)));
+        if (hot) {
+            if (tipHoverClose) ember::rounded(dpy, buf, gc, c.cx, c.cy, c.cs, c.cs, r1, cError);
+            XSetForeground(dpy, gc, cText);
+            XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
+            const int m = c.cs / 3;
+            XDrawLine(dpy, buf, gc, c.cx + m, c.cy + m, c.cx + c.cs - m, c.cy + c.cs - m);
+            XDrawLine(dpy, buf, gc, c.cx + m, c.cy + c.cs - m, c.cx + c.cs - m, c.cy + m);
+            XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
+        }
+        // miniatura: o conteúdo atual da janela, inteiro e centrado
+        const int ax = c.x + s2, ay = c.y + headH, aw = c.w - 2 * s2, ah = c.h - headH - s2;
+        ember::rounded(dpy, buf, gc, ax, ay, aw, ah, 0, cBg);
+        XWindowAttributes wa{};
+        const Window fr = frameOf(c.win);
+        if (XGetWindowAttributes(dpy, fr, &wa) && wa.map_state == IsViewable && wa.width > 0 && wa.height > 0) {
+            if (XRenderPictFormat* fmt = XRenderFindVisualFormat(dpy, wa.visual)) {
+                XRenderPictureAttributes pa{};
+                pa.subwindow_mode = IncludeInferiors;
+                Picture src = XRenderCreatePicture(dpy, fr, fmt, CPSubwindowMode, &pa);
+                const double k = std::min((double)aw / wa.width, (double)ah / wa.height);
+                const int tw = std::max(1, (int)(wa.width * k)), th = std::max(1, (int)(wa.height * k));
+                XTransform t = {{{XDoubleToFixed((double)wa.width / tw), 0, 0},
+                                 {0, XDoubleToFixed((double)wa.height / th), 0},
+                                 {0, 0, XDoubleToFixed(1)}}};
+                XRenderSetPictureTransform(dpy, src, &t);
+                XRenderSetPictureFilter(dpy, src, FilterBilinear, nullptr, 0);
+                XRenderComposite(dpy, PictOpSrc, src, None, dst, 0, 0, 0, 0,
+                                 ax + (aw - tw) / 2, ay + (ah - th) / 2, (unsigned)tw, (unsigned)th);
+                XRenderFreePicture(dpy, src);
+            }
+        } else {   // minimizada: não há imagem, só o ícone e a palavra
+            if (icon != windowIcons.end() && icon->second.glyph.ok()) {
+                const int box = std::min(48, ah / 2);
+                static Image big;
+                big = fitToBox(icon->second.glyph, box);
+                blitIcon(buf, big, ax + (aw - box) / 2, ay + (ah - box) / 2 - font.height() / 2, box, pixelToRgb(cBg), gTipBlit);
+            }
+            const char* label = "minimizada";
+            XSetForeground(dpy, gc, cMuted);
+            nigor_text::draw(dpy, buf, gc, font, ax + (aw - textW(label)) / 2, ay + ah - s2 - font.descent, label);
+        }
     }
-    const int padX = 7, padY = 4;
-    const int textH = font.height();
-    const int w = textW(text) + 2 * padX;
-    const int h = textH + 2 * padY + 2;
-    int x = cells[(size_t)index].x + cells[(size_t)index].w / 2 - w / 2;
-    x = std::max(2, std::min(x, screenW - w - 2));
-    const int y = barY + (barPos == "top" ? barH + 4 : screenH - barH - h - 4);
-    x += barX;
+    XRenderFreePicture(dpy, dst);
+    XCopyArea(dpy, buf, tipWin, gc, 0, 0, (unsigned)tipW, (unsigned)tipH, 0, 0);
+    XFreePixmap(dpy, buf);
+    XFlush(dpy);
+    tipPaintAt = std::chrono::steady_clock::now();
+}
+
+void openTip(int index) {
+    using namespace nigor_appearance;
+    tipWins = cells[(size_t)index].wins;
+    if (tipWins.empty()) tipWins = {cells[(size_t)index].win};
+    std::vector<double> aspects;
+    for (const Window w : tipWins) {
+        XWindowAttributes wa{};
+        const bool ok = XGetWindowAttributes(dpy, frameOf(w), &wa) && wa.width > 0 && wa.height > 0;
+        aspects.push_back(ok ? (double)wa.width / wa.height : 16.0 / 10);
+    }
+    const int headH = font.height() + 2 * s2;
+    const PreviewGeom g = previewGeometry(aspects, std::clamp(screenH / 7, 90, 150), headH, s2, s2, screenW - 16);
+    tipW = g.w;
+    tipH = g.h;
+    tipCards.clear();
+    for (size_t i = 0; i < tipWins.size(); ++i) {
+        const int cs = font.height() + s1;
+        const auto [cx, cw] = g.cards[i];
+        tipCards.push_back({cx, s2, cw, headH + g.thumbH + s2 * 2, tipWins[i], cx + cw - s1 - cs, s2 + (headH - cs) / 2, cs});
+    }
+    int x = cells[(size_t)index].x + cells[(size_t)index].w / 2 - tipW / 2;
+    x = std::clamp(x, 4, std::max(4, screenW - tipW - 4)) + barX;
+    const int y = barY + (barPos == "top" ? barH + 6 : screenH - barH - tipH - 6);
     if (!tipWin) {
-        tipWin = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), (unsigned)x, (unsigned)y,
-                                     (unsigned)w, (unsigned)h, 0, cOutline, cBg);
-        XStoreName(dpy, tipWin, "NigorOS Tooltip");
         XSetWindowAttributes attr{};
         attr.override_redirect = True;
-        XChangeWindowAttributes(dpy, tipWin, CWOverrideRedirect, &attr);
+        attr.background_pixel = cRaised;
+        attr.event_mask = ExposureMask | ButtonPressMask | PointerMotionMask | EnterWindowMask | LeaveWindowMask;
+        tipWin = XCreateWindow(dpy, RootWindow(dpy, scr), x, y, (unsigned)tipW, (unsigned)tipH, 0, CopyFromParent,
+                               InputOutput, CopyFromParent, CWOverrideRedirect | CWBackPixel | CWEventMask, &attr);
+        XStoreName(dpy, tipWin, "NigorOS Janelas");
     }
-    XMoveResizeWindow(dpy, tipWin, x, y, (unsigned)w, (unsigned)h);
-    XSetForeground(dpy, gc, cOutline);
-    XFillRectangle(dpy, tipWin, gc, 0, 0, w, h);
-    XSetForeground(dpy, gc, cRaised);
-    XFillRectangle(dpy, tipWin, gc, 1, 1, w - 2, h - 2);
-    XSetForeground(dpy, gc, cSheen);
-    XDrawLine(dpy, tipWin, gc, 1, 1, w - 2, 1);
-    XSetForeground(dpy, gc, cText);
-    nigor_text::draw(dpy, tipWin, gc, font, padX,
-                     nigor_text::baseline(padY - 1, h - 2 * padY + 2, font), text);
-    XMapRaised(dpy, tipWin);
+    XMoveResizeWindow(dpy, tipWin, x, y, (unsigned)tipW, (unsigned)tipH);
+    // Cantos dos painéis (r2), como os outros flyouts.
+    const Pixmap mask = XCreatePixmap(dpy, tipWin, (unsigned)tipW, (unsigned)tipH, 1);
+    const GC mgc = XCreateGC(dpy, mask, 0, nullptr);
+    XSetForeground(dpy, mgc, 0);
+    XFillRectangle(dpy, mask, mgc, 0, 0, (unsigned)tipW, (unsigned)tipH);
+    ember::rounded(dpy, mask, mgc, 0, 0, tipW, tipH, r2, 1);
+    XShapeCombineMask(dpy, tipWin, ShapeBounding, 0, 0, mask, ShapeSet);
+    XFreeGC(dpy, mgc);
+    XFreePixmap(dpy, mask);
     tipShown = index;
+    tipHover = -1;
+    XMapRaised(dpy, tipWin);
+    paintTip();
+}
+
+// Chamado quando muda o botão sob o rato (-1 = nenhum).
+void updateTooltip(int index) {
+    if (index >= 0 && index < (int)cells.size()) {
+        tipWanted = index;
+        tipHoverAt = std::chrono::steady_clock::now();
+        if (tipShown >= 0) openTip(index);   // já aberta: segue o rato sem esperar
+    } else {
+        tipWanted = -1;
+        tipLeaveAt = std::chrono::steady_clock::now();
+        if (index < -1) closeTip();          // -2: fechar já (lista do grupo, barra escondida)
+    }
+}
+bool tipActive() { return tipWanted >= 0 || tipShown >= 0; }
+// Batimento do ciclo da barra: atrasos de abrir/fechar e imagem ao vivo.
+void tipTick() {
+    using clock = std::chrono::steady_clock;
+    const auto now = clock::now();
+    if (tipShown < 0 && tipWanted >= 0 && tipWanted < (int)cells.size() &&
+        now - tipHoverAt >= std::chrono::milliseconds(350))
+        openTip(tipWanted);
+    else if (tipShown >= 0 && tipWanted < 0 && !tipPointerIn && now - tipLeaveAt >= std::chrono::milliseconds(300))
+        closeTip();
+    else if (tipShown >= 0 && now - tipPaintAt >= std::chrono::milliseconds(500))
+        paintTip();   // o que a janela está a mostrar agora
+}
+void restoreOrFocusWindow(Window w);
+// Eventos da pré-visualização; devolve true se o evento era dela.
+bool tipEvent(const XEvent& ev) {
+    if (!tipWin || ev.xany.window != tipWin) return false;
+    if (ev.type == Expose && ev.xexpose.count == 0) paintTip();
+    else if (ev.type == EnterNotify) tipPointerIn = true;
+    else if (ev.type == LeaveNotify) {
+        tipPointerIn = false;
+        tipLeaveAt = std::chrono::steady_clock::now();
+        if (tipHover != -1) { tipHover = -1; paintTip(); }
+    } else if (ev.type == MotionNotify || ev.type == ButtonPress) {
+        const int px = ev.type == ButtonPress ? ev.xbutton.x : ev.xmotion.x;
+        const int py = ev.type == ButtonPress ? ev.xbutton.y : ev.xmotion.y;
+        int hit = -1;
+        bool onClose = false;
+        for (size_t i = 0; i < tipCards.size(); ++i) {
+            const TipCard& c = tipCards[i];
+            if (px >= c.x && px < c.x + c.w && py >= c.y && py < c.y + c.h) {
+                hit = (int)i;
+                onClose = px >= c.cx && px < c.cx + c.cs && py >= c.cy && py < c.cy + c.cs;
+            }
+        }
+        if (ev.type == MotionNotify && (hit != tipHover || onClose != tipHoverClose)) {
+            tipHover = hit;
+            tipHoverClose = onClose;
+            paintTip();
+        }
+        if (ev.type == ButtonPress && ev.xbutton.button == Button1 && hit >= 0) {
+            const Window w = tipCards[(size_t)hit].win;
+            if (onClose) {   // pede ao gestor de janelas que a feche (a aplicação pode perguntar)
+                // A pré-visualização sai antes: nunca lê uma janela a meio de ser destruída
+                // (com o picom a compor, isso deixava zonas do ecrã por redesenhar).
+                closeTip();
+                tipWanted = -1;
+                XSync(dpy, False);
+                XEvent e{};
+                e.xclient.type = ClientMessage;
+                e.xclient.window = w;
+                e.xclient.message_type = XInternAtom(dpy, "_NET_CLOSE_WINDOW", False);
+                e.xclient.format = 32;
+                e.xclient.data.l[0] = CurrentTime;
+                e.xclient.data.l[1] = 2;
+                XSendEvent(dpy, RootWindow(dpy, scr), False, SubstructureRedirectMask | SubstructureNotifyMask, &e);
+                XFlush(dpy);
+            } else {
+                closeTip();
+                tipWanted = -1;
+                restoreOrFocusWindow(w);
+            }
+        }
+    }
+    return true;
 }
 
 void drawBar() {
@@ -1820,9 +2038,8 @@ void updateBarGeometry() {
                         (unsigned char*)simple, 4);
     }
     if (hidden || probeMode) {
-        // Sem barra visível não há botão sob o rato: a tooltip sai do ecrã.
-        if (tipWin && tipShown >= 0) XUnmapWindow(dpy, tipWin);
-        tipShown = -1;
+        // Sem barra visível não há botão sob o rato: a pré-visualização sai do ecrã.
+        updateTooltip(-2);
     }
     XFlush(dpy);
 }
@@ -1874,7 +2091,7 @@ void drawGroupList() {
 }
 void openGroupList(const Cell& cell) {
     closeGroupList();
-    updateTooltip(-1);
+    updateTooltip(-2);
     listWins = cell.wins;
     listRowH = font.height() + 2 * nigor_appearance::s2;
     int widest = 0;
@@ -2178,6 +2395,20 @@ int runSelfTest() {
               "agrupar: janelas sem classe ficam cada uma no seu botão");
         check(groupByApp({}).empty(), "agrupar: sem janelas, sem botões");
     }
+    {   // pré-visualização: cartões lado a lado, centrados na largura, encolhem para caber
+        const PreviewGeom one = previewGeometry({16.0 / 9}, 120, 24, 8, 8, 1000);
+        check(one.cards.size() == 1 && one.cards[0].first == 8 && one.w == one.cards[0].second + 16 &&
+              one.thumbH == 120, "um cartão com as margens do painel");
+        const PreviewGeom many = previewGeometry(std::vector<double>(8, 16.0 / 9), 150, 24, 8, 8, 900);
+        check(many.w <= 900 && many.thumbH < 150, "muitos cartões encolhem até caber no ecrã");
+        bool ordered = true;
+        for (size_t i = 1; i < many.cards.size(); ++i)
+            ordered = ordered && many.cards[i].first >= many.cards[i - 1].first + many.cards[i - 1].second;
+        check(ordered, "os cartões não se sobrepõem");
+        const PreviewGeom tall = previewGeometry({0.2, 9.0}, 100, 24, 8, 8, 2000);
+        check(tall.cards[0].second == 80 + 2 * nigor_appearance::s2 && tall.cards[1].second == 200 + 2 * nigor_appearance::s2,
+              "janelas muito estreitas ou largas ficam com miniaturas razoáveis");
+    }
     printf("SELFTEST checks=%d failures=%d\n", checks, failures);
     return failures ? 1 : 0;
 }
@@ -2304,6 +2535,7 @@ int main(int argc, char** argv) {
             XEvent ev;
             XNextEvent(dpy, &ev);
             if (groupListEvent(ev)) continue;
+            if (tipEvent(ev)) continue;
             if (nigor_appearance::changed(dpy,ev)) reloadFlag = 1;
             if (nigor_display::changed(dpy,ev,randrBase)) {
                 updateBarGeometry(); dirty=true;
@@ -2406,16 +2638,13 @@ int main(int argc, char** argv) {
         if (dirty) {
             dirty = false;
             drawBar();
-            // As células acabaram de mudar: a tooltip tem de acompanhar.
-            if (hoverIndex >= 0 && hoverIndex < (int)cells.size()) {
-                tipShown = -1;
-                updateTooltip(hoverIndex);
-            } else if (tipShown >= 0) {
-                updateTooltip(-1);
-            }
+            // As células acabaram de mudar: a pré-visualização segue (ou fecha se o botão sumiu).
+            if (tipShown >= 0 && tipShown < (int)cells.size()) openTip(tipShown);
+            else if (tipShown >= 0) updateTooltip(-2);
         }
         int fd = ConnectionNumber(dpy);
-        audio.wait(fd, autoHide ? 50 : 500);
+        tipTick();
+        audio.wait(fd, autoHide || tipActive() ? 50 : 500);
         if (std::chrono::steady_clock::now() > deadline) {
             blitFree();
             return 0;

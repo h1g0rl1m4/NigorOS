@@ -35,7 +35,7 @@ $(OUT)/nigor-wobbly: src/wobbly/wobbly.cpp src/ui/appearance.h
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ -lX11 -lXext -lXcomposite -lGL
 $(OUT)/nigor-bar: src/bar/taskbar.cpp $(NET) $(UI) $(wildcard src/network/*.h) $(SEC_DEPS)
 	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(CYBERSAFE) $(XFT_C) $$(pkg-config --cflags libnm libpulse) \
-	    src/bar/taskbar.cpp $(NET) -o $@ $$(pkg-config --libs libnm libpulse zlib) $(X11) $(XFT_L)
+	    src/bar/taskbar.cpp $(NET) -o $@ $$(pkg-config --libs libnm libpulse zlib) $(X11) -lXrender $(XFT_L)
 # Painel de rede: o fonte reproduz o binário de 30/10 em texto e comportamento
 # (não byte a byte: as opções de compilação originais não são conhecidas).
 $(OUT)/nigor-network: src/network/network_panel.cpp $(NET) $(UI) $(wildcard src/network/*.h)
