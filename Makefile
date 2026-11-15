@@ -53,10 +53,9 @@ $(OUT)/nigor-toast: src/toast/toast.cpp $(UI)
 # Bandeja de sistema (programas em segundo plano, protocolo XEmbed).
 $(OUT)/nigor-tray: src/tray/tray.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
-# Menu: o fonte + a entrada "CyberSafe Assistant" reproduz o binário de 3/11
-# (mesmas cadeias; ver REDESIGN.md) e acrescenta o Centro de Segurança.
+# Menu Iniciar (pesquisa, fixados, todas as aplicações; ícones de src/ui/icon_image.h).
 $(OUT)/nigor-menu: src/menu/menu.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lz
 # Modos do segundo ecrã (aplica com o xrandr).
 $(OUT)/nigor-display: src/display/display.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)

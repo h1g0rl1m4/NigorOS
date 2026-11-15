@@ -1,64 +1,68 @@
+// nigor-menu — menu Iniciar do NigorOS («Seda sobre laca»).
+//
+// Pesquisa no topo (escrever filtra logo), «Fixados» em grelha, «Todas as
+// aplicações» lidas dos ficheiros .desktop (com os ícones reais do tema), e o
+// utilizador e a energia no rodapé. Tokens de src/ui/appearance.h, texto Xft.
+// Mantém do menu anterior: captura de teclado/rato, reencaminhamento das teclas
+// de captura de ecrã para o nigor-hotkeys e a deteção da sessão live.
+//
+// uso: nigor-menu [--probe] | --selftest
+//   --probe   mapeia, desenha e sai (sem capturar teclado/rato)
 #include "../ui/display_geometry.h"
 #include "../ui/appearance.h"
-// nigor-menu — reconstrução comportamental (RE) de menu.cpp.
-// Mapa: drawMenu(int)/paintConfirm/updateMenuMetrics/hexColor + grabs de
-// teclado/rato, double-buffer (XCreatePixmap/XCopyArea), itens e comandos
-// extraídos das strings do ELF. --probe: sem grabs, mapeia, desenha, sai.
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <X11/extensions/shape.h>
 #include "ember.h"
+#include "text.h"
+#include "icon_image.h"
 #include "screenshot_shortcuts.h"
 
+#include <algorithm>
 #include <cstdio>
-#include <fstream>
-#include <iterator>
 #include <cstdlib>
 #include <cstring>
-#include <string>
-#include <sstream>
-#include <vector>
-#include <sys/vfs.h>
+#include <dirent.h>
+#include <fstream>
+#include <iterator>
 #include <linux/magic.h>
-
+#include <pwd.h>
+#include <set>
+#include <sstream>
+#include <string>
+#include <sys/vfs.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
-constexpr const char* kBg = ember::surface;
-constexpr const char* kStrong = ember::raised;
-constexpr const char* kBorder = ember::border;
-constexpr const char* kText = ember::text;
-constexpr const char* kMuted = ember::muted;
-constexpr const char* kAccent = ember::wine;
-constexpr const char* kAccentSoft = ember::fire;
+using nigor_icon::Image;
 
+// ---- fixados ----
 struct Item {
     const char* label;
-    const char* cmd;   // NULL = linha separadora; "" = ação de energia
-    int kind;          // 0 exec, 1 reboot, 2 poweroff
-    int icon;
+    const char* cmd;   // NULL = linha separadora
+    int kind;          // 0 abrir, 1 reiniciar, 2 desligar
+    int icon;          // ember::icon
 };
-// Menu reduzido a pedido do utilizador; os programas continuam instalados.
+// Os programas do NigorOS e o CyberSafe; Reiniciar/Desligar vão para o rodapé.
 const Item allItems[] = {
     {"Terminal", "/usr/bin/xterm", 0, 0},
-    {"Browser", "/nigor/bin/nigor-browser", 0, 1},
+    {"Navegador", "/nigor/bin/nigor-browser", 0, 1},
     {"Calculadora", "/nigor/bin/nigor-calculator", 0, 4},
     {"Ficheiros", "/usr/bin/pcmanfm", 0, 2},
     {"Editor", "/usr/bin/l3afpad", 0, 3},
-    {"Monitor Sistema", "/nigor/bin/nigor-monitor", 0, 4},
-    // Entrada que já existia no binário instalado (a razão de o fonte não o reproduzir).
-    {"CyberSafe Assistant", "/usr/bin/cybersafe-assistant-linux-lite", 0, 8},
-    // Fonte bitmap iso8859-1: o "ç" vai em Latin-1.
-    {"Centro de Seguran\xe7" "a", "/nigor/bin/nigor-security-center", 0, 8},
-    {"Definicoes", "/nigor/bin/nigor-settings", 0, 5},
+    {"Monitor", "/nigor/bin/nigor-monitor", 0, 4},
+    {"CyberSafe", "/usr/bin/cybersafe-assistant-linux-lite", 0, 8},
+    {"Centro de Segurança", "/nigor/bin/nigor-security-center", 0, 8},
+    {"Definições", "/nigor/bin/nigor-settings", 0, 5},
     {"", nullptr, 0, 0},
     {"Reiniciar", "systemctl reboot", 1, 7},
     {"Desligar", "systemctl poweroff", 2, 7},
 };
 std::vector<Item> items;
-int itemCount() { return static_cast<int>(items.size()); }
 
 std::string decodeMountField(std::string value) {
     const std::pair<const char*,char> escapes[]={{"\\040",' '},{"\\011",'\t'},
@@ -113,28 +117,191 @@ bool detectArchisoLive() {
 
 std::vector<Item> itemsFor(bool /* live */) { return {std::begin(allItems),std::end(allItems)}; }
 
-int nextSelectable(int current,int direction) {
-    const int count=itemCount();
-    if (!count) return -1;
-    int index=current;
-    for (int tried=0;tried<count;++tried) {
-        if (direction>0) index=(index<0 || index>=count-1)?0:index+1;
-        else index=(index<=0)?count-1:index-1;
-        if (*items[index].label) return index;
+// ======================= aplicações (puro, testado) =======================
+
+struct App {
+    std::string id, name, generic, keywords, exec, icon;
+    bool terminal = false;
+    int glyph = -1;            // fixados do NigorOS: ícone geométrico ember
+    std::string foldName, foldExtra;
+    Image img;
+    bool imgTried = false;
+};
+
+// Minúsculas e sem acentos (Latin-1 do UTF-8), para «defini» encontrar «Definições».
+std::string fold(const std::string& s) {
+    static const char* kMap = "aaaaaaaceeeeiiiidnooooo ouuuuyts" "aaaaaaaceeeeiiiidnooooo ouuuuyty";
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { out += (char)std::tolower(c); ++i; continue; }
+        const size_t n = nigor_text::step(s, i);
+        if (n == 2) {
+            const unsigned cp = ((c & 0x1Fu) << 6) | ((unsigned char)s[i + 1] & 0x3Fu);
+            if (cp >= 0xC0 && cp <= 0xFF) { out += kMap[cp - 0xC0]; i += 2; continue; }
+        }
+        out.append(s, i, n);
+        i += n;
     }
-    return -1;
+    return out;
 }
+
+// Exec= sem os códigos de campo (%f %u %F %U %i %c %k ...); %% fica %.
+std::string stripFieldCodes(const std::string& exec) {
+    std::string out;
+    for (size_t i = 0; i < exec.size(); ++i) {
+        if (exec[i] != '%') { out += exec[i]; continue; }
+        if (i + 1 < exec.size() && exec[i + 1] == '%') { out += '%'; ++i; continue; }
+        ++i;   // salta o código
+    }
+    // espaços repetidos que os códigos deixaram
+    std::string clean;
+    for (char c : out) if (!(c == ' ' && !clean.empty() && clean.back() == ' ')) clean += c;
+    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+    return clean;
+}
+
+// Lê uma entrada .desktop. Devolve false se não for uma aplicação para mostrar.
+// `lang` (ex.: "pt_PT"): Name[pt_PT] > Name[pt] > Name.
+bool parseDesktop(const std::string& text, const std::string& lang, App& app) {
+    std::istringstream in(text);
+    std::string line, section;
+    std::map<std::string, std::string> kv;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        if (line[0] == '[') { section = line; continue; }
+        if (section != "[Desktop Entry]") continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = nigor_appearance::trim(line.substr(0, eq));
+        if (!kv.count(k)) kv[k] = nigor_appearance::trim(line.substr(eq + 1));
+    }
+    auto get = [&](const std::string& key) {
+        const std::string shortLang = lang.substr(0, lang.find('_'));
+        for (const std::string& k : {key + "[" + lang + "]", key + "[" + shortLang + "]", key})
+            if (kv.count(k) && !kv[k].empty()) return kv[k];
+        return std::string();
+    };
+    auto yes = [&](const char* k) { return kv.count(k) && (kv[k] == "true" || kv[k] == "1"); };
+    if (kv["Type"] != "Application" || yes("NoDisplay") || yes("Hidden")) return false;
+    if (kv.count("OnlyShowIn")) return false;   // só para outros ambientes (GNOME, KDE...)
+    app.name = get("Name");
+    app.exec = stripFieldCodes(kv["Exec"]);
+    if (app.name.empty() || app.exec.empty()) return false;
+    app.generic = get("GenericName");
+    app.keywords = get("Keywords");
+    app.icon = kv["Icon"];
+    app.terminal = yes("Terminal");
+    std::string first = app.exec.substr(0, app.exec.find(' '));
+    first = first.substr(first.rfind('/') + 1);
+    app.foldName = fold(app.name);
+    app.foldExtra = fold(app.generic + " " + app.keywords + " " + first);
+    return true;
+}
+
+// Nome do programa de um Exec ("/usr/bin/xterm -e x" -> "xterm"), para os fixados não
+// aparecerem outra vez na lista quando o mesmo programa também tem um .desktop.
+std::string execBase(const std::string& exec) {
+    std::string first = exec.substr(0, exec.find(' '));
+    return first.substr(first.rfind('/') + 1);
+}
+
+// Pontuação de uma aplicação para a pesquisa `q` (já dobrada); -1 = não aparece.
+// Início do nome > início de uma palavra do nome > dentro do nome > outros campos.
+int score(const App& a, const std::string& q) {
+    if (q.empty()) return 0;
+    if (a.foldName.rfind(q, 0) == 0) return 100;
+    for (size_t at = a.foldName.find(' '); at != std::string::npos; at = a.foldName.find(' ', at + 1))
+        if (a.foldName.compare(at + 1, q.size(), q) == 0) return 80;
+    if (a.foldName.find(q) != std::string::npos) return 60;
+    if (a.foldExtra.find(q) != std::string::npos) return 30;
+    // várias palavras: todas têm de aparecer
+    std::istringstream words(q);
+    std::string w;
+    int found = 0, total = 0;
+    while (words >> w) {
+        ++total;
+        found += a.foldName.find(w) != std::string::npos || a.foldExtra.find(w) != std::string::npos;
+    }
+    return total > 1 && found == total ? 20 : -1;
+}
+
+std::vector<int> search(const std::vector<App>& apps, const std::string& query) {
+    const std::string q = fold(nigor_appearance::trim(query));
+    std::vector<std::pair<int, int>> hits;
+    for (int i = 0; i < (int)apps.size(); ++i)
+        if (const int s = score(apps[(size_t)i], q); s >= 0) hits.push_back({s, i});
+    std::stable_sort(hits.begin(), hits.end(), [&](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return apps[(size_t)a.second].foldName < apps[(size_t)b.second].foldName;
+    });
+    std::vector<int> out;
+    for (const auto& h : hits) out.push_back(h.second);
+    return out;
+}
+
+std::string userLang() {
+    for (const char* v : {"LC_ALL", "LC_MESSAGES", "LANG"})
+        if (const char* l = std::getenv(v); l && *l) {
+            std::string s = l;
+            return s.substr(0, s.find_first_of(".@"));
+        }
+    return "pt_PT";
+}
+
+// Fixados primeiro (ícones ember), depois os .desktop (o primeiro diretório ganha:
+// os do utilizador substituem os do sistema), por nome.
+std::vector<App> loadApps(int pinnedCount) {
+    std::vector<App> apps;
+    for (const Item& it : items) {
+        if (!it.cmd || it.kind != 0) continue;
+        App a;
+        a.name = it.label;
+        a.exec = it.cmd;
+        a.glyph = it.icon;
+        a.foldName = fold(a.name);
+        a.foldExtra = fold(std::string(it.cmd).substr(std::string(it.cmd).rfind('/') + 1));
+        apps.push_back(a);
+    }
+    (void)pinnedCount;
+    const char* home = std::getenv("HOME") ? std::getenv("HOME") : "";
+    const char* xdg = std::getenv("XDG_DATA_HOME");
+    const std::string dataHome = xdg && *xdg ? xdg : std::string(home) + "/.local/share";
+    const std::string dirs[] = {dataHome + "/applications",
+                                std::string(home) + "/.local/share/flatpak/exports/share/applications",
+                                "/var/lib/flatpak/exports/share/applications", "/usr/local/share/applications",
+                                "/usr/share/applications"};
+    std::set<std::string> seen, pinnedProgs;
+    for (const App& p : apps) pinnedProgs.insert(execBase(p.exec));
+    std::vector<App> found;
+    const std::string lang = userLang();
+    for (const std::string& dir : dirs) {
+        DIR* d = opendir(dir.c_str());
+        if (!d) continue;
+        while (dirent* e = readdir(d)) {
+            const std::string f = e->d_name;
+            if (f.size() < 9 || f.compare(f.size() - 8, 8, ".desktop") != 0 || !seen.insert(f).second) continue;
+            std::ifstream in(dir + "/" + f);
+            std::string text((std::istreambuf_iterator<char>(in)), {});
+            App a;
+            a.id = f;
+            if (text.size() < 64 * 1024 && parseDesktop(text, lang, a) && !pinnedProgs.count(execBase(a.exec)))
+                found.push_back(a);
+        }
+        closedir(d);
+    }
+    std::sort(found.begin(), found.end(), [](const App& a, const App& b) { return a.foldName < b.foldName; });
+    apps.insert(apps.end(), found.begin(), found.end());
+    return apps;
+}
+
+// ======================= janela =======================
 
 Display* dpy = nullptr;
 Window win = 0, root = 0;
 GC gc = 0;
 int scr = 0;
-unsigned long cBg, cStrong, cBorder, cText, cMuted, cAccent, cAccentSoft;
-XFontStruct* font = nullptr;
-int mw = 220, mh = 0, rowH = 0, padX = 10, firstVisible=0;
-int visibleRows() { return std::max(1,(mh-100)/std::max(1,rowH)); }
-int sel = -1;
-int confirmItem = -1;   // >=0 => ecrã de confirmação
 bool probe = false;
 Atom aScreenshotRegistry, aScreenshotRequest, aScreenshotComplete;
 Window capturePeer = None;
@@ -256,322 +423,512 @@ bool finishScreenshot() {
     return grabbed;
 }
 
-std::string cfg(const std::string& key) { return nigor_appearance::setting(key=="height" || key=="position" ? "taskbar" : "appearance",key); }
 
-unsigned long hexColor(const char* hex, unsigned long fb) {
-    XColor p{};
-    Colormap cm = DefaultColormap(dpy, scr);
-    if (XParseColor(dpy, cm, hex, &p) && XAllocColor(dpy, cm, &p))
-        return p.pixel;
-    return fb;
+std::string cfg(const std::string& key) {
+    return nigor_appearance::setting(key == "height" || key == "position" ? "taskbar" : "appearance", key);
 }
 
-void updateMenuMetrics() {
-    rowH = std::max(34,font->ascent + font->descent + 16);
-    int widest = 90;
-    for (auto& it : items)
-        if (*it.label)
-            widest = widest > XTextWidth(font, it.label, strlen(it.label))
-                         ? widest
-                         : XTextWidth(font, it.label, strlen(it.label));
-    mw = std::max(286,widest + 2 * padX + 72);
-    mh = itemCount() * rowH + 100;
-}
+// ---- estado ----
+std::vector<App> apps;
+int pinnedCount = 0;             // os primeiros `pinnedCount` de apps são os fixados
+std::string query;
+std::vector<int> results;        // índices em apps (pesquisa)
+int sel = 0;                     // posição na lista navegável (ver targets())
+int scroll = 0;                  // primeira linha visível da lista
+int confirmKind = 0;             // 1 reiniciar, 2 desligar (ecrã de confirmação)
+int mw = 460, mh = 600;
+nigor_text::Font fBody, fSmall, fTitle;
+struct Pal { unsigned long bg, surface, raised, sunken, outline, text, dim, accentFill, accent, error, sheen; } c{};
+const nigor_appearance::Tokens* tk = nullptr;
+std::string accentHex;
 
-void drawItem(Pixmap buf, int i, int y) {
-    if (!*items[i].label) {
-        XSetForeground(dpy, gc, cBorder);
-        XDrawLine(dpy, buf, gc, 8, y + rowH / 2, mw - 8, y + rowH / 2);
-        return;
-    }
-    bool on = i == sel;
-    if (on) {
-        ember::rounded(dpy,buf,gc,8,y+2,mw-16,rowH-4,6,cStrong);
-        XSetForeground(dpy, gc, cAccent);
-        XFillRectangle(dpy, buf, gc, 4, y, 3, rowH);
-    }
-    ember::icon(dpy,buf,gc,items[i].icon,18,y+(rowH-16)/2,on?cAccentSoft:cMuted);
-    XSetForeground(dpy, gc, on ? cText : cMuted);
-    XDrawString(dpy, buf, gc, 48, y + (rowH+font->ascent-font->descent)/2,
-                items[i].label, strlen(items[i].label));
-}
-
-void revealSelection() { if(sel<0)return;firstVisible=std::clamp(firstVisible,std::max(0,sel-visibleRows()+1),sel); }
-void drawMenu() {
-    firstVisible=std::clamp(firstVisible,0,std::max(0,itemCount()-visibleRows()));
-    Pixmap buf = XCreatePixmap(dpy, win, mw, mh, DefaultDepth(dpy, scr));
-    XSetForeground(dpy, gc, cBg);
-    XFillRectangle(dpy, buf, gc, 0, 0, mw, mh);
-    XSetForeground(dpy, gc, cBorder);
-    XDrawRectangle(dpy, buf, gc, 0, 0, mw - 1, mh - 1);
-    if (confirmItem < 0) {
-        ember::rounded(dpy,buf,gc,12,12,mw-24,58,8,cStrong);
-        ember::mark(dpy,buf,gc,26,29,cAccentSoft);
-        XSetForeground(dpy,gc,cText);
-        XDrawString(dpy,buf,gc,52,36,"NigorOS",7);
-        XSetForeground(dpy,gc,cMuted);
-        XDrawString(dpy,buf,gc,52,55,"Seu proximo passo.",17);
-        int y = 78;
-        for (int i = firstVisible; i < std::min(itemCount(),firstVisible+visibleRows()); i++, y += rowH) drawItem(buf, i, y);
-        XSetForeground(dpy,gc,cMuted);
-        XDrawString(dpy,buf,gc,16,mh-9,"Enter abre  |  Esc fecha",23);
+// Alvos navegáveis pelo teclado: fixados (sem pesquisa) e depois a lista.
+std::vector<int> targets() {
+    std::vector<int> t;
+    if (query.empty()) {
+        for (int i = 0; i < (int)apps.size(); ++i) t.push_back(i);
     } else {
-        const char* q = items[confirmItem].kind == 1
-                            ? "Reiniciar o NigorOS?"
-                            : "Desligar o NigorOS?";
-        XSetForeground(dpy, gc, cText);
-        XDrawString(dpy, buf, gc, padX, mh / 2 - 6, q, strlen(q));
-        XSetForeground(dpy, gc, cAccentSoft);
-        const char* h = "S confirmar   N/Esc cancelar";
-        XDrawString(dpy, buf, gc, padX, mh / 2 + 18, h, strlen(h));
+        t = results;
     }
-    XCopyArea(dpy, buf, win, gc, 0, 0, mw, mh, 0, 0);
+    return t;
+}
+
+// ---- desenho ----
+struct Hit { int x, y, w, h, target; };   // target: índice em targets(); -1 reiniciar, -2 desligar
+std::vector<Hit> hits;
+constexpr int kCols = 4;
+int listTop = 0, listRows = 0, rowH = 0, tileH = 0;
+
+uint32_t rgbOf(const char* hex) { return (uint32_t)std::strtoul(hex + 1, nullptr, 16); }
+
+// Ícone ARGB sobre a cor de fundo, escrito por XPutPixel (o visual é TrueColor).
+void blit(Drawable d, const Image& img, int x, int y, uint32_t bg) {
+    Visual* v = DefaultVisual(dpy, scr);
+    XImage* xi = XCreateImage(dpy, v, (unsigned)DefaultDepth(dpy, scr), ZPixmap, 0, nullptr,
+                              (unsigned)img.w, (unsigned)img.h, 32, 0);
+    if (!xi) return;
+    xi->data = (char*)std::malloc((size_t)xi->bytes_per_line * (size_t)img.h);
+    if (!xi->data) { XDestroyImage(xi); return; }
+    auto shift = [](unsigned long m) { int s = 0; while (m && !(m & 1)) { m >>= 1; ++s; } return s; };
+    const int rs = shift(v->red_mask), gs = shift(v->green_mask), bs = shift(v->blue_mask);
+    for (int yy = 0; yy < img.h; ++yy)
+        for (int xx = 0; xx < img.w; ++xx) {
+            const uint32_t p = img.px[(size_t)yy * img.w + xx], a = p >> 24;
+            auto mix = [&](int sh) { return (((p >> sh) & 255u) * a + ((bg >> sh) & 255u) * (255u - a)) / 255u; };
+            XPutPixel(xi, xx, yy, ((unsigned long)mix(16) << rs) | ((unsigned long)mix(8) << gs) | ((unsigned long)mix(0) << bs));
+        }
+    XPutImage(dpy, d, gc, xi, 0, 0, x, y, (unsigned)img.w, (unsigned)img.h);
+    XDestroyImage(xi);
+}
+
+// Ícone de uma aplicação numa caixa `box`: o do tema (PNG/XPM) ou o glifo geométrico.
+void appIcon(Drawable d, App& a, int x, int y, int box, unsigned long ink, uint32_t bg) {
+    if (a.glyph < 0 && !a.imgTried) {
+        a.imgTried = true;
+        Image src;
+        const std::string file = nigor_icon::iconFileForName(a.icon, box);
+        if (!file.empty() && nigor_icon::loadImageFile(file, src)) a.img = nigor_icon::fitToBox(src, box);
+    }
+    if (a.img.ok()) { blit(d, a.img, x + (box - a.img.w) / 2, y + (box - a.img.h) / 2, bg); return; }
+    ember::icon(dpy, d, gc, a.glyph >= 0 ? a.glyph : 6, x + (box - 16) / 2, y + (box - 16) / 2, ink);
+}
+
+void text(Drawable d, int x, int top, const std::string& s, unsigned long ink, const nigor_text::Font& f, int maxW) {
+    XSetForeground(dpy, gc, ink);
+    nigor_text::draw(dpy, d, gc, f, x, top + f.ascent, nigor_text::fit(dpy, f, s, maxW));
+}
+
+void draw() {
+    using namespace nigor_appearance;
+    hits.clear();
+    const Pixmap buf = XCreatePixmap(dpy, win, (unsigned)mw, (unsigned)mh, (unsigned)DefaultDepth(dpy, scr));
+    ember::rounded(dpy, buf, gc, 0, 0, mw, mh, 0, c.outline);
+    ember::rounded(dpy, buf, gc, 1, 1, mw - 2, mh - 2, r2 - 1, c.surface);
+    // A fita no topo, como nos painéis da barra.
+    ember::rounded(dpy, buf, gc, 0, 0, mw, 3, 0, c.accentFill);
+    XSetForeground(dpy, gc, c.accent);
+    XDrawLine(dpy, buf, gc, 0, 0, mw - 1, 0);
+    const int pad = s4, inner = mw - 2 * pad;
+
+    // rodapé: utilizador e energia
+    const int footH = fBody.height() + 2 * s4;
+    const int footY = mh - footH;
+    ember::rounded(dpy, buf, gc, 1, footY, mw - 2, footH - 1, 0, c.bg);
+    XSetForeground(dpy, gc, c.outline);
+    XDrawLine(dpy, buf, gc, 1, footY, mw - 2, footY);
+    {
+        const passwd* pw = getpwuid(getuid());
+        std::string user = pw && pw->pw_gecos && *pw->pw_gecos ? pw->pw_gecos : pw ? pw->pw_name : "utilizador";
+        user = user.substr(0, user.find(','));
+        const int av = fBody.height() + s2, ay = footY + (footH - av) / 2;
+        ember::rounded(dpy, buf, gc, pad, ay, av, av, av / 2, c.accentFill);
+        const std::string initial = user.substr(0, nigor_text::step(user, 0));
+        XSetForeground(dpy, gc, c.text);
+        nigor_text::draw(dpy, buf, gc, fBody, pad + (av - nigor_text::width(dpy, fBody, initial)) / 2,
+                         ay + (av - fBody.height()) / 2 + fBody.ascent, initial);
+        text(buf, pad + av + s2, footY + (footH - fBody.height()) / 2, user, c.text, fBody, inner / 2);
+        // Reiniciar e Desligar: o glifo de energia e a palavra
+        int bx = mw - pad;
+        for (int kind : {2, 1}) {
+            const char* label = kind == 2 ? "Desligar" : "Reiniciar";
+            const int bw = 16 + s2 + nigor_text::width(dpy, fSmall, label) + 2 * s3, bh = fBody.height() + s2;
+            bx -= bw;
+            const int by = footY + (footH - bh) / 2;
+            const int t = -kind;
+
+
+            ember::rounded(dpy, buf, gc, bx, by, bw, bh, r1, c.raised);
+            ember::icon(dpy, buf, gc, 7, bx + s3, by + (bh - 16) / 2, kind == 2 ? c.error : c.dim);
+            text(buf, bx + s3 + 16 + s2, by + (bh - fSmall.height()) / 2, label, c.text, fSmall, bw);
+            hits.push_back({bx, by, bw, bh, t});
+            bx -= s2;
+        }
+    }
+
+    if (confirmKind) {   // confirmação de energia, no lugar do conteúdo
+        const char* q = confirmKind == 1 ? "Reiniciar o NigorOS?" : "Desligar o NigorOS?";
+        const int cy = (footY - (fTitle.height() + s4 + fBody.height() + 2 * s3)) / 2;
+        text(buf, pad, cy, q, c.text, fTitle, inner);
+        const char* yes = confirmKind == 1 ? "Reiniciar" : "Desligar";
+        const int bh = fBody.height() + 2 * s2, by = cy + fTitle.height() + s4;
+        int bx = pad;
+        for (int k = 0; k < 2; ++k) {
+            const char* label = k == 0 ? yes : "Cancelar";
+            const int bw = nigor_text::width(dpy, fBody, label) + 2 * s4;
+            ember::rounded(dpy, buf, gc, bx, by, bw, bh, r1, k == 0 ? c.accentFill : c.raised);
+            text(buf, bx + s4, by + s2, label, c.text, fBody, bw);
+            hits.push_back({bx, by, bw, bh, k == 0 ? -10 : -11});
+            bx += bw + s2;
+        }
+        text(buf, pad, by + bh + s3, "Enter confirma · Esc cancela", c.dim, fSmall, inner);
+    } else {
+        // pesquisa
+        int y = 3 + pad;
+        const int fieldH = fBody.height() + 2 * s3;
+        ember::rounded(dpy, buf, gc, pad, y, inner, fieldH, r1, c.sunken);
+        XSetForeground(dpy, gc, query.empty() ? c.outline : c.accent);
+        XFillRectangle(dpy, buf, gc, pad + r1, y + fieldH - 2, (unsigned)(inner - 2 * r1), 2);
+        // lupa
+        XSetForeground(dpy, gc, c.dim);
+        XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
+        const int gx = pad + s3, gy = y + (fieldH - 14) / 2;
+        XDrawArc(dpy, buf, gc, gx, gy, 10, 10, 0, 360 * 64);
+        XDrawLine(dpy, buf, gc, gx + 9, gy + 9, gx + 13, gy + 13);
+        XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
+        const int tx = gx + 14 + s3, tw = inner - (tx - pad) - s3;
+        if (query.empty()) text(buf, tx, y + s3, "Pesquisar aplicações", c.dim, fBody, tw);
+        else {
+            // mostra o fim do texto se não couber
+            std::string shown = query;
+            while (nigor_text::width(dpy, fBody, shown) > tw - 4 && !shown.empty())
+                shown.erase(0, nigor_text::step(shown, 0));
+            text(buf, tx, y + s3, shown, c.text, fBody, tw);
+            const int cx = tx + nigor_text::width(dpy, fBody, shown) + 1;
+            XSetForeground(dpy, gc, c.accent);
+            XFillRectangle(dpy, buf, gc, cx, y + s3, 2, (unsigned)fBody.height());
+        }
+        y += fieldH + s4;
+
+        const std::vector<int> tg = targets();
+        const int listBottom = footY - s2;
+        rowH = std::max(28, fBody.height()) + 2 * s1;
+        if (query.empty()) {
+            // Fixados: grelha de 4
+            text(buf, pad, y, "Fixados", c.dim, fSmall, inner);
+            y += fSmall.height() + s2;
+            const int tileW = inner / kCols;
+            tileH = 36 + s2 + fSmall.height() + s3;
+            for (int i = 0; i < pinnedCount; ++i) {
+                const int tx2 = pad + (i % kCols) * tileW, ty = y + (i / kCols) * tileH;
+                const bool on = i == sel;
+                if (on) ember::rounded(dpy, buf, gc, tx2 + 2, ty, tileW - 4, tileH - s1, r1, c.raised);
+                const int bx = tx2 + (tileW - 36) / 2;
+                ember::rounded(dpy, buf, gc, bx, ty + s2, 36, 36, r1, on ? c.outline : c.raised);
+                appIcon(buf, apps[(size_t)i], bx, ty + s2, 36, on ? c.accent : c.text, rgbOf(tk->raised));
+                const std::string label = nigor_text::fit(dpy, fSmall, apps[(size_t)i].name, tileW - s2);
+                text(buf, tx2 + (tileW - nigor_text::width(dpy, fSmall, label)) / 2, ty + s2 + 36 + s1, label,
+                     on ? c.text : c.dim, fSmall, tileW);
+                hits.push_back({tx2, ty, tileW, tileH, i});
+            }
+            y += ((pinnedCount + kCols - 1) / kCols) * tileH + s3;
+            text(buf, pad, y, "Todas as aplicações", c.dim, fSmall, inner);
+            y += fSmall.height() + s2;
+        } else {
+            text(buf, pad, y, results.empty() ? "Nenhuma aplicação encontrada" : "Resultados", c.dim, fSmall, inner);
+            y += fSmall.height() + s2;
+        }
+        // lista (rolável)
+        listTop = y;
+        listRows = std::max(1, (listBottom - listTop) / rowH);
+        const int first = query.empty() ? pinnedCount : 0;
+        const int count = (int)tg.size() - first;
+        scroll = std::clamp(scroll, 0, std::max(0, count - listRows));
+        for (int r = 0; r < listRows && scroll + r < count; ++r) {
+            const int ti = first + scroll + r;
+            App& a = apps[(size_t)tg[(size_t)ti]];
+            const int ry = listTop + r * rowH;
+            const bool on = ti == sel;
+            if (on) {
+                ember::rounded(dpy, buf, gc, pad - s1, ry, inner + 2 * s1, rowH - 2, r1, c.raised);
+                ember::rounded(dpy, buf, gc, pad - s1, ry + s1, 3, rowH - 2 - 2 * s1, 0, c.accentFill);
+            }
+            appIcon(buf, a, pad + s2, ry + (rowH - 2 - 24) / 2, 24, c.text, rgbOf(on ? tk->raised : tk->surface));
+            text(buf, pad + s2 + 24 + s3, ry + (rowH - 2 - fBody.height()) / 2, a.name, c.text, fBody,
+                 inner - 24 - 2 * s3 - (a.generic.empty() ? 0 : inner / 3));
+            if (!a.generic.empty() && a.generic != a.name)
+                text(buf, mw - pad - inner / 3, ry + (rowH - 2 - fSmall.height()) / 2, a.generic, c.dim, fSmall, inner / 3 - s2);
+            hits.push_back({pad, ry, inner, rowH, ti});
+        }
+        // barra de deslocamento
+        if (count > listRows) {
+            const int trackH = listRows * rowH, thumbH = std::max(20, trackH * listRows / count);
+            const int thumbY = listTop + (trackH - thumbH) * scroll / std::max(1, count - listRows);
+            ember::rounded(dpy, buf, gc, mw - s2 - 3, thumbY, 3, thumbH, 1, c.outline);
+        }
+    }
+    XCopyArea(dpy, buf, win, gc, 0, 0, (unsigned)mw, (unsigned)mh, 0, 0);
     XFreePixmap(dpy, buf);
     XFlush(dpy);
 }
 
-void activate(int i) {
-    if (i < 0 || i >= itemCount() || !*items[i].label) return;
-    if (items[i].kind) {
-        confirmItem = i;
-        sel = i;
-        return;
-    }
-    if (!probe && fork() == 0) {
-        execl("/bin/sh", "sh", "-c", items[i].cmd, (char*)nullptr);
-        _exit(127);
-    }
-    if (probe) fprintf(stderr, "probe: ativaria '%s'\n", items[i].label);
-    _exit(0);
-}
-
-void powerConfirm(bool yes) {
-    if (!yes) {
-        confirmItem = -1;
-        sel = -1;
-        return;
-    }
-    if (!probe && fork() == 0) {
-        execl("/bin/sh", "sh", "-c", items[confirmItem].cmd, (char*)nullptr);
+// ---- ações ----
+void launch(const App& a) {
+    if (probe) { std::fprintf(stderr, "probe: abriria '%s'\n", a.name.c_str()); std::exit(0); }
+    // Sem esperar: o programa fica independente do menu (que sai a seguir).
+    std::string cmd = a.terminal ? "xterm -e " + a.exec : a.exec;
+    if (fork() == 0) {
+        setsid();
+        execl("/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr);
         _exit(127);
     }
     _exit(0);
 }
-
-int itemAtY(int y) {
-    if (y < 78) return -1;
-    if(y>=78+visibleRows()*rowH)return -1;
-    int i = firstVisible + (y - 78) / rowH;
-    if (i < 0 || i >= itemCount() || !*items[i].label) return -1;
-    return i;
+void power(int kind) {
+    if (probe) std::exit(0);
+    if (fork() == 0) {
+        execl("/bin/sh", "sh", "-c", kind == 1 ? "systemctl reboot" : "systemctl poweroff", (char*)nullptr);
+        _exit(127);
+    }
+    _exit(0);
 }
+void ensureVisible() {
+    const int first = query.empty() ? pinnedCount : 0;
+    if (sel < first) return;
+    const int row = sel - first;
+    if (row < scroll) scroll = row;
+    if (row >= scroll + listRows) scroll = row - listRows + 1;
+}
+void move(int dx, int dy) {
+    const int n = (int)targets().size();
+    if (!n) return;
+    if (query.empty() && sel < pinnedCount) {        // na grelha
+        if (dx) sel = std::clamp(sel + dx, 0, n - 1);
+        if (dy < 0) sel = sel - kCols >= 0 ? sel - kCols : sel;
+        if (dy > 0) sel = sel + kCols < pinnedCount ? sel + kCols : std::min(pinnedCount, n - 1);
+    } else {
+        const int step = dy ? dy : dx;
+        const int lo = 0;
+        sel = std::clamp(sel + step, lo, n - 1);
+        // de volta à grelha: para a última linha dela
+        if (query.empty() && sel < pinnedCount && step < 0) sel = pinnedCount - 1;
+    }
+    ensureVisible();
+}
+void setQuery(const std::string& q) {
+    query = q;
+    results = search(apps, query);
+    sel = 0;
+    scroll = 0;
+}
+void activateTarget(int t) {
+    const std::vector<int> tg = targets();
+    if (t >= 0 && t < (int)tg.size()) launch(apps[(size_t)tg[(size_t)t]]);
+}
+
 
 int selftest() {
-    int pass=0,fail=0;
-    auto check=[&](bool ok,const char* name) {
-        std::printf("%s %s\n",ok?"PASS":"FAIL",name);
-        if(ok)++pass;else ++fail;
+    int pass = 0, fail = 0;
+    auto check = [&](bool ok, const char* name) {
+        std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+        if (ok) ++pass; else ++fail;
     };
-    const std::string liveCmd="BOOT_IMAGE=/vmlinuz archisobasedir=arch archisolabel=NIGOROS";
-    const std::string liveMount="36 25 7:0 / /run/archiso/bootmnt ro,nosuid,nodev - iso9660 /dev/sr0 ro\n";
-    check(isArchisoLive(liveCmd,liveMount,true),"live requires archiso cmdline, boot mount and overlay root");
-    check(!isArchisoLive("root=UUID=123 rw",liveMount,true),"installed cmdline hides installer");
-    check(!isArchisoLive(liveCmd,"",true),"cmdline alone is not live");
-    check(!isArchisoLive(liveCmd,liveMount,false),"boot mount without overlay root is not live");
-    check(!isArchisoLive("archisobasedir=",liveMount,true),"empty archiso base is rejected");
-    const auto installed=itemsFor(false),live=itemsFor(true);
-    auto hasInstaller=[](const std::vector<Item>& source) {
-        for(const auto& item:source) if(std::strcmp(item.label,"Instalar NigorOS")==0)return true;
-        return false;
-    };
-    check(installed.size()==12&&!hasInstaller(installed),"installed menu has 12 rows without installer");
-    check(live.size()==12&&!hasInstaller(live),"live menu has 12 rows without installer");
-    items=installed;
-    check(nextSelectable(8,1)==10&&nextSelectable(11,1)==0,"installed keyboard skips separator and wraps");
-    items=live;
-    check(nextSelectable(8,1)==10&&nextSelectable(10,-1)==8,"live keyboard skips separator in both directions");
-    check(std::strcmp(installed[7].cmd,"/nigor/bin/nigor-security-center")==0&&installed[7].icon==8,
-          "Centro de Seguranca no menu com o escudo");
-    std::printf("SUMMARY %d PASS %d FAIL\n",pass,fail);
-    return fail?1:0;
+    const std::string liveCmd = "BOOT_IMAGE=/vmlinuz archisobasedir=arch archisolabel=NIGOROS";
+    const std::string liveMount = "36 25 7:0 / /run/archiso/bootmnt ro,nosuid,nodev - iso9660 /dev/sr0 ro\n";
+    check(isArchisoLive(liveCmd, liveMount, true), "live requires archiso cmdline, boot mount and overlay root");
+    check(!isArchisoLive("root=UUID=123 rw", liveMount, true), "installed cmdline hides installer");
+    check(!isArchisoLive(liveCmd, "", true), "cmdline alone is not live");
+    check(!isArchisoLive(liveCmd, liveMount, false), "boot mount without overlay root is not live");
+    check(!isArchisoLive("archisobasedir=", liveMount, true), "empty archiso base is rejected");
+    items = itemsFor(false);
+    int pinned = 0;
+    for (const Item& it : items) pinned += it.cmd && it.kind == 0;
+    check(pinned == 9, "nove fixados (Reiniciar e Desligar vão para o rodapé)");
+    check(std::strcmp(items[7].cmd, "/nigor/bin/nigor-security-center") == 0 && items[7].icon == 8,
+          "Centro de Segurança fixado com o escudo");
+
+    check(fold("Definições") == "definicoes" && fold("ÁGUA Ç") == "agua c" && fold("abc") == "abc",
+          "pesquisa sem acentos nem maiúsculas");
+    check(stripFieldCodes("firefox %u") == "firefox" && stripFieldCodes("app --x %F --y") == "app --x --y" &&
+          stripFieldCodes("echo 100%%") == "echo 100%", "Exec sem códigos de campo");
+    App a;
+    check(parseDesktop("[Desktop Entry]\nType=Application\nName=Files\nName[pt]=Ficheiros\nGenericName=File Manager\n"
+                       "Exec=pcmanfm %U\nIcon=system-file-manager\nKeywords=pasta;\n[Desktop Action x]\nName=Outro\n",
+                       "pt_PT", a) &&
+          a.name == "Ficheiros" && a.exec == "pcmanfm" && a.icon == "system-file-manager", ".desktop lido (nome em português)");
+    App h;
+    check(!parseDesktop("[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=true\n", "pt", h) &&
+          !parseDesktop("[Desktop Entry]\nType=Application\nName=X\nExec=x\nOnlyShowIn=GNOME;\n", "pt", h) &&
+          !parseDesktop("[Desktop Entry]\nType=Link\nName=X\nURL=y\n", "pt", h) &&
+          !parseDesktop("[Desktop Entry]\nType=Application\nName=X\n", "pt", h), "escondidas e não-aplicações ficam de fora");
+    std::vector<App> list(4);
+    const char* names[4] = {"Editor de texto", "Navegador", "Terminal", "Definições"};
+    for (int i = 0; i < 4; ++i) { list[(size_t)i].name = names[i]; list[(size_t)i].foldName = fold(names[i]); }
+    list[2].foldExtra = fold("xterm consola");
+    const auto r1 = search(list, "te");
+    check(r1.size() == 2 && r1[0] == 2 && r1[1] == 0, "início do nome antes de início de palavra");
+    check(search(list, "DEFINI") == std::vector<int>{3}, "maiúsculas e acentos ignorados");
+    check(search(list, "consola") == std::vector<int>{2}, "palavras-chave e comando também contam");
+    check(execBase("/usr/bin/xterm -e top") == "xterm" && execBase("pcmanfm") == "pcmanfm",
+          "programa de um Exec (fixados sem duplicados)");
+    check(search(list, "zzz").empty() && search(list, "").size() == 4, "sem resultados / tudo");
+    check(search(list, "editor texto") == std::vector<int>{0}, "várias palavras: todas têm de aparecer");
+    std::printf("SUMMARY %d PASS %d FAIL\n", pass, fail);
+    return fail ? 1 : 0;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-#ifdef NIGOR_MENU_TESTING
-    int forcedLive=-1;
-#endif
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--selftest")) return selftest();
-        if (!strcmp(argv[i], "--probe")) probe = true;
-#ifdef NIGOR_MENU_TESTING
-        if (!strcmp(argv[i], "--probe-live")) { probe=true; forcedLive=1; }
-        if (!strcmp(argv[i], "--probe-installed")) { probe=true; forcedLive=0; }
-#endif
+        if (!std::strcmp(argv[i], "--selftest")) return selftest();
+        if (!std::strcmp(argv[i], "--probe")) probe = true;
     }
-    bool live=detectArchisoLive();
-#ifdef NIGOR_MENU_TESTING
-    if (forcedLive>=0) live=forcedLive!=0;
-#endif
-    items=itemsFor(live);
+    items = itemsFor(detectArchisoLive());
     dpy = XOpenDisplay(nullptr);
-    if (!dpy) {
-        fprintf(stderr, "nigor-menu: sem X\n");
-        return 1;
-    }
+    if (!dpy) { std::fprintf(stderr, "nigor-menu: sem X\n"); return 1; }
     scr = DefaultScreen(dpy);
     root = RootWindow(dpy, scr);
+    nigor_icon::gColorDisplay = dpy;
     XSetErrorHandler(xError);
     aScreenshotRegistry = XInternAtom(dpy, screenshot_shortcuts::registry, False);
     aScreenshotRequest = XInternAtom(dpy, screenshot_shortcuts::request, False);
     aScreenshotComplete = XInternAtom(dpy, screenshot_shortcuts::complete, False);
 
-    std::string fs = cfg("font_size");
-    int px = fs.empty() ? 13 : atoi(fs.c_str());
-    px = std::clamp(px, 10, 20);
-    font = ember::font(dpy,px);
-    if (!font) {
-        fprintf(stderr, "nigor-menu: sem fonte\n");
-        return 1;
-    }
-    cBg = hexColor(nigor_appearance::light() ? "#FFFFFF" : kBg, BlackPixel(dpy, scr));
-    cStrong = hexColor(nigor_appearance::light() ? "#EADFE5" : kStrong, cBg);
-    cBorder = hexColor(nigor_appearance::light() ? "#B5A1AC" : kBorder, WhitePixel(dpy, scr));
-    cText = hexColor(nigor_appearance::light() ? "#251B20" : kText, WhitePixel(dpy, scr));
-    cMuted = hexColor(nigor_appearance::light() ? "#5E4E57" : kMuted, cText);
-    const std::string accent = cfg("accent_color");
-    cAccent = hexColor(accent.empty() ? kAccent : accent.c_str(), cBorder);
-    cAccentSoft = hexColor(nigor_appearance::light() ? "#8F294C" : kAccentSoft, cText);
+    const std::string fs = cfg("font_size");
+    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 16);
+    fBody = nigor_text::open(dpy, px);
+    fSmall = nigor_text::open(dpy, std::max(10, px - 2));
+    fTitle = nigor_text::open(dpy, px + 4, true);
+    if (!fBody || !fSmall || !fTitle) { std::fprintf(stderr, "nigor-menu: sem fonte\n"); return 1; }
+    tk = &nigor_appearance::tokens(nigor_appearance::light());
+    accentHex = cfg("accent_color");
+    auto col = [](const char* hex) { return ember::color(dpy, hex); };
+    c = {col(tk->bg), col(tk->surface), col(tk->raised), col(tk->sunken), col(tk->outline), col(tk->text),
+         col(tk->textDim), col(accentHex.empty() ? tk->accentFill : accentHex.c_str()), col(tk->accent),
+         col(tk->error), col(tk->sheen)};
 
-    updateMenuMetrics();
-    int barH = atoi(cfg("height").c_str());
+    for (const Item& it : items) pinnedCount += it.cmd && it.kind == 0;
+    apps = loadApps(pinnedCount);
+    results = search(apps, "");
+
+    int barH = std::atoi(cfg("height").c_str());
     if (barH <= 0) barH = 30;
-    const int naturalW=mw,naturalH=mh;
-    const int randrBase=nigor_display::subscribe(dpy);
-    const auto initialMonitor=nigor_display::primary(dpy);
-    mw=std::min(mw,std::max(1,initialMonitor.w-16));
-    mh=std::min(mh,std::max(1,initialMonitor.h-barH-16));
-    int x=initialMonitor.x+8;
-    int y=initialMonitor.y+(cfg("position")=="top" ? barH+8 : initialMonitor.h-barH-mh-8);
-    y=std::max(initialMonitor.y,y);
-    XWindowAttributes rootAttrs{};XGetWindowAttributes(dpy,root,&rootAttrs);
-    XSelectInput(dpy,root,rootAttrs.your_event_mask|StructureNotifyMask);
-
+    const auto place = [&](int& x, int& y) {
+        const auto m = nigor_display::primary(dpy);
+        mw = std::min(460 + 2 * (px - 13) * 8, m.w - 16);
+        mh = std::min(640, m.h - barH - 16);
+        x = m.x + 8;
+        y = std::max(m.y, m.y + (cfg("position") == "top" ? barH + 8 : m.h - barH - mh - 8));
+    };
+    int x = 0, y = 0;
+    place(x, y);
+    const int randrBase = nigor_display::subscribe(dpy);
+    XWindowAttributes rootAttrs{};
+    XGetWindowAttributes(dpy, root, &rootAttrs);
+    XSelectInput(dpy, root, rootAttrs.your_event_mask | StructureNotifyMask);
     XSetWindowAttributes swa{};
-    swa.background_pixel = cBg;
-    swa.border_pixel = cBorder;
+    swa.background_pixel = c.surface;
     swa.override_redirect = True;
     swa.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | PointerMotionMask;
-    win = XCreateWindow(dpy, root, x, y, mw, mh, 1, DefaultDepth(dpy, scr),
-                        InputOutput, DefaultVisual(dpy, scr),
-                        CWBackPixel | CWBorderPixel | CWOverrideRedirect |
-                            CWEventMask,
-                        &swa);
-    XClassHint ch{const_cast<char*>("nigor-menu"),
-                  const_cast<char*>("Nigor-menu")};
+    win = XCreateWindow(dpy, root, x, y, (unsigned)mw, (unsigned)mh, 0, DefaultDepth(dpy, scr), InputOutput,
+                        DefaultVisual(dpy, scr), CWBackPixel | CWOverrideRedirect | CWEventMask, &swa);
+    XClassHint ch{const_cast<char*>("nigor-menu"), const_cast<char*>("Nigor-menu")};
     XSetClassHint(dpy, win, &ch);
-    XStoreName(dpy,win,"NigorOS Menu");
+    XStoreName(dpy, win, "NigorOS Menu");
     gc = XCreateGC(dpy, win, 0, nullptr);
-    XSetFont(dpy, gc, font->fid);
+    auto reshape = [&] {   // cantos dos painéis (r2)
+        const Pixmap mask = XCreatePixmap(dpy, win, (unsigned)mw, (unsigned)mh, 1);
+        const GC mgc = XCreateGC(dpy, mask, 0, nullptr);
+        XSetForeground(dpy, mgc, 0);
+        XFillRectangle(dpy, mask, mgc, 0, 0, (unsigned)mw, (unsigned)mh);
+        ember::rounded(dpy, mask, mgc, 0, 0, mw, mh, nigor_appearance::r2, 1);
+        XShapeCombineMask(dpy, win, ShapeBounding, 0, 0, mask, ShapeSet);
+        XFreeGC(dpy, mgc);
+        XFreePixmap(dpy, mask);
+    };
+    reshape();
     XMapRaised(dpy, win);
-    if (!probe) {
-        if (!grabMenu()) {
-            fprintf(stderr, "nigor-menu: nao foi possivel capturar teclado/rato\n");
-            return 1;
-        }
+    if (!probe && !grabMenu()) {
+        std::fprintf(stderr, "nigor-menu: nao foi possivel capturar teclado/rato\n");
+        return 1;
     }
-    drawMenu();
+    draw();
     if (probe) {
-        printf("probe: menu mapeado %dx%d com %d itens\n", mw, mh, itemCount());
+        std::printf("probe: menu mapeado %dx%d com %d fixados e %zu aplicações\n", mw, mh, pinnedCount,
+                    apps.size() - (size_t)pinnedCount);
         XFlush(dpy);
-#ifdef NIGOR_MENU_TESTING
-        usleep(1500000);
-#else
-        usleep(400000);
-#endif
+        usleep(getenv("NIGOR_MENU_PROBE_MS") ? 1000 * std::atoi(getenv("NIGOR_MENU_PROBE_MS")) : 400000);
         return 0;
     }
-
+    auto local = [&](int rx, int ry, int& lx, int& ly) {
+        Window child = 0;
+        XTranslateCoordinates(dpy, root, win, rx, ry, &lx, &ly, &child);
+    };
+    auto hitAt = [&](int lx, int ly) -> const Hit* {
+        for (const Hit& h : hits)
+            if (lx >= h.x && lx < h.x + h.w && ly >= h.y && ly < h.y + h.h) return &h;
+        return nullptr;
+    };
     for (;;) {
         XEvent ev;
         XNextEvent(dpy, &ev);
-        if(nigor_display::changed(dpy,ev,randrBase)) {
-            const auto monitor=nigor_display::primary(dpy);
-            mw=std::min(naturalW,std::max(1,monitor.w-16));
-            mh=std::min(naturalH,std::max(1,monitor.h-barH-16));
-            x=monitor.x+8;
-            y=monitor.y+(cfg("position")=="top" ? barH+8 : monitor.h-barH-mh-8);
-            XMoveResizeWindow(dpy,win,x,std::max(monitor.y,y),mw,mh);drawMenu();
+        if (nigor_display::changed(dpy, ev, randrBase)) {
+            place(x, y);
+            XMoveResizeWindow(dpy, win, x, y, (unsigned)mw, (unsigned)mh);
+            reshape();
+            draw();
         }
         if (capturePending &&
-            ((ev.type == DestroyNotify && ev.xdestroywindow.window == capturePeer) ||
-             peerGone)) {
+            ((ev.type == DestroyNotify && ev.xdestroywindow.window == capturePeer) || peerGone)) {
             if (!finishScreenshot()) return 1;
             continue;
         }
-        if (ev.type == ClientMessage && capturePending &&
-            ev.xclient.window == win && ev.xclient.message_type == aScreenshotComplete &&
-            ev.xclient.format == 32 && ev.xclient.data.l[0] == captureToken &&
-            ev.xclient.data.l[1] >= screenshot_shortcuts::Finished &&
+        if (ev.type == ClientMessage && capturePending && ev.xclient.window == win &&
+            ev.xclient.message_type == aScreenshotComplete && ev.xclient.format == 32 &&
+            ev.xclient.data.l[0] == captureToken && ev.xclient.data.l[1] >= screenshot_shortcuts::Finished &&
             ev.xclient.data.l[1] <= screenshot_shortcuts::Busy &&
             ev.xclient.data.l[2] == screenshot_shortcuts::version &&
             static_cast<Window>(ev.xclient.data.l[3]) == capturePeer) {
             if (!finishScreenshot()) return 1;
             continue;
         }
-        if (ev.type == Expose) drawMenu();
+        if (ev.type == Expose) draw();
         if (capturePending) continue;
         if (ev.type == KeyPress) {
-            KeySym ks = XLookupKeysym(&ev.xkey, 0);
+            char buf[32];
+            KeySym ks = 0;
+            const int n = XLookupString(&ev.xkey, buf, sizeof buf, &ks, nullptr);
             if (ks != XK_Escape && requestScreenshot(ev.xkey)) continue;
-            if (confirmItem >= 0) {
-                if (ks == XK_s || ks == XK_S || ks == XK_Return)
-                    powerConfirm(true);
-                else
-                    powerConfirm(false);
-                drawMenu();
+            if (confirmKind) {
+                if (ks == XK_Return || ks == XK_KP_Enter || ks == XK_s || ks == XK_S) power(confirmKind);
+                confirmKind = 0;
+                draw();
                 continue;
             }
-            if (ks == XK_Escape) return 0;
-            if (ks == XK_Up) {
-                sel = nextSelectable(sel,-1); revealSelection();
-                drawMenu();
-            }
-            if (ks == XK_Down) {
-                sel = nextSelectable(sel,1); revealSelection();
-                drawMenu();
-            }
-            if (ks == XK_Return && sel >= 0) {
-                activate(sel);
-                drawMenu();
-            }
-        }
-        if (ev.type == MotionNotify && confirmItem < 0) {
-            int localX=0,localY=0; Window child=0;
-            XTranslateCoordinates(dpy,root,win,ev.xmotion.x_root,ev.xmotion.y_root,&localX,&localY,&child);
-            int hover=localX>=0 && localX<mw ? itemAtY(localY) : -1;
-            if(hover!=sel) {sel=hover;drawMenu();}
-        }
-        if (ev.type == ButtonPress) {
-            if(ev.xbutton.button==Button4 || ev.xbutton.button==Button5) {
-                firstVisible=std::clamp(firstVisible+(ev.xbutton.button==Button5?1:-1),0,
-                    std::max(0,itemCount()-visibleRows()));sel=-1;drawMenu();continue;
-            }
-            if (confirmItem >= 0) {
-                powerConfirm(false);
-                drawMenu();
+            if (ks == XK_Escape) {
+                if (query.empty()) return 0;
+                setQuery("");
+            } else if (ks == XK_Return || ks == XK_KP_Enter) activateTarget(sel);
+            else if (ks == XK_Up) move(0, -1);
+            else if (ks == XK_Down) move(0, 1);
+            else if (ks == XK_Left) move(-1, 0);
+            else if (ks == XK_Right) move(1, 0);
+            else if (ks == XK_Page_Down) { for (int i = 0; i < listRows; ++i) move(0, 1); }
+            else if (ks == XK_Page_Up) { for (int i = 0; i < listRows; ++i) move(0, -1); }
+            else if (ks == XK_BackSpace) {
+                if (!query.empty()) {
+                    size_t last = 0;
+                    for (size_t i = 0; i < query.size(); i += nigor_text::step(query, i)) last = i;
+                    setQuery(query.substr(0, last));
+                }
+            } else if (!(ev.xkey.state & (ControlMask | Mod1Mask | Mod4Mask)) && n > 0 &&
+                       static_cast<unsigned char>(buf[0]) >= 0x20 && buf[0] != 0x7f) {
+                // XLookupString dá Latin-1 (ç, ã...): passa a UTF-8 antes de juntar.
+                if (query.size() < 120) setQuery(query + nigor_text::utf8(std::string(buf, (size_t)n)));
+            } else continue;
+            draw();
+        } else if (ev.type == MotionNotify && !confirmKind) {
+            int lx = 0, ly = 0;
+            local(ev.xmotion.x_root, ev.xmotion.y_root, lx, ly);
+            const Hit* h = hitAt(lx, ly);
+            if (h && h->target >= 0 && h->target != sel) { sel = h->target; draw(); }
+        } else if (ev.type == ButtonPress) {
+            int lx = 0, ly = 0;
+            local(ev.xbutton.x_root, ev.xbutton.y_root, lx, ly);
+            if (ev.xbutton.button == Button4 || ev.xbutton.button == Button5) {
+                scroll += ev.xbutton.button == Button5 ? 3 : -3;
+                if (scroll < 0) scroll = 0;
+                draw();
                 continue;
             }
-            int localX=0,localY=0; Window child=0;
-            XTranslateCoordinates(dpy,root,win,ev.xbutton.x_root,ev.xbutton.y_root,&localX,&localY,&child);
-            int i = localX>=0 && localX<mw ? itemAtY(localY) : -1;
-            if (i >= 0) {
-                sel = i;
-                activate(i);
-            } else
-                return 0;
-            drawMenu();
+            if (lx < 0 || ly < 0 || lx >= mw || ly >= mh) return 0;   // clique fora fecha
+            const Hit* h = hitAt(lx, ly);
+            if (!h) continue;
+            if (h->target >= 0 && !confirmKind) activateTarget(h->target);
+            else if (h->target == -1 || h->target == -2) confirmKind = -h->target;
+            else if (h->target == -10) power(confirmKind);
+            else if (h->target == -11) confirmKind = 0;
+            draw();
         }
     }
 }
