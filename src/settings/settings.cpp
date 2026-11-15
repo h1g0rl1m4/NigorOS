@@ -267,6 +267,8 @@ void buildPages() {
                           "homepage", "", {}, 0, 0, 1, INFO});
         p.rows.push_back({"Segundo ecrã", "Super+P também muda", "display", "mode", "",
                           {"computador", "duplicar", "estender", "segundo"}, 0, 0, 1, CHOICE});
+        p.rows.push_back({"Posição do segundo ecrã", "no modo estender; Super+P → Organizar ecrãs", "display",
+                          "position", "", {"direita", "esquerda", "cima", "baixo"}, 0, 0, 1, CHOICE});
         pages.push_back(p);
     }
     {
@@ -709,7 +711,7 @@ static int selftest() {
            ok ? "OK" : "FALHOU", before.c_str(), after.c_str(), pages.size(),
            pages[0].rows.size() + pages[1].rows.size() +
                pages[2].rows.size() + pages[3].rows.size() +
-               pages[4].rows.size() + pages[5].rows.size());
+               pages[4].rows.size() + pages[5].rows.size());  // + posição do segundo ecrã
     int failures = ok ? 0 : 1;
     auto check = [&](bool passed, const char* label) {
         printf("%s %s\n", passed ? "PASS" : "FAIL", label);
