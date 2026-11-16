@@ -151,5 +151,26 @@ if [ ! -s "$OUT_FILE" ]; then
 fi
 
 info "guardada em $OUT_FILE"
-notify_discreet "Captura de ecrã guardada" "${OUT_FILE##*/}"
+
+# Copia a imagem para a área de transferência. O processo fica a servir o
+# clipboard em segundo plano até outra aplicação copiar algo (não há gestor de clipboard).
+copy_to_clipboard() {
+    setsid -f python3 -c '
+import sys, gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf
+cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+cb.set_image(GdkPixbuf.Pixbuf.new_from_file(sys.argv[1]))
+cb.store()
+state = {"armed": False}
+def changed(*_):
+    if state["armed"]:
+        Gtk.main_quit()
+    state["armed"] = True
+cb.connect("owner-change", changed)
+Gtk.main()
+' "$1" >/dev/null 2>&1 </dev/null
+}
+copy_to_clipboard "$OUT_FILE"
+notify_discreet "Captura copiada e guardada" "${OUT_FILE##*/}"
 exit 0
