@@ -730,6 +730,7 @@ HitBox gWifiBox{0, 0};
 // ritmo de segundo plano do CONTRATO), numa thread própria e só na barra principal:
 // a thread só levanta gSecurityFresh e o ciclo da barra lê o resultado.
 HitBox gSecurityBox{0, 0};
+HitBox gClockBox{0, 0};   // relógio: abre o painel (notificações, controlos, calendário)
 Image gSecurityIcon;
 std::unique_ptr<cybersafe::AsyncPoller> gSecurityPoller;
 std::atomic<bool> gSecurityFresh{false};
@@ -1323,8 +1324,10 @@ void drawBar() {
     // direita: relógio, glifos e leituras, com recuos derivados da fonte
     const int base = nigor_text::baseline(0, barH, font);
     int rx = screenW - 8;
+    gClockBox = {0, 0};
     if (!clock.empty()) {
         const int tw = textW(clock);
+        gClockBox = {rx - tw - 6, tw + 14};
         XSetForeground(dpy, gc, cText);
         nigor_text::draw(dpy, target, gc, font, rx - tw, base, clock);
         rx -= tw + gBar.glyphGap;
@@ -2141,6 +2144,9 @@ int main(int argc, char** argv) {
                 } else if (boxHit(gTrayBox, ev.xbutton.x)) {
                     // programas em segundo plano: o nigor-tray mostra ou esconde o painel
                     launchAnchored(NIGOR_TRAY_EXECUTABLE, "nigor-tray", gTrayBox);
+                } else if (boxHit(gClockBox, ev.xbutton.x)) {
+                    // relógio: painel do nigor-notify (como a data/hora no Windows)
+                    if (fork() == 0) { setsid(); execl("/nigor/bin/nigor-notify", "nigor-notify", "--painel", (char*)nullptr); _exit(127); }
                 } else if (boxHit(gSecurityBox, ev.xbutton.x)) {
                     // CyberSafe: painel de estado; um segundo clique fecha-o
                     launchAnchored(NIGOR_SECURITY_EXECUTABLE, "nigor-security", gSecurityBox);

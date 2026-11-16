@@ -5,10 +5,15 @@
 // empilhados (máx. 4), clicar abre a ação «default» e fecha; ✕ só fecha.
 // Críticos não expiram sozinhos. Repetições iguais em 5 s fundem-se na mesma janela.
 //
+// Painel (clicar no relógio da barra, como no Windows): controlos rápidos (Wi-Fi, Não
+// incomodar, Definições, volume, brilho), histórico das notificações e calendário.
+//
 // uso: nigor-notify            (fica no bus de sessão; sai se já houver outro servidor)
+//      nigor-notify --painel   (abre/fecha o painel do servidor em execução)
 //      nigor-notify --selftest
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
+#include <X11/keysym.h>
 #include <X11/extensions/shape.h>
 #include <systemd/sd-bus.h>
 
@@ -23,7 +28,10 @@
 #include <ctime>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <poll.h>
 #include <string>
 #include <vector>
@@ -117,6 +125,75 @@ bool hasDefault(const Note& n) {
     return false;
 }
 
+// ---------- painel: modelo (puro, testado) ----------
+struct Hist { std::string app, summary, body; time_t when = 0; uint8_t urgency = 1; };
+constexpr size_t kHistMax = 50;
+void remember(std::deque<Hist>& h, Hist e) {
+    h.push_front(std::move(e));
+    while (h.size() > kHistMax) h.pop_back();
+}
+// «Não incomodar»: os avisos vão só para o histórico, exceto os críticos.
+bool popupAllowed(bool dnd, uint8_t urgency) { return !dnd || urgency >= 2; }
+int daysInMonth(int year, int month0) {
+    static const int d[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    return month0 == 1 && leap ? 29 : d[month0];
+}
+// Coluna do dia 1 numa semana que começa à segunda (0 = segunda … 6 = domingo).
+int firstColumn(int year, int month0) {
+    std::tm t{};
+    t.tm_year = year - 1900; t.tm_mon = month0; t.tm_mday = 1; t.tm_hour = 12;
+    const time_t when = timegm(&t);
+    std::tm g{};
+    gmtime_r(&when, &g);
+    return (g.tm_wday + 6) % 7;
+}
+// «Volume: front-left: … /  50% / …» → o maior canal.
+int parseVolume(const std::string& s) {
+    int best = -1;
+    for (size_t i = s.find('%'); i != std::string::npos; i = s.find('%', i + 1)) {
+        size_t b = i;
+        while (b > 0 && s[b - 1] >= '0' && s[b - 1] <= '9') --b;
+        if (b < i) best = std::max(best, std::atoi(s.c_str() + b));
+    }
+    return best;
+}
+std::string run(const char* cmd) {   // comandos fixos, sem dados externos
+    std::string out;
+    if (FILE* f = popen(cmd, "r")) {
+        char b[256];
+        while (fgets(b, sizeof b, f)) out += b;
+        pclose(f);
+    }
+    return out;
+}
+// Lança sem shell e sem esperar (duplo fork: não deixa zombies).
+void spawn(const std::vector<std::string>& argv) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        if (fork() == 0) {
+            std::vector<char*> a;
+            for (const auto& x : argv) a.push_back(const_cast<char*>(x.c_str()));
+            a.push_back(nullptr);
+            execvp(a[0], a.data());
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (pid > 0) waitpid(pid, nullptr, 0);
+}
+std::string whenText(time_t when, time_t now) {
+    std::tm a{}, b{};
+    localtime_r(&when, &a);
+    localtime_r(&now, &b);
+    char buf[32];
+    std::strftime(buf, sizeof buf, a.tm_yday == b.tm_yday && a.tm_year == b.tm_year ? "%H:%M" : "%d/%m %H:%M", &a);
+    return buf;
+}
+const char* const kMonths[] = {"janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho",
+                               "agosto", "setembro", "outubro", "novembro", "dezembro"};
+
 // ---------- servidor ----------
 
 struct Server {
@@ -127,6 +204,15 @@ struct Server {
     uint32_t nextId = 1;
     GC gc = nullptr;
     const nigor_appearance::Tokens* t = nullptr;
+    // painel
+    Window ctl = None, panel = None;
+    Atom aCmd = None;
+    bool dnd = false;
+    std::deque<Hist> hist;
+    int calYear = 0, calMonth = 0, volume = -1, bright = -1, wifi = -1;
+    int pw = 420, ph = 0;
+    struct Hit { int x, y, w, h; std::string id; };
+    std::vector<Hit> hits;
 
     nigor_display::Rect area() {
         auto mon = nigor_display::primary(dpy);
@@ -251,7 +337,7 @@ struct Server {
             if (it != notes.end()) { n.win = it->win; notes.erase(it); }
             else n.id = 0;
         }
-        if (!n.id) {
+        if (!n.id || !popupAllowed(dnd, n.urgency)) {
             if (const Note* d = duplicateOf(notes, n, now)) {
                 const uint32_t id = d->id;
                 for (auto& o : notes) if (o.id == id) o.until = deadline(o, now);
@@ -260,12 +346,176 @@ struct Server {
             n.id = nextId++;
             if (!nextId) nextId = 1;
         }
+        remember(hist, {n.app, n.summary, n.body, time(nullptr), n.urgency});
+        if (panel) paintPanel();
+        if (!popupAllowed(dnd, n.urgency)) { signalClosed(n.id, 1); return n.id; }
         n.shown = now;
         n.until = deadline(n, now);
         measure(n);
         notes.insert(notes.begin(), std::move(n));
         layout();
         return notes.front().id;
+    }
+
+    // ---------- painel ----------
+    void readState() {
+        volume = parseVolume(run("pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null"));
+        const std::string b = run("/nigor/bin/nigor-brightness get 2>/dev/null");
+        bright = b.empty() ? -1 : int(std::strtod(b.c_str(), nullptr) * 100 + 0.5);
+        const std::string w = run("nmcli radio wifi 2>/dev/null");
+        wifi = w.rfind("enabled", 0) == 0 ? 1 : w.rfind("disabled", 0) == 0 ? 0 : -1;
+    }
+    void togglePanel() {
+        if (panel) { closePanel(); return; }
+        readState();
+        const time_t now = time(nullptr);
+        std::tm lt{};
+        localtime_r(&now, &lt);
+        calYear = lt.tm_year + 1900; calMonth = lt.tm_mon;
+        const auto a = area();
+        ph = a.h - 2 * nigor_appearance::s3;
+        XSetWindowAttributes attrs{};
+        attrs.override_redirect = True;
+        attrs.event_mask = ExposureMask | ButtonPressMask | KeyPressMask;
+        panel = XCreateWindow(dpy, DefaultRootWindow(dpy), a.x + a.w - pw - nigor_appearance::s3, a.y + nigor_appearance::s3,
+                              pw, ph, 0, CopyFromParent, InputOutput, CopyFromParent, CWOverrideRedirect | CWEventMask, &attrs);
+        XStoreName(dpy, panel, "NigorOS - painel");
+        XClassHint hint{const_cast<char*>("nigor-notify"), const_cast<char*>("NigorPanel")};
+        XSetClassHint(dpy, panel, &hint);
+        XMapRaised(dpy, panel);
+        // Clicar fora fecha (como no Windows): o painel fica com o rato e o teclado.
+        XGrabPointer(dpy, panel, False, ButtonPressMask, GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
+        XGrabKeyboard(dpy, panel, False, GrabModeAsync, GrabModeAsync, CurrentTime);
+        paintPanel();
+    }
+    void closePanel() {
+        if (!panel) return;
+        XUngrabPointer(dpy, CurrentTime);
+        XUngrabKeyboard(dpy, CurrentTime);
+        XDestroyWindow(dpy, panel);
+        panel = None;
+        XFlush(dpy);
+    }
+    void paintPanel() {
+        using namespace nigor_appearance;
+        if (!panel) return;
+        hits.clear();
+        const Pixmap buf = XCreatePixmap(dpy, panel, pw, ph, DefaultDepth(dpy, DefaultScreen(dpy)));
+        auto fill = [&](int x, int y, int w, int h, const char* c, int r = 0) { ember::rounded(dpy, buf, gc, x, y, w, h, r, ember::color(dpy, c)); };
+        auto txt = [&](int x, int top, const nigor_text::Font& f, const char* c, const std::string& v, int maxW = 1 << 20) {
+            XSetForeground(dpy, gc, ember::color(dpy, c));
+            nigor_text::draw(dpy, buf, gc, f, x, top + f.ascent, nigor_text::fit(dpy, f, v, maxW));
+        };
+        fill(0, 0, pw, ph, t->outline);
+        fill(1, 1, pw - 2, ph - 2, t->surface);
+        const int x0 = s4, cw = pw - 2 * s4;
+        int y = s4;
+        // Controlos rápidos
+        const int tw = (cw - 2 * s2) / 3, th = small.height() + bold.height() + 2 * s3;
+        auto tile = [&](int i, const std::string& name, const std::string& state, bool on, const std::string& id) {
+            const int x = x0 + i * (tw + s2);
+            fill(x, y, tw, th, on ? t->accentFill : t->raised, r1);
+            txt(x + s3, y + s3, bold, t->text, name, tw - 2 * s3);
+            txt(x + s3, y + s3 + bold.height(), small, on ? t->text : t->textDim, state, tw - 2 * s3);
+            hits.push_back({x, y, tw, th, id});
+        };
+        tile(0, "Wi-Fi", wifi < 0 ? "indisponível" : wifi ? "ligado" : "desligado", wifi == 1, "wifi");
+        tile(1, "Não incomodar", dnd ? "ligado" : "desligado", dnd, "dnd");
+        tile(2, "Definições", "abrir", false, "settings");
+        y += th + s4;
+        auto slider = [&](const std::string& name, int value, const std::string& id) {
+            txt(x0, y, font, t->text, name);
+            const std::string v = value < 0 ? "—" : std::to_string(value) + "%";
+            txt(x0 + cw - nigor_text::width(dpy, font, v), y, font, t->textDim, v);
+            y += font.height() + s2;
+            fill(x0, y, cw, 6, t->sunken, 3);
+            if (value > 0) fill(x0, y, std::max(6, cw * std::min(value, 100) / 100), 6, t->accent, 3);
+            hits.push_back({x0, y - 9, cw, 24, id});
+            y += 6 + s4;
+        };
+        if (volume >= 0) slider("Volume", volume, "vol");
+        if (bright >= 0) slider("Brilho", bright, "bri");
+        // Calendário (fixo no fundo)
+        const int cell = cw / 7, rowH = font.height() + s2;
+        const int calH = bold.height() + s3 + small.height() + s2 + 6 * rowH;
+        const int calTop = ph - s4 - calH;
+        // Notificações
+        fill(x0, y, cw, 1, t->outline);
+        y += s3;
+        txt(x0, y, bold, t->text, "Notificações");
+        if (!hist.empty()) {
+            const std::string c = "Limpar";
+            const int w = nigor_text::width(dpy, small, c);
+            txt(x0 + cw - w, y + 2, small, t->accent, c);
+            hits.push_back({x0 + cw - w - s2, y - s1, w + 2 * s2, bold.height() + s2, "clear"});
+        }
+        y += bold.height() + s2;
+        const time_t now = time(nullptr);
+        if (hist.empty()) txt(x0, y, font, t->textDim, dnd ? "Sem notificações · não incomodar ligado" : "Sem notificações");
+        for (const auto& h : hist) {
+            const int cardH = s2 + small.height() + bold.height() + font.height() + s2;
+            if (y + cardH > calTop - s3) break;
+            fill(x0, y, cw, cardH, t->raised, r1);
+            if (h.urgency >= 2) fill(x0, y + s1, 3, cardH - 2 * s1, t->error);
+            const std::string when = whenText(h.when, now);
+            txt(x0 + s3, y + s2, small, t->textDim, h.app.empty() ? "Aviso" : h.app, cw - 2 * s3 - 60);
+            txt(x0 + cw - s3 - nigor_text::width(dpy, small, when), y + s2, small, t->textDim, when);
+            txt(x0 + s3, y + s2 + small.height(), bold, t->text, plain(h.summary), cw - 2 * s3);
+            txt(x0 + s3, y + s2 + small.height() + bold.height(), font, t->textDim, plain(h.body), cw - 2 * s3);
+            y += cardH + s2;
+        }
+        // Calendário
+        y = calTop;
+        fill(x0, y - s3, cw, 1, t->outline);
+        const std::string title = std::string(kMonths[calMonth]) + " de " + std::to_string(calYear);
+        txt(x0, y, bold, t->text, title);
+        const int bw = 28;
+        txt(x0 + cw - 2 * bw + 8, y, bold, t->textDim, "‹");
+        txt(x0 + cw - bw + 8, y, bold, t->textDim, "›");
+        hits.push_back({x0 + cw - 2 * bw, y - s1, bw, bold.height() + s2, "prev"});
+        hits.push_back({x0 + cw - bw, y - s1, bw, bold.height() + s2, "next"});
+        y += bold.height() + s3;
+        static const char* wd[] = {"S", "T", "Q", "Q", "S", "S", "D"};
+        for (int i = 0; i < 7; ++i)
+            txt(x0 + i * cell + (cell - nigor_text::width(dpy, small, wd[i])) / 2, y, small, t->textDim, wd[i]);
+        y += small.height() + s2;
+        std::tm lt{};
+        localtime_r(&now, &lt);
+        const int first = firstColumn(calYear, calMonth), days = daysInMonth(calYear, calMonth);
+        for (int d = 1; d <= days; ++d) {
+            const int slot = first + d - 1, cx = x0 + (slot % 7) * cell, cy = y + (slot / 7) * rowH;
+            const bool today = d == lt.tm_mday && calMonth == lt.tm_mon && calYear == lt.tm_year + 1900;
+            if (today) fill(cx + (cell - rowH) / 2, cy - s1 / 2, rowH, rowH, t->accentFill, rowH / 2);
+            const std::string n = std::to_string(d);
+            txt(cx + (cell - nigor_text::width(dpy, font, n)) / 2, cy + (rowH - font.height()) / 2, font,
+                today ? t->text : (slot % 7 >= 5 ? t->textDim : t->text), n);
+        }
+        XCopyArea(dpy, buf, panel, gc, 0, 0, pw, ph, 0, 0);
+        XFreePixmap(dpy, buf);
+        XFlush(dpy);
+    }
+    void panelClick(int x, int y, int rootX, int rootY) {
+        (void)rootX; (void)rootY;
+        if (x < 0 || y < 0 || x >= pw || y >= ph) { closePanel(); return; }
+        for (const auto& h : hits) {
+            if (x < h.x || x >= h.x + h.w || y < h.y || y >= h.y + h.h) continue;
+            const int pct = std::clamp((x - h.x) * 100 / std::max(1, h.w), 0, 100);
+            if (h.id == "wifi" && wifi >= 0) { spawn({"nmcli", "radio", "wifi", wifi ? "off" : "on"}); wifi = !wifi; }
+            else if (h.id == "dnd") dnd = !dnd;
+            else if (h.id == "settings") { closePanel(); spawn({"/nigor/bin/nigor-settings"}); return; }
+            else if (h.id == "vol") { volume = pct; spawn({"pactl", "set-sink-volume", "@DEFAULT_SINK@", std::to_string(pct) + "%"}); }
+            else if (h.id == "bri") {
+                bright = std::max(5, pct);
+                char v[16];
+                std::snprintf(v, sizeof v, "%.2f", bright / 100.0);
+                spawn({"/nigor/bin/nigor-brightness", "set", v});
+            }
+            else if (h.id == "clear") hist.clear();
+            else if (h.id == "prev") { if (--calMonth < 0) { calMonth = 11; --calYear; } }
+            else if (h.id == "next") { if (++calMonth > 11) { calMonth = 0; ++calYear; } }
+            paintPanel();
+            return;
+        }
     }
 
     void click(Window w, int x, int y) {
@@ -393,6 +643,14 @@ int selftest() {
     check(duplicateOf(list, dup, now) == nullptr, "conteúdo diferente é novo");
     Note a; a.actions = {"default", "Abrir"};
     check(hasDefault(a) && !hasDefault(Note{}), "ação default");
+    std::deque<Hist> h;
+    for (int i = 0; i < 60; ++i) remember(h, {"a", std::to_string(i), "", 0, 1});
+    check(h.size() == kHistMax && h.front().summary == "59", "histórico: mais recente primeiro, máx. 50");
+    check(popupAllowed(false, 1) && !popupAllowed(true, 1) && popupAllowed(true, 2), "não incomodar deixa passar críticos");
+    check(daysInMonth(2026, 1) == 28 && daysInMonth(2024, 1) == 29 && daysInMonth(2000, 1) == 29 && daysInMonth(1900, 1) == 28,
+          "calendário: fevereiro e bissextos");
+    check(firstColumn(2026, 10) == 6 && firstColumn(2026, 11) == 1, "calendário: nov/2026 começa ao domingo, dez à terça");
+    check(parseVolume("Volume: front-left: 1 /  40% / x, front-right: 1 /  45% / x") == 45, "volume do painel");
     std::printf("SUMMARY %d PASS %d FAIL\n", total - fail, fail);
     return fail != 0;
 }
@@ -401,6 +659,17 @@ int selftest() {
 
 int main(int argc, char** argv) {
     if (argc > 1 && !std::strcmp(argv[1], "--selftest")) return selftest();
+    if (argc > 1 && !std::strcmp(argv[1], "--painel")) {
+        Display* d = XOpenDisplay(nullptr);
+        if (!d) return 1;
+        const Window owner = XGetSelectionOwner(d, XInternAtom(d, "_NIGOR_NOTIFY", False));
+        if (owner == None) { std::fprintf(stderr, "nigor-notify: o servidor não está a correr\n"); return 1; }
+        static const char cmd[] = "painel";
+        XChangeProperty(d, owner, XInternAtom(d, "_NIGOR_NOTIFY_CMD", False), XA_STRING, 8, PropModeReplace,
+                        reinterpret_cast<const unsigned char*>(cmd), sizeof cmd - 1);
+        XCloseDisplay(d);
+        return 0;
+    }
 
     Server s;
     gServer = &s;
@@ -423,18 +692,31 @@ int main(int argc, char** argv) {
     if (!s.font || !s.bold || !s.small) return 1;
     s.gc = XCreateGC(s.dpy, DefaultRootWindow(s.dpy), 0, nullptr);
     nigor_appearance::subscribe(s.dpy);
+    s.ctl = XCreateSimpleWindow(s.dpy, DefaultRootWindow(s.dpy), -1, -1, 1, 1, 0, 0, 0);
+    XSelectInput(s.dpy, s.ctl, PropertyChangeMask);
+    s.aCmd = XInternAtom(s.dpy, "_NIGOR_NOTIFY_CMD", False);
+    XSetSelectionOwner(s.dpy, XInternAtom(s.dpy, "_NIGOR_NOTIFY", False), s.ctl, CurrentTime);
 
     for (;;) {
         while (sd_bus_process(s.bus, nullptr) > 0) {}
         while (XPending(s.dpy)) {
             XEvent e;
             XNextEvent(s.dpy, &e);
-            if (e.type == Expose && e.xexpose.count == 0)
+            if (e.type == Expose && e.xexpose.count == 0) {
+                if (e.xexpose.window == s.panel) s.paintPanel();
                 for (const auto& n : s.notes) if (n.win == e.xexpose.window) s.paint(n);
-            if (e.type == ButtonPress) s.click(e.xbutton.window, e.xbutton.x, e.xbutton.y);
+            }
+            if (e.type == PropertyNotify && e.xproperty.window == s.ctl && e.xproperty.atom == s.aCmd &&
+                e.xproperty.state == PropertyNewValue) s.togglePanel();
+            if (e.type == KeyPress && s.panel && XLookupKeysym(&e.xkey, 0) == XK_Escape) s.closePanel();
+            if (e.type == ButtonPress && s.panel) s.panelClick(e.xbutton.x_root - [&] { XWindowAttributes a{}; XGetWindowAttributes(s.dpy, s.panel, &a); return a.x; }(),
+                                                            e.xbutton.y_root - [&] { XWindowAttributes a{}; XGetWindowAttributes(s.dpy, s.panel, &a); return a.y; }(),
+                                                            e.xbutton.x_root, e.xbutton.y_root);
+            else if (e.type == ButtonPress) s.click(e.xbutton.window, e.xbutton.x, e.xbutton.y);
             if (nigor_appearance::changed(s.dpy, e)) {  // tema mudou
                 s.t = &nigor_appearance::tokens(nigor_appearance::light());
                 for (const auto& n : s.notes) s.paint(n);
+                s.paintPanel();
             }
         }
         s.expire();
