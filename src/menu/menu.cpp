@@ -439,6 +439,7 @@ std::vector<int> results;        // índices em apps (pesquisa)
 int sel = 0;                     // posição na lista navegável (ver targets())
 int scroll = 0;                  // primeira linha visível da lista
 int confirmKind = 0;             // 1 reiniciar, 2 desligar (ecrã de confirmação)
+bool powerMenu = false;          // lista de energia (Bloquear, Suspender, Reiniciar, Desligar)
 int mw = 460, mh = 600;
 nigor_text::Font fBody, fSmall, fTitle;
 struct Pal { unsigned long bg, surface, raised, sunken, outline, text, dim, accentFill, accent, error, sheen; } c{};
@@ -530,25 +531,38 @@ void draw() {
         nigor_text::draw(dpy, buf, gc, fBody, pad + (av - nigor_text::width(dpy, fBody, initial)) / 2,
                          ay + (av - fBody.height()) / 2 + fBody.ascent, initial);
         text(buf, pad + av + s2, footY + (footH - fBody.height()) / 2, user, c.text, fBody, inner / 2);
-        // Reiniciar e Desligar: o glifo de energia e a palavra
-        int bx = mw - pad;
-        for (int kind : {2, 1}) {
-            const char* label = kind == 2 ? "Desligar" : "Reiniciar";
+        // Energia: um só botão, como no Windows; abre a lista de opções.
+        {
+            const char* label = "Energia";
             const int bw = 16 + s2 + nigor_text::width(dpy, fSmall, label) + 2 * s3, bh = fBody.height() + s2;
-            bx -= bw;
-            const int by = footY + (footH - bh) / 2;
-            const int t = -kind;
-
-
-            ember::rounded(dpy, buf, gc, bx, by, bw, bh, r1, c.raised);
-            ember::icon(dpy, buf, gc, 7, bx + s3, by + (bh - 16) / 2, kind == 2 ? c.error : c.dim);
+            const int bx = mw - pad - bw, by = footY + (footH - bh) / 2;
+            ember::rounded(dpy, buf, gc, bx, by, bw, bh, r1, powerMenu ? c.accentFill : c.raised);
+            ember::icon(dpy, buf, gc, 7, bx + s3, by + (bh - 16) / 2, c.error);
             text(buf, bx + s3 + 16 + s2, by + (bh - fSmall.height()) / 2, label, c.text, fSmall, bw);
-            hits.push_back({bx, by, bw, bh, t});
-            bx -= s2;
+            hits.push_back({bx, by, bw, bh, -5});
         }
     }
 
-    if (confirmKind) {   // confirmação de energia, no lugar do conteúdo
+    if (powerMenu && !confirmKind) {   // lista de energia, no lugar do conteúdo
+        int y = 3 + pad;
+        text(buf, pad, y, "Energia", c.text, fTitle, inner);
+        y += fTitle.height() + s4;
+        static const struct { const char* label; const char* detail; int target; } opts[] = {
+            {"Bloquear", "Super+L · pede a palavra-passe para voltar", -3},
+            {"Suspender", "bloqueia e poupa energia; volta onde estava", -4},
+            {"Reiniciar", "fecha tudo e arranca de novo", -1},
+            {"Desligar", "fecha tudo e desliga o computador", -2},
+        };
+        const int rowH = fBody.height() + fSmall.height() + 2 * s3;
+        for (const auto& o : opts) {
+            ember::rounded(dpy, buf, gc, pad, y, inner, rowH, r1, c.raised);
+            text(buf, pad + s4, y + s3, o.label, o.target == -2 ? c.error : c.text, fBody, inner - 2 * s4);
+            text(buf, pad + s4, y + s3 + fBody.height(), o.detail, c.dim, fSmall, inner - 2 * s4);
+            hits.push_back({pad, y, inner, rowH, o.target});
+            y += rowH + s2;
+        }
+        text(buf, pad, y + s2, "Esc volta atrás", c.dim, fSmall, inner);
+    } else if (confirmKind) {   // confirmação de energia, no lugar do conteúdo
         const char* q = confirmKind == 1 ? "Reiniciar o NigorOS?" : "Desligar o NigorOS?";
         const int cy = (footY - (fTitle.height() + s4 + fBody.height() + 2 * s3)) / 2;
         text(buf, pad, cy, q, c.text, fTitle, inner);
@@ -662,6 +676,15 @@ void launch(const App& a) {
     if (fork() == 0) {
         setsid();
         execl("/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    _exit(0);
+}
+void lockScreen(bool thenSuspend) {
+    if (probe) std::exit(0);
+    if (fork() == 0) {
+        setsid();
+        execl("/nigor/bin/nigor-lock", "nigor-lock", thenSuspend ? "--suspender" : (char*)nullptr, (char*)nullptr);
         _exit(127);
     }
     _exit(0);
@@ -888,6 +911,11 @@ int main(int argc, char** argv) {
                 draw();
                 continue;
             }
+            if (powerMenu) {
+                if (ks == XK_Escape) powerMenu = false;
+                draw();
+                continue;
+            }
             if (ks == XK_Escape) {
                 if (query.empty()) return 0;
                 setQuery("");
@@ -929,6 +957,9 @@ int main(int argc, char** argv) {
             if (!h) continue;
             if (h->target >= 0 && !confirmKind) activateTarget(h->target);
             else if (h->target == -1 || h->target == -2) confirmKind = -h->target;
+            else if (h->target == -5) powerMenu = !powerMenu;
+            else if (h->target == -3) lockScreen(false);
+            else if (h->target == -4) lockScreen(true);
             else if (h->target == -10) power(confirmKind);
             else if (h->target == -11) confirmKind = 0;
             draw();

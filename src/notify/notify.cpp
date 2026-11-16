@@ -330,14 +330,17 @@ struct Server {
         XFreePixmap(dpy, buf);
     }
 
+    // Ecrã bloqueado (nigor-lock): nada aparece por cima, nem os críticos.
+    bool locked() { return XGetSelectionOwner(dpy, XInternAtom(dpy, "_NIGOR_LOCK", False)) != None; }
     uint32_t add(Note n) {
         const auto now = Clock::now();
+        const bool quiet = !popupAllowed(dnd, n.urgency) || locked();
         if (n.id) {  // replaces_id
             auto it = std::find_if(notes.begin(), notes.end(), [&](const Note& o) { return o.id == n.id; });
             if (it != notes.end()) { n.win = it->win; notes.erase(it); }
             else n.id = 0;
         }
-        if (!n.id || !popupAllowed(dnd, n.urgency)) {
+        if (!n.id || quiet) {
             if (const Note* d = duplicateOf(notes, n, now)) {
                 const uint32_t id = d->id;
                 for (auto& o : notes) if (o.id == id) o.until = deadline(o, now);
@@ -348,7 +351,7 @@ struct Server {
         }
         remember(hist, {n.app, n.summary, n.body, time(nullptr), n.urgency});
         if (panel) paintPanel();
-        if (!popupAllowed(dnd, n.urgency)) { signalClosed(n.id, 1); return n.id; }
+        if (quiet) { signalClosed(n.id, 1); return n.id; }
         n.shown = now;
         n.until = deadline(n, now);
         measure(n);

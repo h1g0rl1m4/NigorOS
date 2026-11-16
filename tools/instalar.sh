@@ -9,7 +9,7 @@ RAIZ=$(cd "$(dirname "$0")/.." && pwd)
 C=${1:?componente}
 case "$C" in
     bar) FONTE=src/bar ;;
-    wm|settings|switcher|desktop|login|network|security|toast|wobbly|tray|display|menu|osd|notify) FONTE=src/$C ;;
+    wm|settings|switcher|desktop|login|network|security|toast|wobbly|tray|display|menu|osd|notify|lock) FONTE=src/$C ;;
     security-center) FONTE=src/security ;;
     *) echo "componente desconhecido: $C" >&2; exit 2 ;;
 esac

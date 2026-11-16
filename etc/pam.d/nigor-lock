@@ -1,0 +1,4 @@
+#%PAM-1.0
+# Ecrã de bloqueio do NigorOS (nigor-lock): só verifica a palavra-passe do próprio utilizador.
+auth      include   system-auth
+account   include   system-auth
