@@ -13,16 +13,16 @@ SHA-256 `8a72c418448a9f2c0cb16da8ea26583ef7c76cd2b315696e2e1c40b1203e025d` (veri
 ## Testes
 | # | Teste | Resultado |
 |---|---|---|
-| 1 | Abre sem pedir conta | **FALHOU** — abre no login (causa: `/opt` 775, ver erro 1) |
-| 2 | Login como opção | por testar (depende do 1) |
+| 1 | Abre sem pedir conta | **APROVADO** depois de `chmod 755 /opt` (antes falhava, ver erro 1) |
+| 2 | Login como opção | **APROVADO** — botão «Iniciar sessão» e cartão «Sessão» visíveis no painel local |
 | 3 | Lembrar-me / logout | por testar (precisa do utilizador) |
-| 4 | Barra e Security Center ligados à edição Nigor | instalado (`cybersafe-nigor-update`, adaptador novo); verificação visual por fazer |
+| 4 | Barra e Security Center ligados à edição Nigor | **APROVADO** — Centro mostra o mesmo que `cybersafe-nigor-status` (4 motores, «Proteção com limitações», alertas, «Atualizado (0.2.4-2)»); estado «indisponível» com serviço parado não repetido nesta ronda |
 | 5 | Quatro motores ativos | **APROVADO** (clamav, yara, hashDb, native = active) |
 | 6 | EICAR em tempo real | **APROVADO** — detetado e em quarentena em 23 s |
 | 7 | Desempenho 100–200 benignos | **PARCIAL** — ver abaixo |
 | 8 | Quarentena/restauro em USB | por testar (precisa de pen) |
-| 9 | Proteção com a interface fechada | por testar |
-| 10 | Notificações e polkit gráfico | por testar |
+| 9 | Proteção com a interface fechada | **APROVADO** — só com o serviço systemd, EICAR em quarentena em 12–24 s |
+| 10 | Notificações e polkit gráfico | notificação **APROVADA** («Ameaça detetada», até 60 s depois: intervalo de consulta da barra); polkit por testar |
 | 11 | Atualizador no canal certo | **APROVADO** — `edition: nigor`, `ed25519-verified`, `up-to-date`, nada forçado |
 | 12 | Reinício de sessão | por testar |
 
@@ -38,7 +38,7 @@ SHA-256 `8a72c418448a9f2c0cb16da8ea26583ef7c76cd2b315696e2e1c40b1203e025d` (veri
 1. **Entrada sem conta falha se `/opt` for 775.** `readManagedMarker()` exige todos os diretórios até `/`
    sem escrita de grupo. No Nigor `/opt`, `/usr`, `/usr/bin`, `/usr/share` estão 775 root:root. A verificação é
    correta; falta um diagnóstico (`cybersafe-linux-diagnose` não avisa) — a app cai em login sem explicar.
-   Do lado Nigor: corrigir com `chmod 755 /opt` (pendente de autorização).
+   Do lado Nigor: corrigido com `chmod 755 /opt` (autorizado). `/usr`, `/usr/bin` e `/usr/share` continuam 775.
 2. **Fila do tempo real satura com 100 ficheiros.** Limite 64; evento `queue-overflow-outcome` com
    `coverageState: unrecovered` («sem cobertura confirmada», 37 análises por concluir) numa cópia de 100 ficheiros
    de texto (3,5 MB). Os contadores `rejectedAttempts` são cumulativos entre episódios.
@@ -47,3 +47,7 @@ SHA-256 `8a72c418448a9f2c0cb16da8ea26583ef7c76cd2b315696e2e1c40b1203e025d` (veri
 4. `alerts[].id` e `scanId` vêm `null`; `latestScan` não reflete deteções do tempo real.
 5. `clamscan` continua a usar ~1 GB e um núcleo depois de a fila esvaziar.
 6. Unidade descrita como «Linux Lite»; binário e ícone continuam `cybersafe-assistant-linux-lite`.
+7. **A app ignora SIGTERM** (fica viva sem janela) e o motor do serviço tem o mesmo nome de processo
+   (`cybersafe-assis`) que a janela: um `pkill` pelo nome derruba o serviço, que sai com código 0 e não é
+   reiniciado pelo systemd (`Restart=on-failure`).
+8. O painel da app mostra «Cobertura do tempo real não confirmada» depois da saturação (coerente com o erro 2).
