@@ -415,12 +415,12 @@ struct Server {
         auto tile = [&](int i, const std::string& name, const std::string& state, bool on, const std::string& id) {
             const int x = x0 + i * (tw + s2);
             fill(x, y, tw, th, on ? t->accentFill : t->raised, r1);
-            txt(x + s3, y + s3, bold, t->text, name, tw - 2 * s3);
-            txt(x + s3, y + s3 + bold.height(), small, on ? t->text : t->textDim, state, tw - 2 * s3);
+            txt(x + s2, y + s3, font, t->text, name, tw - 2 * s2);
+            txt(x + s2, y + s3 + bold.height(), small, on ? t->text : t->textDim, state, tw - 2 * s2);
             hits.push_back({x, y, tw, th, id});
         };
         tile(0, "Wi-Fi", wifi < 0 ? "indisponível" : wifi ? "ligado" : "desligado", wifi == 1, "wifi");
-        tile(1, "Não incomodar", dnd ? "ligado" : "desligado", dnd, "dnd");
+        tile(1, "Silenciar", dnd ? "ligado" : "desligado", dnd, "dnd");
         tile(2, "Definições", "abrir", false, "settings");
         y += th + s4;
         auto slider = [&](const std::string& name, int value, const std::string& id) {
@@ -451,7 +451,7 @@ struct Server {
         }
         y += bold.height() + s2;
         const time_t now = time(nullptr);
-        if (hist.empty()) txt(x0, y, font, t->textDim, dnd ? "Sem notificações · não incomodar ligado" : "Sem notificações");
+        if (hist.empty()) txt(x0, y, font, t->textDim, dnd ? "Sem notificações · avisos silenciados" : "Sem notificações");
         for (const auto& h : hist) {
             const int cardH = s2 + small.height() + bold.height() + font.height() + s2;
             if (y + cardH > calTop - s3) break;
