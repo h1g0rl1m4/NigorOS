@@ -26,6 +26,10 @@
 #include <ctime>
 #include <unistd.h>
 #include <limits.h>
+#include <algorithm>
+#include <fstream>
+#include <pwd.h>
+#include <sstream>
 
 namespace {
 
@@ -157,6 +161,7 @@ bool saveUser() {
                          "# Gerado por nigor-settings.\n") >= 0;
     std::string curSec;
     for (auto& c : conf) {
+        if (c.sec == "mime") continue;   // «abrir com» vive no xdg-mime, não aqui
         if (c.sec != curSec) {
             curSec = c.sec;
             ok = ok && fprintf(f, "\n[%s]\n", c.sec.c_str()) >= 0;
@@ -172,6 +177,36 @@ bool saveUser() {
     errno = saved;
     perror("nigor-settings: falha ao salvar configuracao");
     return false;
+}
+
+// ---- leitura do sistema (comandos fixos, sem dados de fora) ----
+std::string runOut(const char* cmd) {
+    std::string out;
+    if (FILE* f = popen(cmd, "r")) {
+        char b[512];
+        while (fgets(b, sizeof b, f)) out += b;
+        pclose(f);
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) out.pop_back();
+    return out;
+}
+// «Abrir com»: programas que declaram um tipo (mimeinfo.cache do sistema e do utilizador).
+std::vector<std::string> handlersFor(const std::string& mime) {
+    std::vector<std::string> out;
+    const char* home = getenv("HOME");
+    for (const std::string& path : {std::string("/usr/share/applications/mimeinfo.cache"),
+                                     std::string(home ? home : "") + "/.local/share/applications/mimeinfo.cache"}) {
+        std::ifstream f(path);
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.compare(0, mime.size() + 1, mime + "=")) continue;
+            std::stringstream ss(line.substr(mime.size() + 1));
+            std::string d;
+            while (std::getline(ss, d, ';'))
+                if (!d.empty() && std::find(out.begin(), out.end(), d) == out.end()) out.push_back(d);
+        }
+    }
+    return out;
 }
 
 // ---- páginas/linhas ----
@@ -195,6 +230,74 @@ void buildPages() {
                           "", {}, 0, 0, 1, COLOR});
         p.rows.push_back({"Tamanho da letra", "em píxeis", "appearance",
                           "font_size", "", {}, 10, 16, 2, STEPPER});
+        pages.push_back(p);
+    }
+    // ---- Som, Rede, Bluetooth, Contas, Aplicações, Atualizações, Abrir com ----
+    // INFO: texto lido agora («_info»); ACTION «run»: botão (key) que corre um comando fixo (unit).
+    auto info = [](Page& p, const std::string& label, const std::string& value) {
+        p.rows.push_back({label, value.empty() ? "—" : value, "_info", label, "", {}, 0, 0, 1, INFO});
+    };
+    auto action = [](Page& p, const std::string& label, const std::string& hint, const std::string& button, const std::string& cmd) {
+        p.rows.push_back({label, hint, "run", button, cmd, {}, 0, 0, 1, ACTION});
+    };
+    {
+        Page p{"Som", "Saída, entrada e volume", {}};
+        info(p, "Saída", runOut("pactl list sinks 2>/dev/null | sed -n 's/^\\s*Description: //p' | head -1"));
+        info(p, "Volume", runOut("pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null | grep -o '[0-9]*%' | head -1"));
+        info(p, "Microfone", runOut("pactl list sources 2>/dev/null | sed -n 's/^\\s*Description: //p' | grep -v -i monitor | head -1"));
+        action(p, "Misturador", "volume por aplicação e escolha da saída", "Abrir", "/nigor/bin/nigor-mixer");
+        pages.push_back(p);
+    }
+    {
+        Page p{"Rede e Wi-Fi", "Ligações e redes sem fios", {}};
+        info(p, "Ligado a", runOut("nmcli -t -f NAME connection show --active 2>/dev/null | grep -v '^lo$' | head -1"));
+        info(p, "Wi-Fi", runOut("nmcli radio wifi 2>/dev/null") == "enabled" ? "ligado" : "desligado");
+        action(p, "Redes disponíveis", "escolher rede e palavra-passe", "Abrir", "/nigor/bin/nigor-network");
+        pages.push_back(p);
+    }
+    {
+        Page p{"Bluetooth", "Auscultadores, comandos e outros", {}};
+        const std::string on = runOut("bluetoothctl show 2>/dev/null | grep -o 'Powered: yes'");
+        info(p, "Estado", on.empty() ? "desligado ou sem adaptador" : "ligado");
+        action(p, "Dispositivos", "emparelhar e ligar", "Abrir", "blueman-manager");
+        pages.push_back(p);
+    }
+    {
+        Page p{"Contas", "O seu utilizador", {}};
+        const passwd* pw = getpwuid(getuid());
+        std::string name = pw && pw->pw_gecos && *pw->pw_gecos ? pw->pw_gecos : "";
+        name = name.substr(0, name.find(','));
+        info(p, "Nome", name);
+        info(p, "Utilizador", pw ? pw->pw_name : "");
+        info(p, "Administrador", runOut("id -nG").find("wheel") != std::string::npos ? "sim (pode usar o sudo)" : "não");
+        action(p, "Palavra-passe", "muda a palavra-passe desta conta", "Mudar", "xterm -T 'Mudar palavra-passe' -e passwd");
+        action(p, "Nome a mostrar", "o nome no menu Iniciar", "Mudar", "xterm -T 'Mudar nome' -e chfn -f");
+        pages.push_back(p);
+    }
+    {
+        Page p{"Aplicações", "Instalar, remover e abrir com", {}};
+        info(p, "Instaladas por si", runOut("pacman -Qqe 2>/dev/null | wc -l") + " pacotes · " +
+                                     runOut("flatpak list --app 2>/dev/null | wc -l") + " flatpak");
+        action(p, "Gerir aplicações", "procurar, instalar e remover", "Abrir", "xterm -T 'Aplicações' -e /nigor/bin/nigor-apps");
+        static const std::pair<const char*, const char*> kinds[] = {
+            {"Navegador", "x-scheme-handler/https"}, {"Pastas", "inode/directory"}, {"Imagens", "image/png"},
+            {"PDF", "application/pdf"}, {"Texto", "text/plain"}, {"Vídeo", "video/mp4"}, {"Música", "audio/mpeg"}};
+        for (const auto& [label, mime] : kinds) {
+            auto opts = handlersFor(mime);
+            if (opts.empty()) continue;
+            const std::string cur = runOut((std::string("xdg-mime query default ") + mime + " 2>/dev/null").c_str());
+            if (!cur.empty() && std::find(opts.begin(), opts.end(), cur) == opts.end()) opts.insert(opts.begin(), cur);
+            conf.push_back({"mime", mime, cur.empty() ? opts[0] : cur});
+            p.rows.push_back({std::string("Abrir ") + label, "programa por omissão", "mime", mime, "", opts, 0, 0, 1, CHOICE});
+        }
+        pages.push_back(p);
+    }
+    {
+        Page p{"Atualizações", "Sistema e aplicações", {}};
+        const std::string n = runOut("checkupdates 2>/dev/null | wc -l");
+        info(p, "Disponíveis", n == "0" ? "o sistema está atualizado" : n + " pacotes");
+        info(p, "Última atualização", runOut("grep 'starting full system upgrade' /var/log/pacman.log 2>/dev/null | tail -1 | cut -c2-17 | tr T ' '"));
+        action(p, "Atualizar agora", "pede a palavra-passe de administrador", "Atualizar", "xterm -T 'Atualizar o NigorOS' -e /nigor/bin/nigor-apps-atualizar");
         pages.push_back(p);
     }
     {
@@ -280,6 +383,17 @@ void buildPages() {
     }
 }
 
+// Botões «run»: comandos fixos escritos neste ficheiro (nunca vindos de fora); duplo fork.
+void runDetached(const std::string& cmd) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        if (fork() == 0) { execl("/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr); _exit(127); }
+        _exit(0);
+    }
+    if (pid > 0) waitpid(pid, nullptr, 0);
+}
+
 // O Centro de Segurança fica independente das Definições: duplo fork, sem shell.
 void openSecurityCenter() {
     const pid_t pid = fork();
@@ -305,7 +419,7 @@ unsigned long cBg, cSurface, cStrong, cBorder, cText, cMuted, cAccent;
 unsigned long cRibbonHi, cError, cKnob;
 nigor_text::Font font, titleFont;
 int W = 820;
-int H = 520, scrollRows = 0;
+int H = 640, scrollRows = 0;
 constexpr int NAVW = 190, ROWH = 40;
 int curPage = 0;
 int colorPopupRow = -1;
@@ -332,6 +446,7 @@ std::string valueLabel(const Row& r) {
     std::string v = get(r.sec, r.key);
     if (r.type == TOGGLE) return v == "true" ? "ON" : "OFF";
     if (r.type == STEPPER) return v + " " + r.unit;
+    if (r.sec == "mime" && v.size() > 8 && v.compare(v.size() - 8, 8, ".desktop") == 0) return v.substr(0, v.size() - 8);
     return v;
 }
 
@@ -389,7 +504,7 @@ void drawAll() {
         XSetForeground(dpy,gc,cBorder);
         XDrawLine(dpy,buf,gc,NAVW+24,y+44,W-24,y+44);
         drawStr(buf, NAVW + 24, y + 17, r.label, cText);
-        if (!r.hint.empty()) drawStr(buf, NAVW + 24, y + 33, r.hint, cMuted);
+        if (!r.hint.empty()) drawStr(buf, NAVW + 24, y + 33, nigor_text::fit(dpy, font, r.hint, W - NAVW - 48), cMuted);
         std::string val = valueLabel(r);
         int cx = W - 200;
         switch (r.type) {
@@ -424,10 +539,11 @@ void drawAll() {
             case ACTION:
                 ember::rounded(dpy,buf,gc,cx,y+6,150,28,nigor_appearance::r1,cBorder);
                 ember::rounded(dpy,buf,gc,cx+1,y+7,148,26,nigor_appearance::r1-1,cStrong);
-                drawStr(buf, cx + 12, y + 24, r.key == "center" ? "Abrir" : "Escolher imagem", cText);
+                drawStr(buf, cx + 12, y + 24, r.key == "center" ? "Abrir" : r.sec == "run" ? r.key : "Escolher imagem", cText);
                 break;
             case INFO:
-                drawStr(buf, cx, y + 23, get(r.sec, r.key, r.hint), cMuted);
+                // Leituras do sistema («_info»): o valor já aparece debaixo do título.
+                if (r.sec != "_info") drawStr(buf, cx, y + 23, get(r.sec, r.key, r.hint), cMuted);
                 break;
         }
         rowHits.push_back({curPage, (int)ri});
@@ -772,11 +888,16 @@ int main(int argc, char** argv) {
     parseInto(sysConfPath());
     parseInto(userConfPath());
     buildPages();
+    // --pagina NOME: abre nessa página (a pesquisa do menu usa isto).
+    for (int a = 1; a + 1 < argc; ++a)
+        if (!strcmp(argv[a], "--pagina"))
+            for (size_t k = 0; k < pages.size(); ++k)
+                if (!strcasecmp(pages[k].name.c_str(), argv[a + 1])) curPage = (int)k;
     dpy = XOpenDisplay(nullptr);
     if (!dpy) { fprintf(stderr, "nigor-settings: sem display\n"); return 1; }
     scr = DefaultScreen(dpy);
     const auto monitor=nigor_display::primary(dpy);
-    W=std::max(1,std::min(820,monitor.w-16)); H=std::max(1,std::min(520,monitor.h-80));
+    W=std::max(1,std::min(820,monitor.w-16)); H=std::max(1,std::min(640,monitor.h-80));
     font = nigor_text::open(dpy,13);
     titleFont = nigor_text::open(dpy,18,true);
     if (!font || !titleFont) { fprintf(stderr, "sem fonte\n"); return 1; }
@@ -843,6 +964,17 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case CHOICE: {
+                    if (r.sec == "mime") {   // «abrir com»: muda o programa por omissão já
+                        std::string& cur = ref(r.sec, r.key);
+                        size_t i = 0;
+                        while (i < r.options.size() && r.options[i] != cur) ++i;
+                        const std::string next = r.options[(i + 1) % r.options.size()];
+                        const pid_t pid = fork();
+                        if (pid == 0) { execlp("xdg-mime", "xdg-mime", "default", next.c_str(), r.key.c_str(), (char*)nullptr); _exit(127); }
+                        int st = 0;
+                        if (pid > 0 && waitpid(pid, &st, 0) > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) cur = next;
+                        break;
+                    }
                     std::string oldValue = get(r.sec, r.key);
                     std::string cur = ref(r.sec, r.key);
                     size_t i = 0;
@@ -858,6 +990,7 @@ int main(int argc, char** argv) {
                     break;
                 case ACTION: {
                     if (r.key == "center") { openSecurityCenter(); break; }
+                    if (r.sec == "run") { runDetached(r.unit); break; }
                     std::string oldValue = get(r.sec, r.key);
                     if (chooseWallpaper()) saveAndApply(r.sec, r.key, oldValue);
                     break;

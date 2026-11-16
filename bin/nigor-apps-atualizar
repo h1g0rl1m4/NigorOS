@@ -1,0 +1,5 @@
+#!/bin/sh
+# Atualiza o NigorOS (pacman e flatpak). Aberto pelas Definições › Atualizações.
+sudo pacman -Syu
+command -v flatpak >/dev/null && flatpak update
+printf "\nConcluído. Enter fecha esta janela."; read _

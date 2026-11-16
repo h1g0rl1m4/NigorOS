@@ -1,0 +1,26 @@
+#!/bin/bash
+# Gestor de aplicações do NigorOS (terminal): procurar, instalar e remover com o pacman e o
+# flatpak. Aberto pelas Definições › Aplicações. Pede a palavra-passe só ao instalar/remover.
+set -u
+titulo() { printf '\n\033[1;35m%s\033[0m\n' "$1"; }
+while :; do
+    titulo "Aplicações do NigorOS"
+    echo "  1) Procurar e instalar"
+    echo "  2) Remover uma aplicação"
+    echo "  3) Ver as aplicações que instalei"
+    echo "  4) Atualizar tudo"
+    echo "  0) Sair"
+    read -rp "Escolha: " op || exit 0
+    case "$op" in
+        1) read -rp "Nome a procurar: " q; [ -n "$q" ] || continue
+           pacman -Ss -- "$q" | head -40
+           command -v flatpak >/dev/null && flatpak search -- "$q" 2>/dev/null | head -10
+           read -rp "Pacote a instalar (vazio = nada): " p
+           [ -n "$p" ] && sudo pacman -S --needed -- "$p" ;;
+        2) read -rp "Pacote a remover: " p
+           [ -n "$p" ] && sudo pacman -Rns -- "$p" ;;
+        3) pacman -Qqe | column | less -R ;;
+        4) sudo pacman -Syu; command -v flatpak >/dev/null && flatpak update ;;
+        0|q|Q) exit 0 ;;
+    esac
+done
