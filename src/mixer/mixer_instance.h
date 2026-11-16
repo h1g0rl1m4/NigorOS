@@ -148,7 +148,7 @@ public:
         XMapRaised(d,window);
         XEvent e{};e.xclient.type=ClientMessage;e.xclient.window=window;
         e.xclient.message_type=XInternAtom(d,"_NET_ACTIVE_WINDOW",False);
-        e.xclient.format=32;e.xclient.data.l[0]=1;e.xclient.data.l[1]=CurrentTime;
+        e.xclient.format=32;e.xclient.data.l[0]=2;e.xclient.data.l[1]=CurrentTime;
         XSendEvent(d,DefaultRootWindow(d),False,SubstructureNotifyMask|SubstructureRedirectMask,&e);
         XFlush(d); // Let the WM apply its normal restore/focus policy.
     }

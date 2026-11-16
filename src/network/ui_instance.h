@@ -210,7 +210,7 @@ public:
         event.xclient.window = window;
         event.xclient.message_type = XInternAtom(d, "_NET_ACTIVE_WINDOW", False);
         event.xclient.format = 32;
-        event.xclient.data.l[0] = 1;
+        event.xclient.data.l[0] = 2;  // pedido do utilizador (como a barra)
         event.xclient.data.l[1] = CurrentTime;
         XSendEvent(d, DefaultRootWindow(d), False,
                    SubstructureNotifyMask | SubstructureRedirectMask, &event);

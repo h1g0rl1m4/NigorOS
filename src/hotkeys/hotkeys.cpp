@@ -221,7 +221,7 @@ void focusAltTabWindow(bool reverse) {
     ev.xclient.window = list[idx];
     ev.xclient.message_type = aActive;
     ev.xclient.format = 32;
-    ev.xclient.data.l[0] = 1;
+    ev.xclient.data.l[0] = 2;  // pedido do utilizador (como a barra)
     ev.xclient.data.l[1] = CurrentTime;
     XSendEvent(dpy, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &ev);
     XFlush(dpy);

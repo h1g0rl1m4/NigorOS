@@ -13,6 +13,7 @@
 // Diferença face ao original: reflow NATIVO em mudança de ecrã (o objetivo
 // do Flow/wm-sync passa a ser redundante). --selftest testa a geometria
 // pura sem X; nunca correr um 2.º WM numa sessão com WM ativo (SIGHUP sim).
+#include <cstdint>
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
@@ -121,6 +122,7 @@ struct Frame {
     Window grip = 0;  // anel invisível à volta do frame: redimensiona sem borda
     int x = 0, y = 0, w = 0, h = 0;      // geometria do FRAME
     bool maximized = false, minimized = false;
+    Time minimizedAt = 0;  // hora X da minimização (PropertyNotify do WM_STATE); 0 = desconhecida
     int rx = 0, ry = 0, rw = 0, rh = 0;  // geometria restaurável (client)
     unsigned long ignoreUnmaps = 0;
     int barShift = 0;  // px que a barra visível empurrou a janela; desfeito ao esconder
@@ -641,11 +643,13 @@ void minimizeWindow(Window c) {
     auto it = frames.find(c);
     if (it == frames.end()) return;
     it->second.minimized = true;
+    it->second.minimizedAt = 0;
+    // WM_STATE primeiro: o PropertyNotify (com a hora X) chega antes de a aplicação ver o unmap.
+    setWMState(c, 3 /*IconicState*/);
     syncGrip(it->second);
     XUnmapWindow(dpy, it->second.frame);
     XUnmapWindow(dpy, c);
     ++it->second.ignoreUnmaps;
-    setWMState(c, 3 /*IconicState*/);
     minimized.push_back(c);
     focusNextVisible(c);
     updateConfinement();
@@ -1210,6 +1214,14 @@ void moveToDesktop(Window c, int d) {
     XFlush(dpy);
 }
 
+// Prevenção de roubo de foco (EWMH): a barra, o Alt+Tab e os painéis (origem 2) repõem sempre.
+// A própria aplicação (origem 1, ou 0 antiga) só repõe se trouxer uma interação do utilizador
+// posterior à minimização: o Electron/Chromium pede ativação logo a seguir ao Super+D e voltava.
+bool activationRestores(const Frame& f, long source, Time when) {
+    if (source == 2) return true;
+    if (!when || !f.minimizedAt) return false;
+    return static_cast<int32_t>(static_cast<uint32_t>(when) - static_cast<uint32_t>(f.minimizedAt)) > 0;
+}
 void handleClientMessage(XClientMessageEvent& ev) {
     if (ev.message_type == aCurDesktop && ev.format == 32) { switchDesktop((int)ev.data.l[0]); return; }
     if (ev.message_type == aNumDesktops && ev.format == 32) { setDesktopCount((int)ev.data.l[0]); return; }
@@ -1230,8 +1242,9 @@ void handleClientMessage(XClientMessageEvent& ev) {
         Window c = ev.window;
         if (frames.count(c)) {
             if (frames[c].desktop != gDesktop) switchDesktop(frames[c].desktop);
-            if (frames[c].minimized) restoreWindow(c);
-            else setActiveWindow(c);
+            if (frames[c].minimized) {
+                if (activationRestores(frames[c], ev.data.l[0], (Time)ev.data.l[1])) restoreWindow(c);
+            } else setActiveWindow(c);
         }
     } else if (ev.message_type == aMoveResize && ev.format == 32) {
         // A barra de título da própria aplicação pede para mover/redimensionar.
@@ -1354,6 +1367,17 @@ static int selftest() {
         check(dragZone(1920, 400, m) == ZLeft && dragZone(3279, 400, m) == ZRight && dragZone(2500, 0, m) == ZMax &&
               dragZone(1920, 10, m) == ZTopLeft && dragZone(3279, 767, m) == ZBotRight && dragZone(2500, 400, m) == ZNone,
               "snap: bordas e cantos do 2.º ecrã");
+    }
+    {
+        Frame f; f.minimized = true; f.minimizedAt = 1000;
+        check(activationRestores(f, 2, 0), "ativar: barra/Alt+Tab repõe sempre");
+        check(!activationRestores(f, 1, 990) && !activationRestores(f, 1, 1000), "ativar: app sem interação nova não repõe");
+        check(!activationRestores(f, 1, 0) && !activationRestores(f, 0, 0), "ativar: app sem hora não repõe");
+        check(activationRestores(f, 1, 1500), "ativar: app com interação posterior repõe");
+        f.minimizedAt = 0xFFFFFF00u;
+        check(activationRestores(f, 1, 0x10), "ativar: hora X com volta do contador");
+        f.minimizedAt = 0;
+        check(!activationRestores(f, 1, 5000), "ativar: hora da minimização desconhecida não repõe");
     }
     printf("wm selftest: %d falhas\n", fails);
     return fails ? 1 : 0;
@@ -1692,6 +1716,11 @@ int main(int argc, char** argv) {
                 break;
             }
             case PropertyNotify:
+                if (ev.xproperty.atom == aState) {
+                    auto it = frames.find(ev.xproperty.window);
+                    if (it != frames.end() && it->second.minimized && !it->second.minimizedAt)
+                        it->second.minimizedAt = ev.xproperty.time;
+                }
                 if (frames.count(ev.xproperty.window) &&
                     (ev.xproperty.atom == aWmName || ev.xproperty.atom == XA_WM_NAME))
                     redrawFrameBorders(ev.xproperty.window);
