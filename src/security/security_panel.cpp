@@ -131,7 +131,7 @@ Summary summarize(const std::optional<cs::AsyncPoller::Snapshot>& snap) {
                 return {"Versão do CyberSafe incompatível", snap->error.message, Tone::Bad};
             default:
                 return {"Serviço CyberSafe sem resposta",
-                        "Abre a aplicação ou inicia o serviço do CyberSafe.", Tone::Bad};
+                        "Abra a aplicação CyberSafe ou ligue a proteção em segundo plano no Centro de Segurança (Definições).", Tone::Bad};
         }
     }
     return {sec::headline(*snap->value), sec::detail(*snap->value), sec::tone(*snap)};
@@ -587,6 +587,26 @@ int selftest() {
     const cs::Result<cs::Status> late{std::nullopt, {cs::ErrorKind::Timeout, "x"}};
     check(summarize(late).title == "O CyberSafe não respondeu a tempo", "timeout identificado");
     check(summarize(std::nullopt).tone == Tone::Neutral, "antes da primeira leitura");
+    check(sec::offline(offline) && !sec::offline(late), "desligado ≠ sem resposta a tempo");
+    {
+        cs::Status stopped; stopped.serviceRunning = false;
+        check(sec::offline({stopped, {}}) && sec::tone({stopped, {}}) == Tone::Bad, "serviço parado: desligado e nunca seguro");
+        cs::Status a1;
+        a1.alerts.push_back({"threat.detected", std::string("critical"), std::string("2026-11-16T12:00:00Z")});
+        sec::AlertTracker tr;
+        check(tr.fresh(a1).empty(), "avisos: o que já existia não é anunciado");
+        a1.alerts.push_back({"quarantine.failed", std::string("high"), std::string("2026-11-16T12:01:00Z")});
+        a1.alerts.push_back({"engine.health", std::string("low"), std::string("2026-11-16T12:01:01Z")});
+        const auto fresh = tr.fresh(a1);
+        check(fresh.size() == 2 && tr.fresh(a1).empty(), "avisos: novos uma só vez");
+        check(sec::notice(fresh[0]) && sec::notice(fresh[0])->critical && !sec::notice(fresh[1]),
+              "avisos: quarentena falhada é crítica, rotina não incomoda");
+        const auto u = sec::parseUnitState("enabled\n", 0, "active\n");
+        const auto d = sec::parseUnitState("disabled\n", 1, "inactive\n");
+        const auto n = sec::parseUnitState("not-found\n", 4, "inactive\n");
+        check(u.installed && u.enabledAtLogin && u.active && d.installed && !d.enabledAtLogin && !d.active &&
+              !n.installed && !sec::parseUnitState("", 1, "").known, "estado da unidade systemd");
+    }
 
     const auto alerts = cs::parseStatus(
         R"({"version":1,"alerts":[{"type":"threat.detected","severity":"high","timestamp":"2026-11-14T20:00:00Z"},)"

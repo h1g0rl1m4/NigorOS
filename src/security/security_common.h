@@ -13,9 +13,13 @@
 
 #include <cybersafe/nigor.hpp>
 
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <fcntl.h>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -209,6 +213,106 @@ inline void spawnDetached(const std::vector<std::string>& argv) {
         _exit(0);
     }
     if (pid > 0) waitpid(pid, nullptr, 0);
+}
+
+// ── Serviço desligado ≠ problema ──
+// Sem resposta porque o serviço não corre (app fechada, unidade parada): a barra
+// mostra um anel apagado em vez do ponto vermelho. Nunca é «protegido».
+inline bool offline(const cs::Result<cs::Status>& r) {
+    if (!r.ok()) return r.error.kind == cs::ErrorKind::Offline;
+    return r.value->serviceRunning == false;
+}
+
+// ── Avisos (servidor de notificações do NigorOS, via notify-send) ──
+struct Notice { std::string summary, body; bool critical = false; };
+inline std::optional<Notice> notice(const cs::Alert& a) {
+    const bool crit = a.severity == "critical" || a.severity == "high";
+    if (a.type == "threat.detected")
+        return Notice{"Ameaça detetada", "O CyberSafe encontrou uma ameaça. Abra o Centro de Segurança para ver o ficheiro e o que foi feito.", true};
+    if (a.type == "quarantine.failed")
+        return Notice{"Quarentena falhou", "Um ficheiro perigoso não pôde ser isolado e continua no sítio. Veja os detalhes no Centro de Segurança.", true};
+    if (a.type == "quarantine.added")
+        return Notice{"Ficheiro isolado", "Um ficheiro perigoso foi colocado em quarentena.", false};
+    if (a.type == "process.blocked")
+        return Notice{"Processo bloqueado", "O CyberSafe bloqueou um processo suspeito.", crit};
+    return std::nullopt;   // eventos de rotina não incomodam o utilizador
+}
+// Só alertas que apareceram DEPOIS da primeira leitura: o que já lá estava não volta a ser anunciado.
+class AlertTracker {
+  public:
+    std::vector<cs::Alert> fresh(const cs::Status& s) {
+        std::vector<cs::Alert> out;
+        for (const cs::Alert& a : s.alerts) {
+            const std::string key = a.type + "|" + a.timestamp.value_or("") + "|" + a.severity.value_or("");
+            if (seen_.insert(key).second && primed_) out.push_back(a);
+        }
+        primed_ = true;
+        return out;
+    }
+  private:
+    bool primed_ = false;
+    std::set<std::string> seen_;
+};
+// A janela da app CyberSafe (processo principal do Electron, sem argumentos) já
+// envia os seus avisos; com ela aberta o NigorOS não repete.
+inline bool appWindowOpen() {
+    static const std::string app = "/opt/cybersafe-assistant-linux-lite/cybersafe-assistant-linux-lite";
+    DIR* d = opendir("/proc");
+    if (!d) return false;
+    bool found = false;
+    while (dirent* e = readdir(d)) {
+        if (!std::isdigit(static_cast<unsigned char>(e->d_name[0]))) continue;
+        FILE* f = std::fopen(("/proc/" + std::string(e->d_name) + "/cmdline").c_str(), "r");
+        if (!f) continue;
+        char buf[256];
+        const size_t n = std::fread(buf, 1, sizeof buf, f);
+        std::fclose(f);
+        // cmdline = "caminho\0" e nada mais
+        if (n == app.size() + 1 && !std::memcmp(buf, app.c_str(), app.size() + 1)) { found = true; break; }
+    }
+    closedir(d);
+    return found;
+}
+// Lança o aviso; clicar abre o Centro de Segurança. Os textos vão como argumentos
+// posicionais do sh (nunca interpolados no comando).
+inline void notify(const Notice& n, const std::string& center) {
+    if (access("/usr/bin/notify-send", X_OK) != 0) return;
+    spawnDetached({"/bin/sh", "-c",
+                   "r=$(/usr/bin/notify-send -w -a CyberSafe -u \"$1\" -A default='Abrir o Centro de Segurança' \"$2\" \"$3\"); "
+                   "[ \"$r\" = default ] && exec \"$4\"",
+                   "nigor-security-notify", n.critical ? "critical" : "normal", n.summary, n.body, center});
+}
+
+// ── Serviço de utilizador cybersafe-linux.service ──
+// Só corre depois do login (unidade de utilizador): nada aqui protege antes disso.
+constexpr const char* kUnit = "cybersafe-linux.service";
+struct UnitState { bool known = false, installed = false, enabledAtLogin = false, active = false; };
+inline UnitState parseUnitState(const std::string& enabledOut, int enabledCode, const std::string& activeOut) {
+    UnitState u;
+    const auto first = [](const std::string& s) { return s.substr(0, s.find_first_of("\r\n")); };
+    const std::string en = first(enabledOut), ac = first(activeOut);
+    u.known = !en.empty();
+    u.installed = u.known && en != "not-found";
+    u.enabledAtLogin = enabledCode == 0 && (en == "enabled" || en == "enabled-runtime");
+    u.active = ac == "active" || ac == "activating" || ac == "reloading";
+    return u;
+}
+inline UnitState unitState() {
+    const auto en = cs::runProcess({"/usr/bin/systemctl", "--user", "is-enabled", kUnit}, std::chrono::seconds(5));
+    const auto ac = cs::runProcess({"/usr/bin/systemctl", "--user", "is-active", kUnit}, std::chrono::seconds(5));
+    if (en.spawnFailed || en.timedOut) return {};
+    return parseUnitState(en.out, en.exitCode, ac.out);
+}
+// Mudança pedida pelo utilizador num botão; devolve o texto do erro, vazio se correu bem.
+inline std::string setUnit(const std::vector<std::string>& verb) {
+    std::vector<std::string> argv{"/usr/bin/systemctl", "--user"};
+    argv.insert(argv.end(), verb.begin(), verb.end());
+    argv.push_back(kUnit);
+    const auto p = cs::runProcess(argv, std::chrono::seconds(20));
+    if (p.spawnFailed) return "systemctl não está disponível.";
+    if (p.timedOut) return "O systemd não respondeu a tempo.";
+    if (p.exitCode != 0) return p.err.empty() ? "O systemd recusou o pedido." : p.err.substr(0, p.err.find('\n'));
+    return {};
 }
 
 // O Centro de Segurança instalado; NIGOR_SECURITY_CENTER só para ensaios antes de instalar.

@@ -17,7 +17,7 @@ NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
 # CyberSafe: adaptador oficial (third_party/cybersafe, cópia do pacote 0.2.4-2).
 CYBERSAFE := -Ithird_party/cybersafe/include -pthread
 SEC_DEPS  := src/security/security_common.h third_party/cybersafe/include/cybersafe/nigor.hpp
-BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display osd)
+BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display osd notify)
 
 all: $(BINS)
 
@@ -53,6 +53,9 @@ $(OUT)/nigor-toast: src/toast/toast.cpp $(UI)
 # Indicador de volume/brilho das teclas do teclado.
 $(OUT)/nigor-osd: src/osd/osd.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+# Servidor de notificações (org.freedesktop.Notifications, sd-bus).
+$(OUT)/nigor-notify: src/notify/notify.cpp $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) $$(pkg-config --libs libsystemd)
 # Bandeja de sistema (programas em segundo plano, protocolo XEmbed).
 $(OUT)/nigor-tray: src/tray/tray.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
@@ -75,6 +78,7 @@ check: all
 	$(OUT)/nigor-tray --selftest | tail -1
 	$(OUT)/nigor-display --selftest | tail -1
 	$(OUT)/nigor-osd --selftest | tail -1
+	$(OUT)/nigor-notify --selftest | tail -1
 	bin/nigor-theme-sync --selftest | tail -1
 
 limpar:

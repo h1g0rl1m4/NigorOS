@@ -10,7 +10,7 @@
 //   · Janela → uma só instância (um segundo arranque traz a janela à frente);
 //   · Scanner→ escolher ficheiro ou pasta, caminho validado antes do pedido;
 //   · Atualizações → verificar, descarregar e pedir a instalação ao sistema;
-//   · Avisos → NotificationSink ligado ao nigor-toast (só alertas reais e novos).
+//   · Avisos → NotificationSink ligado às notificações do NigorOS (só alertas reais e novos).
 // Dados SÓ do adaptador cybersafe/nigor.hpp e dos clientes oficiais. Sem endpoints novos.
 //
 // uso: nigor-security-center [--status-binary CAMINHO] [--update-binary CAMINHO]
@@ -63,35 +63,29 @@ Theme nigorTheme() {
             t.text, t.warn, t.error, t.outline, t.sheen, px};
 }
 
-/// Avisos fora da janela. Interface da referência; a implementação Nigor usa o
-/// nigor-toast (aviso curto) — o NigorOS ainda não tem um centro de notificações.
+/// Avisos fora da janela: notificações do NigorOS (nigor-notify), clicar abre este Centro.
 struct NotificationSink {
     virtual ~NotificationSink() = default;
     virtual void securityStateChanged(const Status&) {}
 };
-class ToastSink : public NotificationSink {
+class NotifySink : public NotificationSink {
   public:
-    // Só alertas devolvidos pelo serviço e que apareceram DEPOIS da primeira
-    // leitura: o que já lá estava ao abrir a janela não volta a ser anunciado.
-    std::vector<std::string> fresh(const Status& s) {
-        std::vector<std::string> out;
-        for (const Alert& a : s.alerts) {
-            const std::string key = a.type + "|" + a.timestamp.value_or("") + "|" + a.severity.value_or("");
-            if (seen_.insert(key).second && primed_) out.push_back(a.type);
-        }
-        primed_ = true;
-        return out;
-    }
+    std::vector<Alert> fresh(const Status& s) { return tracker_.fresh(s); }
     void securityStateChanged(const Status& s) override {
         const auto news = fresh(s);
-        if (news.empty() || access(kToast, X_OK) != 0) return;
-        const std::string text = news.size() == 1 ? "CyberSafe: " + sec::alertLabel(news[0])
-                                                  : "CyberSafe: " + std::to_string(news.size()) + " alertas novos";
-        sec::spawnDetached({kToast, text, "5"});
+        if (news.empty() || sec::appWindowOpen()) return;
+        std::vector<sec::Notice> notices;
+        for (const Alert& a : news) if (auto n = sec::notice(a)) notices.push_back(*n);
+        if (notices.size() == 1) sec::notify(notices[0], sec::centerBinary());
+        else if (notices.size() > 1) {
+            bool crit = false;
+            for (const auto& n : notices) crit = crit || n.critical;
+            sec::notify({std::to_string(notices.size()) + " alertas de segurança",
+                         "Abra o Centro de Segurança para ver o que o CyberSafe encontrou.", crit}, sec::centerBinary());
+        }
     }
   private:
-    bool primed_ = false;
-    std::set<std::string> seen_;
+    sec::AlertTracker tracker_;
 };
 
 // ───────────── Janela ─────────────
@@ -224,6 +218,7 @@ class SecurityCenter {
     /// Ciclo de eventos: X11 + pipe de despertar do poller/trabalhadores. Nunca bloqueia em I/O do CyberSafe.
     int run(bool selfTest) {
         if (startTab) tab_ = *startTab;
+        refreshUnit();
         const int xfd = ConnectionNumber(dpy_);
         int frames = 0;
         while (!quit_) {
@@ -285,6 +280,9 @@ class SecurityCenter {
     std::string path_;
     bool confirming_ = false;
     std::string jobMessage_;
+    sec::UnitState unit_;
+    std::string unitMessage_;
+    bool unitBad_ = false, unitBusy_ = false, unitConfirm_ = false;
     bool jobBad_ = false;
     std::optional<std::string> scanId_;
     std::optional<std::string> scanBaseline_;   // endedAt da última análise quando o pedido foi aceite
@@ -685,12 +683,69 @@ class SecurityCenter {
             y += lh();
             y = para(x0, y, cmd, c_.muted, font_, cw, 2) + s2;
         };
-        item("Serviço em segundo plano (escolha sua, não é ativado pelo NigorOS)",
-             "systemctl --user enable --now cybersafe-linux.service  ·  desligar: systemctl --user disable --now cybersafe-linux.service");
+        drawService(x0, cw, y);
         item("Dependências e motores", "cybersafe-linux-diagnose");
         item("Canal de atualizações", "cybersafe-linux-update prefs --stable | --experimental");
-        item("Avisos", "Os alertas novos aparecem como aviso curto do NigorOS enquanto esta janela está aberta. "
-                       "O NigorOS ainda não tem um centro de notificações.");
+        item("Avisos", "Ameaças e quarentenas aparecem como notificação do NigorOS (canto inferior direito); "
+                       "clicar abre este Centro. Com a aplicação CyberSafe aberta, é ela que avisa.");
+    }
+
+    // Serviço em segundo plano: só muda com um clique e uma confirmação.
+    void drawService(int x0, int cw, int& y) {
+        using namespace nigor_appearance;
+        sec::UnitState u;
+        std::string msg; bool bad = false, busy = false, confirm = false;
+        { std::lock_guard l(jobM_); u = unit_; msg = unitMessage_; bad = unitBad_; busy = unitBusy_; confirm = unitConfirm_; }
+        // A app aberta traz o seu próprio serviço; a unidade só faz falta com ela fechada.
+        const auto snap = poller_->latest();
+        const bool viaApp = !u.active && snap && snap->ok() && snap->value->serviceRunning == true;
+        text(x0, y, "Proteção em segundo plano", c_.fg, bold_, cw);
+        y += lh();
+        const std::string state = !u.known ? "Estado do serviço desconhecido."
+            : !u.installed ? "O serviço cybersafe-linux.service não está instalado."
+            : std::string(u.enabledAtLogin ? "Arranca ao iniciar sessão" : "Não arranca sozinho")
+              + (u.active ? " · a correr agora." : viaApp ? " · o serviço corre agora dentro da aplicação aberta." : " · parado agora.");
+        y = para(x0, y, state, u.enabledAtLogin && u.active ? c_.ok : c_.warn, font_, cw, 2);
+        y = para(x0, y, "Mantém o CyberSafe a vigiar com a aplicação fechada. Só começa depois de iniciar sessão: "
+                        "não há proteção no ecrã de login nem antes dele. O NigorOS nunca o liga sem o seu clique.",
+                 c_.muted, small_, cw, 3) + s2;
+        if (u.installed) {
+            int bx = x0;
+            if (confirm) {
+                rect(x0, y, cw, buttonH() + 2 * s3, c_.surface, r1);
+                bx = x0 + s3;
+                const int w = button(bx, y + s3, "Sim, arrancar sempre ao iniciar sessão", "unit-enable-yes", !busy, true);
+                button(bx + w + s2, y + s3, "Cancelar", "unit-enable-no");
+                y += buttonH() + 2 * s3 + s2;
+            } else {
+                if (!u.enabledAtLogin) bx += button(bx, y, "Ligar ao iniciar sessão…", "unit-enable", !busy, true) + s2;
+                else bx += button(bx, y, "Desligar ao iniciar sessão", "unit-disable", !busy) + s2;
+                if (!u.active && !viaApp) button(bx, y, "Iniciar agora", "unit-start", !busy);
+                y += buttonH() + s2;
+            }
+        }
+        if (!msg.empty()) y = para(x0, y, msg, bad ? c_.crit : c_.fg, font_, cw, 2);
+        y += s4;
+    }
+    void refreshUnit() {
+        background([this] {
+            auto u = sec::unitState();
+            std::lock_guard l(jobM_);
+            unit_ = u;
+        });
+    }
+    void changeUnit(std::vector<std::string> verb, std::string done) {
+        { std::lock_guard l(jobM_); unitBusy_ = true; unitConfirm_ = false; unitMessage_.clear(); }
+        background([this, verb, done] {
+            const std::string err = sec::setUnit(verb);
+            auto u = sec::unitState();
+            std::lock_guard l(jobM_);
+            unit_ = u;
+            unitBusy_ = false;
+            unitMessage_ = err.empty() ? done : err;
+            unitBad_ = !err.empty();
+        });
+        poller_->refreshNow();
     }
 
     // ── atualizações ──
@@ -823,7 +878,7 @@ class SecurityCenter {
         });
     }
     void click(const std::string& id) {
-        for (auto& [t, label] : kTabs) if (id == std::string("tab:") + label) { tab_ = t; return; }
+        for (auto& [t, label] : kTabs) if (id == std::string("tab:") + label) { tab_ = t; if (t == Tab::Settings) refreshUnit(); return; }
         if (id == "refresh") poller_->refreshNow();
         else if (id == "open") { if (!client_.openApp()) setJob("Não foi possível abrir o CyberSafe.", true); }
         else if (id == "pick-file") pick(false);
@@ -867,7 +922,12 @@ class SecurityCenter {
                               : "Cancelamento falhou: " + r.error.message, !r.ok());
                 poller_->refreshNow();
             });
-        } else if (id == "check-update") checkUpdates();
+        } else if (id == "unit-enable") { std::lock_guard l(jobM_); unitConfirm_ = true; }
+        else if (id == "unit-enable-no") { std::lock_guard l(jobM_); unitConfirm_ = false; }
+        else if (id == "unit-enable-yes") changeUnit({"enable", "--now"}, "Ligado: o serviço arranca sempre que iniciar sessão.");
+        else if (id == "unit-disable") changeUnit({"disable", "--now"}, "Desligado: o serviço já não arranca sozinho.");
+        else if (id == "unit-start") changeUnit({"start"}, "Serviço iniciado (só até terminar a sessão).");
+        else if (id == "check-update") checkUpdates();
         else if (id == "download") download();
         else if (id == "install") { std::lock_guard l(jobM_); installConfirm_ = true; }
         else if (id == "install-cancel") { std::lock_guard l(jobM_); installConfirm_ = false; updateMessage_ = "Instalação cancelada."; updateBad_ = false; }
@@ -894,14 +954,14 @@ int selftest() {
     rmdir(dir);
 
     // O primeiro estado só serve de referência; um alerta novo depois disso é anunciado uma vez.
-    ToastSink sink;
+    NotifySink sink;
     Status s;
     s.alerts.push_back({"threat.detected", std::string("high"), std::string("2026-11-14T20:00:00Z")});
     check(sink.fresh(s).empty(), "alertas já existentes não são anunciados");
     check(sink.fresh(s).empty(), "o mesmo alerta não se repete");
     s.alerts.push_back({"process.blocked", std::nullopt, std::string("2026-11-14T20:05:00Z")});
     const auto news = sink.fresh(s);
-    check(news.size() == 1 && news[0] == "process.blocked", "alerta novo anunciado uma vez");
+    check(news.size() == 1 && news[0].type == "process.blocked", "alerta novo anunciado uma vez");
     check(sink.fresh(s).empty(), "e só uma vez");
 
     check(std::string(nigorTheme().bg) == nigor_appearance::tokens(nigor_appearance::light()).bg, "tema = tokens do Nigor");
@@ -932,7 +992,7 @@ int main(int argc, char** argv) {
         }
     }
     if (getpgrp() != getpid()) setpgid(0, 0);   // os auxiliares ficam no nosso grupo (ver exitNow)
-    ToastSink sink;
+    NotifySink sink;
     SecurityCenter app(Client(cfg), sink);
     app.shotPrefix = shots;
     app.startTab = startTab;

@@ -734,6 +734,8 @@ Image gSecurityIcon;
 std::unique_ptr<cybersafe::AsyncPoller> gSecurityPoller;
 std::atomic<bool> gSecurityFresh{false};
 nigor_security::Tone gSecurityTone = nigor_security::Tone::Neutral;   // Neutral = sem ponto
+bool gSecurityOffline = false;          // serviço desligado: anel apagado, não ponto vermelho
+nigor_security::AlertTracker gSecurityAlerts;   // alertas novos → notificação (com a app fechada)
 // Bandeja: a seta só aparece quando o nigor-tray guarda algum ícone
 // (_NIGOR_TRAY_COUNT na raiz, publicado por ele).
 HitBox gTrayBox{0, 0};
@@ -1370,9 +1372,18 @@ void drawBar() {
         if (fitted.w != wifiW && fitted.h != wifiW) fitted = fitToBox(gSecurityIcon, wifiW);
         gSecurityBox = {rx - wifiW, wifiW + 4};
         blitIcon(target, fitted, rx - wifiW, (barH - wifiW) / 2, wifiW, pixelToRgb(cBg), gSecurityBlit);
-        // Ponto de estado: vermelho = sem resposta / crítico, âmbar = proteção incompleta.
-        // Sem ponto antes da primeira leitura e com proteção completa (o ícone basta).
-        if (gSecurityTone == nigor_security::Tone::Bad || gSecurityTone == nigor_security::Tone::Warn) {
+        // Ponto de estado: vermelho = crítico / erro, âmbar = proteção incompleta, anel apagado =
+        // serviço desligado (app fechada). Sem ponto antes da primeira leitura e com proteção completa.
+        if (gSecurityOffline) {
+            const int dot = std::max(6, wifiW / 3);
+            const int dx = rx - dot, dy = (barH - wifiW) / 2 + wifiW - dot;
+            XSetForeground(dpy, gc, cBg);
+            XFillArc(dpy, target, gc, dx - 1, dy - 1, dot + 2, dot + 2, 0, 360 * 64);
+            XSetForeground(dpy, gc, cMuted);
+            XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
+            XDrawArc(dpy, target, gc, dx + 1, dy + 1, dot - 2, dot - 2, 0, 360 * 64);
+            XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
+        } else if (gSecurityTone == nigor_security::Tone::Bad || gSecurityTone == nigor_security::Tone::Warn) {
             const int dot = std::max(6, wifiW / 3);
             const int dx = rx - dot, dy = (barH - wifiW) / 2 + wifiW - dot;
             XSetForeground(dpy, gc, cBg);
@@ -1488,9 +1499,19 @@ void pauseSecurityForGames() {
 bool readSecurityTone() {
     if (!gSecurityPoller || !gSecurityFresh.exchange(false)) return false;
     const auto snap = gSecurityPoller->latest();
+    if (snap && snap->ok()) {
+        std::vector<nigor_security::Notice> notices;
+        for (const auto& a : gSecurityAlerts.fresh(*snap->value))
+            if (auto n = nigor_security::notice(a)) notices.push_back(*n);
+        // Com a janela do CyberSafe aberta é ela que avisa; o Centro, se aberto, funde-se no mesmo aviso.
+        if (!notices.empty() && !nigor_security::appWindowOpen())
+            for (const auto& n : notices) nigor_security::notify(n, nigor_security::centerBinary());
+    }
     const nigor_security::Tone tone = snap ? nigor_security::tone(*snap) : nigor_security::Tone::Neutral;
-    if (tone == gSecurityTone) return false;
+    const bool off = snap && nigor_security::offline(*snap);
+    if (tone == gSecurityTone && off == gSecurityOffline) return false;
     gSecurityTone = tone;
+    gSecurityOffline = off;
     return true;
 }
 nigor_display::Rect barMonitor() {
