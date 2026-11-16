@@ -23,6 +23,7 @@
 #include <dirent.h>
 #include <fstream>
 #include <poll.h>
+#include <chrono>
 #include <string>
 
 namespace {
@@ -196,6 +197,7 @@ int main(int argc, char** argv) {
         XFlush(dpy);
     };
     sync();
+    auto proxima = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     for (;;) {
         while (XPending(dpy)) {
             XEvent e;
@@ -203,14 +205,20 @@ int main(int argc, char** argv) {
             if (e.type == Expose && e.xexpose.count == 0) paint();
             else if (nigor_appearance::changed(dpy, e)) { t = &tokens(light()); sync(); place(); paint(); }
         }
-        std::ifstream st("/proc/stat");
-        std::getline(st, line);
-        const CpuTimes now = parseCpu(line);
-        cpu = cpuPercent(last, now);
-        last = now;
-        if (shown) { restack(); paint(); }
+        // Só amostra a cada 2 s: eventos X acordam o ciclo e um intervalo curto dá CPU aleatório.
+        const auto agora = std::chrono::steady_clock::now();
+        if (agora >= proxima) {
+            proxima = agora + std::chrono::seconds(2);
+            std::ifstream st("/proc/stat");
+            std::getline(st, line);
+            const CpuTimes now = parseCpu(line);
+            cpu = cpuPercent(last, now);
+            last = now;
+            if (shown) { restack(); paint(); }
+        }
+        const int espera = (int)std::chrono::duration_cast<std::chrono::milliseconds>(proxima - std::chrono::steady_clock::now()).count();
         pollfd p{ConnectionNumber(dpy), POLLIN, 0};
-        if (poll(&p, 1, 2000) < 0) break;
+        if (poll(&p, 1, espera > 0 ? espera : 0) < 0) break;
         if (p.revents & (POLLHUP | POLLERR)) break;
     }
     return 0;
