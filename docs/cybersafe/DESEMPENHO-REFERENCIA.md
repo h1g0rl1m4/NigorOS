@@ -62,5 +62,12 @@ graphical.target reached after 2.187s in userspace.
 
 ## Do lado Nigor (fora do CyberSafe)
 
-- O Xorg a 12 % de CPU em repouso é alto; a investigar à parte (picom `--vsync` com
-  xrender, redesenhos da barra ou do wobbly).
+- **Xorg a 12 % em repouso — investigado.** Contagem de danos X (zonas redesenhadas) por
+  janela, durante 6 s: a janela do **CyberSafe redesenha-se inteira ~58 vezes/s** (1200×820,
+  parada, em segundo plano) e a app Claude ~30 vezes/s enquanto escreve. Os componentes
+  Nigor (barra, wobbly, ambiente de trabalho, WM) quase não pintam. Com o picom suspenso, o
+  Xorg desce para 2 %: o custo vem do picom compor no CPU (`backend = "xrender"`) cada
+  redesenho dessas aplicações.
+  - Do lado CyberSafe: parar a animação com a janela escondida ou desfocada.
+  - Do lado Nigor (por decidir): experimentar `backend = "glx"` no picom, que passa a
+    composição para a GPU. Precisa de testes com jogos e com o wobbly antes de mudar.
