@@ -1,0 +1,49 @@
+# Aceitação — CyberSafe Nigor OS Edition Preview 1 (relatório intermédio)
+
+Data: 2026-11-16. Máquina: NigorOS físico (Arch, X11). Pacote `cybersafe-assistant-nigor 0.2.4-2`,
+SHA-256 `8a72c418448a9f2c0cb16da8ea26583ef7c76cd2b315696e2e1c40b1203e025d` (verificado).
+
+## Migração
+- Backup: `~/cybersafe-backup-20261116-181252` (perfil + configuração + manifesto SHA-256 por ficheiro).
+- Rollback: `tools/reverter-cybersafe-nigor.sh` (pacote linux-lite 0.2.4-2 da release preview.2, hash verificado).
+- Integridade: todos os ficheiros do perfil idênticos depois do `pacman -U` (antes de qualquer arranque).
+- `pacman -Qkk`: 220 ficheiros, 9 «alterados» = só permissões de diretórios do sistema (ver erro 1).
+- Histórico (5 entradas) e quarentena (2 itens antigos) presentes depois da migração.
+
+## Testes
+| # | Teste | Resultado |
+|---|---|---|
+| 1 | Abre sem pedir conta | **FALHOU** — abre no login (causa: `/opt` 775, ver erro 1) |
+| 2 | Login como opção | por testar (depende do 1) |
+| 3 | Lembrar-me / logout | por testar (precisa do utilizador) |
+| 4 | Barra e Security Center ligados à edição Nigor | instalado (`cybersafe-nigor-update`, adaptador novo); verificação visual por fazer |
+| 5 | Quatro motores ativos | **APROVADO** (clamav, yara, hashDb, native = active) |
+| 6 | EICAR em tempo real | **APROVADO** — detetado e em quarentena em 23 s |
+| 7 | Desempenho 100–200 benignos | **PARCIAL** — ver abaixo |
+| 8 | Quarentena/restauro em USB | por testar (precisa de pen) |
+| 9 | Proteção com a interface fechada | por testar |
+| 10 | Notificações e polkit gráfico | por testar |
+| 11 | Atualizador no canal certo | **APROVADO** — `edition: nigor`, `ed25519-verified`, `up-to-date`, nada forçado |
+| 12 | Reinício de sessão | por testar |
+
+## Desempenho (teste 7)
+| | Antes (linux-lite) | Agora (Nigor) |
+|---|---|---|
+| Tempo por ficheiro | ~7,6 s | ~0,9 s (100 ficheiros em ~90 s) |
+| 200 ficheiros + medição agressiva | fila encravava | 493 s, fila no máximo (64) |
+| RAM (serviço + app + clamscan) | ~410 MB em repouso | pico 2,2 GB durante análise |
+| CPU | — | ~120 % (um núcleo de clamscan + serviço) |
+
+## Erros para o autor do CyberSafe
+1. **Entrada sem conta falha se `/opt` for 775.** `readManagedMarker()` exige todos os diretórios até `/`
+   sem escrita de grupo. No Nigor `/opt`, `/usr`, `/usr/bin`, `/usr/share` estão 775 root:root. A verificação é
+   correta; falta um diagnóstico (`cybersafe-linux-diagnose` não avisa) — a app cai em login sem explicar.
+   Do lado Nigor: corrigir com `chmod 755 /opt` (pendente de autorização).
+2. **Fila do tempo real satura com 100 ficheiros.** Limite 64; evento `queue-overflow-outcome` com
+   `coverageState: unrecovered` («sem cobertura confirmada», 37 análises por concluir) numa cópia de 100 ficheiros
+   de texto (3,5 MB). Os contadores `rejectedAttempts` são cumulativos entre episódios.
+3. **Cada execução de processo entra na mesma fila** (`/usr/bin/sleep` analisado repetidamente, sem cache por hash),
+   competindo com os ficheiros escritos.
+4. `alerts[].id` e `scanId` vêm `null`; `latestScan` não reflete deteções do tempo real.
+5. `clamscan` continua a usar ~1 GB e um núcleo depois de a fila esvaziar.
+6. Unidade descrita como «Linux Lite»; binário e ícone continuam `cybersafe-assistant-linux-lite`.
