@@ -213,6 +213,12 @@ if [ -x /nigor/bin/nigor-notify ]; then
     nigor_startup_log "component_spawned name=nigor-notify pid=$!"
 fi
 
+# 5.27. Histórico da área de transferência (Super+V); só em memória.
+if [ -x /nigor/bin/nigor-clip ]; then
+    /nigor/bin/nigor-clip >/tmp/nigor-clip.log 2>&1 &
+    nigor_startup_log "component_spawned name=nigor-clip pid=$!"
+fi
+
 # 5.3. Segundo ecrã: aplica o modo guardado e reaplica quando um cabo entra ou sai.
 if [ -x /nigor/bin/nigor-display ]; then
     /nigor/bin/nigor-display watch >/tmp/nigor-display.log 2>&1 &

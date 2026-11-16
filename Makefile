@@ -17,7 +17,7 @@ NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
 # CyberSafe: adaptador oficial (third_party/cybersafe, cópia do pacote 0.2.4-2).
 CYBERSAFE := -Ithird_party/cybersafe/include -pthread
 SEC_DEPS  := src/security/security_common.h third_party/cybersafe/include/cybersafe/nigor.hpp
-BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display osd notify lock tarefas)
+BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display osd notify lock clip)
 
 all: $(BINS)
 
@@ -59,9 +59,9 @@ $(OUT)/nigor-notify: src/notify/notify.cpp $(UI)
 # Ecrã de bloqueio (PAM).
 $(OUT)/nigor-lock: src/lock/lock.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lpam
-# Gestor de tarefas (Ctrl+Shift+Esc).
-$(OUT)/nigor-tarefas: src/tarefas/tarefas.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+# Histórico da área de transferência (Super+V).
+$(OUT)/nigor-clip: src/clip/clip.cpp $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXfixes $(XFT_L)
 # Bandeja de sistema (programas em segundo plano, protocolo XEmbed).
 $(OUT)/nigor-tray: src/tray/tray.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
@@ -86,7 +86,7 @@ check: all
 	$(OUT)/nigor-osd --selftest | tail -1
 	$(OUT)/nigor-notify --selftest | tail -1
 	$(OUT)/nigor-lock --selftest | tail -1
-	$(OUT)/nigor-tarefas --selftest | tail -1
+	$(OUT)/nigor-clip --selftest | tail -1
 	bin/nigor-theme-sync --selftest | tail -1
 
 limpar:
