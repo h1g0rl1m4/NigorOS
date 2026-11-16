@@ -1,4 +1,4 @@
-# Aceitação — CyberSafe Nigor OS Edition Preview 1 (relatório intermédio)
+# Aceitação — CyberSafe Nigor OS Edition Preview 1 (relatório final)
 
 Data: 2026-11-16. Máquina: NigorOS físico (Arch, X11). Pacote `cybersafe-assistant-nigor 0.2.4-2`,
 SHA-256 `8a72c418448a9f2c0cb16da8ea26583ef7c76cd2b315696e2e1c40b1203e025d` (verificado).
@@ -24,7 +24,7 @@ SHA-256 `8a72c418448a9f2c0cb16da8ea26583ef7c76cd2b315696e2e1c40b1203e025d` (veri
 | 9 | Proteção com a interface fechada | **APROVADO** — só com o serviço systemd, EICAR em quarentena em 12–24 s |
 | 10 | Notificações e polkit gráfico | notificação **APROVADA** («Ameaça detetada», até 60 s depois: intervalo de consulta da barra); polkit **APROVADO** — botão «Ligar firewall…» do Centro abre a janela gráfica do polkit-gnome; autorização dada às 19:02:19 e `pkexec` executado como root |
 | 11 | Atualizador no canal certo | **APROVADO** — `edition: nigor`, `ed25519-verified`, `up-to-date`, nada forçado |
-| 12 | Reinício de sessão | por testar |
+| 12 | Reinício de sessão | **APROVADO** — reinício completo da máquina às 22:38; `cybersafe-linux.service` ativo às 22:39:12 sem intervenção, 0 reinícios, 4 motores ativos, «Proteção em tempo real ativa»; barra, notificações, polkit, porta-chaves (desbloqueado) e firewall de pé. «Lembrar-me» após reinício **não testado**: não havia sessão guardada antes de reiniciar |
 
 ## Desempenho (teste 7)
 | | Antes (linux-lite) | Agora (Nigor) |
@@ -63,3 +63,14 @@ SHA-256 `8a72c418448a9f2c0cb16da8ea26583ef7c76cd2b315696e2e1c40b1203e025d` (veri
     `/media`, `/mnt`) da proteção. Além disso os discos amovíveis não entram nas raízes do tempo real (`rootCount: 4`).
 - Erro do Nigor encontrado e corrigido: `nigor-firewall estado` devolvia sempre `inactive` (o `nftables.service` do
   Arch é oneshot), e o Centro mostrava «Desligada» com as regras carregadas desde o arranque.
+
+## Depois do reinício (22:38)
+- Serviço: arranca sozinho ~28 s depois do boot; `engine.health`: «Pasta não vigiada: /home/nigor/Documents (Path does not exist)».
+- Consumo em repouso: ~215 MB (serviço + motor) sem análise; ~1,2 GB e ~100 % de um núcleo sempre que corre um `clamscan`.
+- Em 37 min sem atividade do utilizador: 68 análises de executáveis de processos (chromium ×22, claude-desktop ×22,
+  electron ×14), cada uma com um `clamscan` de ~1 GB — os mesmos binários, sem cache por hash (erros 3 e 5).
+
+## Resumo
+Aprovados: 1, 2, 3 (exceto persistência após reinício), 4, 5, 6, 9, 10, 11, 12. Parcial: 7. Falhado: 8.
+Para o autor do CyberSafe, por prioridade: erro 10 (quarentena em `/run/media`), erro 2 (fila satura com 100 ficheiros),
+erros 3/5 (reanálise de processos e custo do `clamscan`), erro 1 (diagnóstico de `/opt`), erro 7 (SIGTERM e nome do processo).
