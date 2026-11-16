@@ -27,9 +27,10 @@ sleep 2
 
 echo "3/7 Cópia de segurança em $BACKUP"
 mkdir -m 700 "$BACKUP"
-cp -a "$PERFIL" "$CONFIG" "$BACKUP/"
+# a quarentena é 000 (ilegível de propósito): copia como root, preservando dono e modos
+sudo cp -a "$PERFIL" "$CONFIG" "$BACKUP/"
 printf 'enabled=%s\nactive=%s\npacote=%s\n' "$ESTADO_EN" "$ESTADO_AC" "$(pacman -Q cybersafe-assistant-linux-lite)" > "$BACKUP/estado.txt"
-( cd "$HOME" && find .cybersafe-linux-lite .config/cybersafe-assistant-linux-lite -type f -print0 | sort -z | xargs -0 sha256sum ) > "$BACKUP/manifesto.sha256"
+( cd "$HOME" && find .cybersafe-linux-lite .config/cybersafe-assistant-linux-lite -type f -print0 | sort -z | sudo xargs -0 sha256sum ) > "$BACKUP/manifesto.sha256"
 ln -sfn "$BACKUP" "$HOME/cybersafe-backup-ultimo"
 
 echo "4/7 Instalar a edição Nigor (confirma a remoção do linux-lite)"
@@ -37,7 +38,7 @@ sudo pacman -U "$NOVO"
 pacman -Qkk cybersafe-assistant-nigor | tail -1
 
 echo "5/7 Integridade dos dados (antes de qualquer arranque)"
-( cd "$HOME" && sha256sum --quiet -c "$BACKUP/manifesto.sha256" ) && echo "dados idênticos" || echo "AVISO: ficheiros diferentes (ver acima)"
+( cd "$HOME" && sudo sha256sum --quiet -c "$BACKUP/manifesto.sha256" ) && echo "dados idênticos" || echo "AVISO: ficheiros diferentes (ver acima)"
 
 echo "6/7 Componentes Nigor ligados à edição Nigor"
 for c in bar security security-center; do
