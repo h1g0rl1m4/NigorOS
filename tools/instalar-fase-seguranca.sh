@@ -18,5 +18,12 @@ for s in nigor-session-start nigor-firewall; do
     install -m 755 "$RAIZ/bin/$s" "/nigor/bin/$s"
 done
 chown root:root /nigor/bin/nigor-session-start /nigor/bin/nigor-firewall
+# Logótipo próprio do Centro de Segurança (diferente do ícone da app CyberSafe).
+for s in 256 64 32; do
+    install -D -m 644 "$RAIZ/share/icons/hicolor/${s}x${s}/apps/nigor-security-center.png" \
+        "/usr/local/share/icons/hicolor/${s}x${s}/apps/nigor-security-center.png"
+done
+install -D -m 644 "$RAIZ/share/applications/nigor-security-center.desktop" \
+    /usr/local/share/applications/nigor-security-center.desktop
 # Notificações já nesta sessão (a partir do próximo login é a sessão que o arranca).
 echo "instalado. Para ter notificações já, sem sair da sessão: /nigor/bin/nigor-notify &"

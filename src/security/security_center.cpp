@@ -25,6 +25,7 @@
 #include "appearance.h"
 #include "ember.h"
 #include "text.h"
+#include "icon_image.h"
 #undef Status
 
 #include <algorithm>
@@ -45,6 +46,15 @@ using namespace cybersafe;
 namespace sec = nigor_security;
 
 // NIGOR_FIREWALL só para ensaios antes de instalar.
+// Logótipo próprio do Centro (diferente do ícone da app CyberSafe).
+inline std::string logoPath() {
+    const char* t = std::getenv("NIGOR_SECURITY_LOGO");
+    if (t && *t == '/') return t;
+    for (const char* p : {"/usr/local/share/icons/hicolor/256x256/apps/nigor-security-center.png",
+                          "/nigor/share/icons/hicolor/256x256/apps/nigor-security-center.png"})
+        if (access(p, R_OK) == 0) return p;
+    return {};
+}
 inline std::string firewallBinary() {
     const char* t = std::getenv("NIGOR_FIREWALL");
     return t && *t == '/' ? t : "/nigor/bin/nigor-firewall";
@@ -165,6 +175,7 @@ class SecurityCenter {
         XSetWMNormalHints(dpy_, win_, &size);
         wmDelete_ = XInternAtom(dpy_, "WM_DELETE_WINDOW", False);
         XSetWMProtocols(dpy_, win_, &wmDelete_, 1);
+        loadLogo();
         if (!selfTest) XSetSelectionOwner(dpy_, aOwner_, win_, CurrentTime);
         nigor_appearance::subscribe(dpy_);
         XMapWindow(dpy_, win_);
@@ -336,6 +347,45 @@ class SecurityCenter {
         if (win_) XSetWindowBackground(dpy_, win_, c_.bg);
     }
 
+    // ── logótipo: ícone da janela (_NET_WM_ICON) e cabeçalho da navegação ──
+    nigor_icon::Image logo_;
+    void loadLogo() {
+        nigor_icon::Image src;
+        const std::string path = logoPath();
+        if (path.empty() || !nigor_icon::loadImageFile(path, src)) return;
+        logo_ = nigor_icon::fitToBox(src, 48);
+        std::vector<unsigned long> data;
+        for (int size : {64, 32}) {
+            const auto img = nigor_icon::fitToBox(src, size);
+            if (!img.ok()) continue;
+            data.push_back(img.w); data.push_back(img.h);
+            for (uint32_t v : img.px) data.push_back(v);
+        }
+        if (!data.empty())
+            XChangeProperty(dpy_, win_, XInternAtom(dpy_, "_NET_WM_ICON", False), XA_CARDINAL, 32, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(data.data()), static_cast<int>(data.size()));
+    }
+    // Mistura o logótipo (alfa reto) sobre a cor de fundo e desenha-o no pixmap.
+    void drawLogo(int x, int y, unsigned long under) {
+        if (!logo_.ok()) return;
+        Visual* vis = DefaultVisual(dpy_, DefaultScreen(dpy_));
+        if (vis->c_class != TrueColor || DefaultDepth(dpy_, DefaultScreen(dpy_)) < 24) return;
+        XImage* im = XCreateImage(dpy_, vis, DefaultDepth(dpy_, DefaultScreen(dpy_)), ZPixmap, 0, nullptr,
+                                  logo_.w, logo_.h, 32, 0);
+        if (!im) return;
+        im->data = static_cast<char*>(std::malloc(static_cast<size_t>(im->bytes_per_line) * logo_.h));
+        const int br = (under >> 16) & 255, bg = (under >> 8) & 255, bb = under & 255;
+        for (int j = 0; j < logo_.h; ++j)
+            for (int i = 0; i < logo_.w; ++i) {
+                const uint32_t v = logo_.px[j * logo_.w + i];
+                const int a = v >> 24;
+                const auto mix = [a](int fg, int b) { return (fg * a + b * (255 - a)) / 255; };
+                XPutPixel(im, i, j, (unsigned long)(mix((v >> 16) & 255, br) << 16 | mix((v >> 8) & 255, bg) << 8 | mix(v & 255, bb)));
+            }
+        XPutImage(dpy_, d_, gc_, im, 0, 0, x, y, logo_.w, logo_.h);
+        XDestroyImage(im);
+    }
+
     // ── desenho (sobre um pixmap; copiado de uma vez para a janela) ──
     // dy_: deslocamento do conteúdo (scroll); bottom_: fundo do conteúdo sem deslocamento.
     void rect(int x, int y, int w, int h, unsigned long ink, int radius = nigor_appearance::r0) {
@@ -395,6 +445,7 @@ class SecurityCenter {
         rect(0, 0, nav, h_, c_.surface);
         rect(0, 0, w_, 3, c_.accentFill);
         int y = s5;
+        if (logo_.ok()) { drawLogo(s5, y, c_.surface); y += logo_.h + s2; }
         text(s5, y, "Segurança", c_.fg, title_);
         y += title_.height();
         text(s5, y, "CyberSafe no NigorOS", c_.muted, small_);
