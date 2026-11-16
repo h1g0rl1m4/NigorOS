@@ -21,7 +21,7 @@ echo "$ANTIGO_SHA  $ANTIGO" | sha256sum -c -   # rollback tem de existir antes d
 echo "2/7 Fechar app e parar serviço"
 ESTADO_EN=$(systemctl --user is-enabled cybersafe-linux.service 2>/dev/null || true)
 ESTADO_AC=$(systemctl --user is-active cybersafe-linux.service 2>/dev/null || true)
-pkill -x cybersafe-assist || true   # nome do processo Electron (15 caracteres)
+pkill -x cybersafe-assis || true   # comm do Electron, truncado a 15 caracteres
 systemctl --user stop cybersafe-linux.service || true
 sleep 2
 

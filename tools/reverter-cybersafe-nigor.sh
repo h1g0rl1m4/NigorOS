@@ -7,7 +7,7 @@ set -eu
 RAIZ=$(cd "$(dirname "$0")/.." && pwd)
 ANTIGO=$RAIZ/build/cybersafe-rollback/cybersafe-assistant-linux-lite-0.2.4-2-x86_64.pkg.tar.zst
 echo "054879a6c1277c4cabe86a12c5928116fddbb4a720004185df2faa1c61b6dc1f  $ANTIGO" | sha256sum -c -
-pkill -x cybersafe-assist || true
+pkill -x cybersafe-assis || true
 systemctl --user stop cybersafe-linux.service || true
 sudo pacman -U "$ANTIGO"
 for c in bar security security-center; do
