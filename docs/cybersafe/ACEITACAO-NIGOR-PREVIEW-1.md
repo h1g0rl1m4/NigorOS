@@ -22,7 +22,7 @@ SHA-256 `8a72c418448a9f2c0cb16da8ea26583ef7c76cd2b315696e2e1c40b1203e025d` (veri
 | 7 | Desempenho 100–200 benignos | **PARCIAL** — ver abaixo |
 | 8 | Quarentena/restauro em USB | **FALHOU** — pen SanDisk (vfat) montada em `/run/media/nigor/…`: tempo real não vigia a pen (EICAR 60 s sem deteção); análise manual (`scan --consent`) deteta, mas `quarantine.failed` com `reason: protected-path`. Restauro não testável (erro 10) |
 | 9 | Proteção com a interface fechada | **APROVADO** — só com o serviço systemd, EICAR em quarentena em 12–24 s |
-| 10 | Notificações e polkit gráfico | notificação **APROVADA** («Ameaça detetada», até 60 s depois: intervalo de consulta da barra); polkit por testar |
+| 10 | Notificações e polkit gráfico | notificação **APROVADA** («Ameaça detetada», até 60 s depois: intervalo de consulta da barra); polkit **APROVADO** — botão «Ligar firewall…» do Centro abre a janela gráfica do polkit-gnome; autorização dada às 19:02:19 e `pkexec` executado como root |
 | 11 | Atualizador no canal certo | **APROVADO** — `edition: nigor`, `ed25519-verified`, `up-to-date`, nada forçado |
 | 12 | Reinício de sessão | por testar |
 
@@ -61,3 +61,5 @@ SHA-256 `8a72c418448a9f2c0cb16da8ea26583ef7c76cd2b315696e2e1c40b1203e025d` (veri
     Arch/udisks monta os discos amovíveis em `/run/media/<utilizador>/<etiqueta>`. Resultado: ameaça detetada na pen,
     ficheiro fica no sítio («Isolamento recusado por caminho protegido»). Sugestão: excluir `/run/media/<uid>` (e
     `/media`, `/mnt`) da proteção. Além disso os discos amovíveis não entram nas raízes do tempo real (`rootCount: 4`).
+- Erro do Nigor encontrado e corrigido: `nigor-firewall estado` devolvia sempre `inactive` (o `nftables.service` do
+  Arch é oneshot), e o Centro mostrava «Desligada» com as regras carregadas desde o arranque.

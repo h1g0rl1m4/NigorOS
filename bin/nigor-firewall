@@ -49,6 +49,13 @@ EOF
 estado() {
     ativo=$(systemctl is-active nftables.service 2>/dev/null || true)
     arranque=$(systemctl is-enabled nftables.service 2>/dev/null || true)
+    # O nftables.service do Arch é oneshot sem RemainAfterExit: fica sempre «inactive» mesmo com as
+    # regras carregadas. Conta como ligado se está ativado e a última carga deste arranque correu bem
+    # (desativar faz disable + flush, por isso «enabled» distingue os dois casos).
+    if [ "$ativo" != active ] && [ "$arranque" = enabled ]; then
+        r=$(systemctl show nftables.service -p Result -p ExecMainStatus -p ExecMainExitTimestampMonotonic 2>/dev/null | tr '\n' ' ')
+        case "$r" in *"Result=success"*"ExecMainStatus=0"*) case "$r" in *"ExitTimestampMonotonic=0 "*) ;; *) ativo=active ;; esac ;; esac
+    fi
     if [ -r "$CONF" ] && grep -qx "$MARCA" "$CONF"; then origem=nigor
     elif [ -e "$CONF" ]; then origem=outro
     else origem=nenhum; fi
