@@ -15,7 +15,7 @@ SHA-256 `8a72c418448a9f2c0cb16da8ea26583ef7c76cd2b315696e2e1c40b1203e025d` (veri
 |---|---|---|
 | 1 | Abre sem pedir conta | **APROVADO** depois de `chmod 755 /opt` (antes falhava, ver erro 1) |
 | 2 | Login como opção | **APROVADO** — botão «Iniciar sessão» e cartão «Sessão» visíveis no painel local |
-| 3 | Lembrar-me / logout | «Lembrar-me» **APROVADO** depois de instalar `gnome-keyring` (o Nigor não tinha Secret Service): `auth-session.bin` gravado, sessão recuperada ao reiniciar a app. Logout e recuperação após novo login de sessão por testar |
+| 3 | Lembrar-me / logout | «Lembrar-me» **APROVADO** depois de instalar `gnome-keyring` (o Nigor não tinha Secret Service): `auth-session.bin` gravado, sessão recuperada ao reiniciar a app. Logout **APROVADO**: `auth-session.bin` apagado, a app volta e reabre no painel local com «Iniciar sessão». Recuperação após novo login do Nigor por testar (teste 12) |
 | 4 | Barra e Security Center ligados à edição Nigor | **APROVADO** — Centro mostra o mesmo que `cybersafe-nigor-status` (4 motores, «Proteção com limitações», alertas, «Atualizado (0.2.4-2)»); estado «indisponível» com serviço parado não repetido nesta ronda |
 | 5 | Quatro motores ativos | **APROVADO** (clamav, yara, hashDb, native = active) |
 | 6 | EICAR em tempo real | **APROVADO** — detetado e em quarentena em 23 s |
