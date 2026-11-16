@@ -314,6 +314,8 @@ void buildPages() {
                           {}, 0, 0, 1, TOGGLE});
         p.rows.push_back({"Mostrar grelha", "", "desktop", "show_grid", "",
                           {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Widgets", "relógio, CPU, memória, disco e bateria", "desktop", "widgets", "",
+                          {}, 0, 0, 1, TOGGLE});
         p.rows.push_back({"Tamanho dos ícones", "em píxeis", "desktop", "icon_size", "", {}, 32,
                           96, 8, STEPPER});
         p.rows.push_back({"Cor das etiquetas", "", "desktop", "label_color",

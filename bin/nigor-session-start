@@ -219,6 +219,12 @@ if [ -x /nigor/bin/nigor-clip ]; then
     nigor_startup_log "component_spawned name=nigor-clip pid=$!"
 fi
 
+# 5.28. Widgets do ambiente de trabalho (relógio e sistema); desligam-se nas Definições.
+if [ -x /nigor/bin/nigor-widgets ]; then
+    /nigor/bin/nigor-widgets >/tmp/nigor-widgets.log 2>&1 &
+    nigor_startup_log "component_spawned name=nigor-widgets pid=$!"
+fi
+
 # 5.3. Segundo ecrã: aplica o modo guardado e reaplica quando um cabo entra ou sai.
 if [ -x /nigor/bin/nigor-display ]; then
     /nigor/bin/nigor-display watch >/tmp/nigor-display.log 2>&1 &
