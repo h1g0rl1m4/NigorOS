@@ -9,7 +9,7 @@ RAIZ=$(cd "$(dirname "$0")/.." && pwd)
 C=${1:?componente}
 case "$C" in
     bar) FONTE=src/bar ;;
-    wm|settings|switcher|desktop|login|network|security|toast|wobbly|tray|display|menu) FONTE=src/$C ;;
+    wm|settings|switcher|desktop|login|network|security|toast|wobbly|tray|display|menu|osd) FONTE=src/$C ;;
     security-center) FONTE=src/security ;;
     *) echo "componente desconhecido: $C" >&2; exit 2 ;;
 esac
@@ -20,6 +20,7 @@ ALVO=/nigor/bin/nigor-$C
 [ -e "$ALVO.pre-redesign" ] || [ ! -e "$ALVO" ] || cp -a "$ALVO" "$ALVO.pre-redesign"
 install -m 755 "$NOVO" "$ALVO"
 # Fontes do componente e o desenho partilhado, para /nigor poder recompilar.
+mkdir -p "/nigor/$FONTE"
 cp -a "$RAIZ/$FONTE/." "/nigor/$FONTE/"
 cp -a "$RAIZ/src/ui/." /nigor/src/ui/
 install -m 644 "$RAIZ/Makefile" /nigor/Makefile
