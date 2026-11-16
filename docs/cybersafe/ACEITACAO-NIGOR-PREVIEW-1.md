@@ -15,7 +15,7 @@ SHA-256 `8a72c418448a9f2c0cb16da8ea26583ef7c76cd2b315696e2e1c40b1203e025d` (veri
 |---|---|---|
 | 1 | Abre sem pedir conta | **APROVADO** depois de `chmod 755 /opt` (antes falhava, ver erro 1) |
 | 2 | Login como opção | **APROVADO** — botão «Iniciar sessão» e cartão «Sessão» visíveis no painel local |
-| 3 | Lembrar-me / logout | por testar (precisa do utilizador) |
+| 3 | Lembrar-me / logout | «Lembrar-me» **APROVADO** depois de instalar `gnome-keyring` (o Nigor não tinha Secret Service): `auth-session.bin` gravado, sessão recuperada ao reiniciar a app. Logout e recuperação após novo login de sessão por testar |
 | 4 | Barra e Security Center ligados à edição Nigor | **APROVADO** — Centro mostra o mesmo que `cybersafe-nigor-status` (4 motores, «Proteção com limitações», alertas, «Atualizado (0.2.4-2)»); estado «indisponível» com serviço parado não repetido nesta ronda |
 | 5 | Quatro motores ativos | **APROVADO** (clamav, yara, hashDb, native = active) |
 | 6 | EICAR em tempo real | **APROVADO** — detetado e em quarentena em 23 s |
@@ -51,3 +51,9 @@ SHA-256 `8a72c418448a9f2c0cb16da8ea26583ef7c76cd2b315696e2e1c40b1203e025d` (veri
    (`cybersafe-assis`) que a janela: um `pkill` pelo nome derruba o serviço, que sai com código 0 e não é
    reiniciado pelo systemd (`Restart=on-failure`).
 8. O painel da app mostra «Cobertura do tempo real não confirmada» depois da saturação (coerente com o erro 2).
+9. O painel mostra «Filtro WFP do CyberSafe: unavailable — filtro WFP inativo» no Linux (termo do Windows).
+
+## Alterações feitas no Nigor nesta aceitação
+- `chmod 755 /opt` (era 775).
+- `gnome-keyring 51.1` + `gcr` + `gcr-4` instalados; ativação por D-Bus/socket systemd, sem alterar `nigor-session-start`.
+  Sem `pam_gnome_keyring`: o porta-chaves pede a senha na primeira utilização de cada sessão. Falta incluir na ISO.
