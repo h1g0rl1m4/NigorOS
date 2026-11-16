@@ -570,6 +570,9 @@ int selftest() {
           "safe com motores em falta não é proteção completa");
     check(sec::detail(on).rfind("2 de 4", 0) == 0, "conta os motores em falta");
     on.engines.clamav.state = on.engines.yara.state = cs::EngineState::Active;
+    check(sec::headline(on) != "Proteção completa" && sec::tone({on, {}}) != Tone::Good,
+          "sem prevenção confirmada não é proteção completa");
+    on.preventionConfirmed = true;
     check(sec::headline(on) == "Proteção completa" && sec::tone({on, {}}) == Tone::Good, "tudo ativo e safe");
     on.engines.yara.state = cs::EngineState::Unknown;
     check(sec::headline(on) != "Proteção completa" && sec::engineTone(on.engines.yara) == Tone::Neutral,

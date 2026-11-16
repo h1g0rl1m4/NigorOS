@@ -30,6 +30,9 @@
 #include <cstdarg>
 #include <cstring>
 #include <map>
+#include <set>
+#include <dirent.h>
+#include <fstream>
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <string>
@@ -129,6 +132,9 @@ struct Frame {
     bool bare = false;  // a aplicação desenha a sua própria barra de título
     int desktop = 0;    // área de trabalho (_NET_WM_DESKTOP)
     bool fullscreen = false;  // _NET_WM_STATE_FULLSCREEN: ocupa o ecrã inteiro, sem moldura
+    int game = -1;            // -1 por saber; 1 jogo (ver isGameWindow)
+    int reqW = 0, reqH = 0;   // tamanho que o cliente pediu (antes de o WM o ajustar à área útil)
+    bool gameOptOut = false;  // o jogo pediu para sair do ecrã inteiro: não voltar a forçar
     int snap = 0;             // zona de encaixe (Snap) atual; 0 = livre
 };
 
@@ -332,6 +338,7 @@ bool readBarVisibility() {
 void updateConfinement();
 void setFullscreen(Frame& f, bool on);
 void gameMode(Window client, bool on);
+void considerGame(Frame& f);
 // Átomos _NIGOR_BAR_HIDDEN_<x>_<y> (barras dos ecrãs secundários), com cache.
 std::map<Atom, bool> gBarAtomCache;
 bool isSecondaryBarAtom(Atom a) {
@@ -612,6 +619,7 @@ void toggleMaximize(Window c) {
     } else {
         saveRestoreGeometry(f);
         applyMaximized(f);
+        considerGame(f);
     }
 }
 
@@ -808,6 +816,7 @@ void frameWindow(Window c) {
     int bw = bwOf(f), tbh = tbhOf(f);
     f.w = wa.width + 2 * bw;
     f.h = wa.height + tbh + 2 * bw;
+    f.reqW = wa.width; f.reqH = wa.height;
     XSizeHints hints{}; long supplied = 0;
     bool userPos = XGetWMNormalHints(dpy, c, &hints, &supplied) &&
                    (hints.flags & USPosition);
@@ -873,6 +882,7 @@ void frameWindow(Window c) {
             XFree(p);
         }
         if (wantsFull) setFullscreen(frames[c], true);
+        else considerGame(frames[c]);
     }
     dbg("framed 0x%lx %dx%d", c, f.w, f.h);
 }
@@ -1112,6 +1122,128 @@ void setFullscreen(Frame& f, bool on) {
     XFlush(dpy);
 }
 
+// ---------- jogos que não pedem ecrã inteiro ----------
+// Muitos jogos (Proton, Minecraft, Horizon) abrem uma janela sem moldura do tamanho do
+// ecrã ou maximizada, sem _NET_WM_STATE_FULLSCREEN: a barra ficava por cima e a barra de
+// título à vista. A geometria não chega (o Claude e os browsers também cobrem o ecrã), por
+// isso conta a identidade: Steam/Wine, uma app com Categories=Game que não seja lançador,
+// ou um processo lançado por um lançador de jogos.
+const std::set<std::string> kGameLaunchers = {
+    "steam", "steamwebhelper", "heroic", "lutris", "curseforge", "com.overwolf.curseforge",
+    "overwolf", "minecraft-launcher", "horizon-launcher", "itch", "bottles", "minigalaxy",
+    "prismlauncher", "gamehub"};
+std::string lowerStr(std::string v) {
+    for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
+    return v;
+}
+bool isLauncherName(const std::string& n) { return kGameLaunchers.count(lowerStr(n)) > 0; }
+// Pura (testada no --selftest).
+bool gameIdentity(const std::string& cls, const std::string& inst, const std::vector<std::string>& ancestors,
+                  bool steamEnv, bool wine, const std::set<std::string>& gameClasses) {
+    if (isLauncherName(cls) || isLauncherName(inst)) return false;
+    if (steamEnv || wine) return true;
+    if (lowerStr(inst).rfind("steam_app_", 0) == 0) return true;
+    if (gameClasses.count(lowerStr(cls)) || gameClasses.count(lowerStr(inst))) return true;
+    for (const auto& a : ancestors) if (isLauncherName(a)) return true;
+    return false;
+}
+// Categories=Game nos .desktop: StartupWMClass, nome do ficheiro e executável, em minúsculas.
+std::set<std::string> scanGameDesktops() {
+    std::set<std::string> out;
+    const char* home = getenv("HOME");
+    const std::string h = home ? home : "";
+    for (const std::string& dir : {std::string("/usr/share/applications"), h + "/.local/share/applications",
+                                  std::string("/var/lib/flatpak/exports/share/applications"),
+                                  h + "/.local/share/flatpak/exports/share/applications"}) {
+        DIR* d = opendir(dir.c_str());
+        if (!d) continue;
+        while (dirent* e = readdir(d)) {
+            std::string name = e->d_name;
+            if (name.size() < 9 || name.compare(name.size() - 8, 8, ".desktop")) continue;
+            std::ifstream in(dir + "/" + name);
+            std::string line, wm, exec;
+            bool game = false;
+            while (std::getline(in, line)) {
+                if (line.rfind("[", 0) == 0 && line != "[Desktop Entry]") break;
+                if (line.rfind("Categories=", 0) == 0) game = (";" + line.substr(11) + ";").find(";Game;") != std::string::npos;
+                else if (line.rfind("StartupWMClass=", 0) == 0) wm = line.substr(15);
+                else if (line.rfind("Exec=", 0) == 0) exec = line.substr(5);
+            }
+            if (!game) continue;
+            out.insert(lowerStr(name.substr(0, name.size() - 8)));
+            if (!wm.empty()) out.insert(lowerStr(wm));
+            exec = exec.substr(0, exec.find(' '));
+            exec.erase(std::remove(exec.begin(), exec.end(), '"'), exec.end());
+            if (!exec.empty()) out.insert(lowerStr(exec.substr(exec.rfind('/') + 1)));
+        }
+        closedir(d);
+    }
+    return out;
+}
+const std::set<std::string>& gameDesktops() {
+    static std::set<std::string> cache;
+    static time_t at = 0;
+    if (time(nullptr) - at > 60) { cache = scanGameDesktops(); at = time(nullptr); }   // apps novas sem reiniciar
+    return cache;
+}
+std::string exeName(long pid) {
+    char buf[4096];
+    const ssize_t n = readlink(("/proc/" + std::to_string(pid) + "/exe").c_str(), buf, sizeof buf - 1);
+    if (n <= 0) return "";
+    std::string p(buf, (size_t)n);
+    if (p.size() > 10 && p.compare(p.size() - 10, 10, " (deleted)") == 0) p.resize(p.size() - 10);
+    return p.substr(p.rfind('/') + 1);
+}
+long parentPid(long pid) {
+    std::ifstream st("/proc/" + std::to_string(pid) + "/stat");
+    std::string all((std::istreambuf_iterator<char>(st)), {});
+    const size_t r = all.rfind(')');
+    if (r == std::string::npos) return 0;
+    char state; long ppid = 0;
+    return sscanf(all.c_str() + r + 1, " %c %ld", &state, &ppid) == 2 ? ppid : 0;
+}
+bool isGameWindow(Window c) {
+    std::string cls, inst;
+    XClassHint ch{};
+    if (XGetClassHint(dpy, c, &ch)) {
+        if (ch.res_name) { inst = ch.res_name; XFree(ch.res_name); }
+        if (ch.res_class) { cls = ch.res_class; XFree(ch.res_class); }
+    }
+    long pid = 0;
+    {
+        Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+        if (XGetWindowProperty(dpy, c, XInternAtom(dpy, "_NET_WM_PID", False), 0, 1, False, XA_CARDINAL,
+                               &got, &fmt, &n, &after, &p) == Success && p && n) pid = *(long*)p;
+        if (p) XFree(p);
+    }
+    bool steamEnv = false, wine = false;
+    std::vector<std::string> ancestors;
+    if (pid > 1) {
+        std::ifstream env("/proc/" + std::to_string(pid) + "/environ");
+        std::string var;
+        while (std::getline(env, var, '\0'))
+            if ((var.rfind("SteamAppId=", 0) == 0 || var.rfind("SteamGameId=", 0) == 0) &&
+                var.substr(var.find('=') + 1) != "" && var.substr(var.find('=') + 1) != "0") steamEnv = true;
+        const std::string exe = lowerStr(exeName(pid));
+        wine = exe.find("wine") != std::string::npos ||
+               (exe.size() > 4 && exe.compare(exe.size() - 4, 4, ".exe") == 0);
+        for (long p = parentPid(pid), i = 0; p > 1 && i < 32; p = parentPid(p), i++) ancestors.push_back(exeName(p));
+    }
+    const bool game = gameIdentity(cls, inst, ancestors, steamEnv, wine, gameDesktops());
+    dbg("jogo? 0x%lx %s/%s steam=%d wine=%d -> %d", c, inst.c_str(), cls.c_str(), steamEnv, wine, game);
+    return game;
+}
+// Jogo que ocupa o monitor (maximizado ou do tamanho do ecrã) passa a ecrã inteiro:
+// sem barra de título, por cima da barra de tarefas, modo de jogo e rato preso ao ecrã.
+void considerGame(Frame& f) {
+    if (f.fullscreen || f.gameOptOut || f.minimized) return;
+    if (f.game < 0) f.game = isGameWindow(f.client) ? 1 : 0;
+    if (!f.game) return;
+    const auto m = nigor_display::containing(dpy, {f.x, f.y, f.w, f.h});
+    // Conta o tamanho pedido: o WM já o encolheu para caber com a barra e a barra de título.
+    if (f.maximized || (f.reqW >= m.w && f.reqH >= m.h - gBarH - gTitlebarH)) setFullscreen(f, true);
+}
+
 // Enquanto a janela ativa está em ecrã inteiro (_NET_WM_STATE_FULLSCREEN, o que os
 // jogos pedem), o rato não sai desse ecrã. Só o pedido explícito conta: uma janela
 // sem moldura maximizada (Electron, browsers) também cobre o ecrã e não é um jogo. Barreiras XFixes: não roubam o rato
@@ -1270,6 +1402,7 @@ void handleClientMessage(XClientMessageEvent& ev) {
         if (it == frames.end()) return;
         if (s1 == aFullscreen || s2 == aFullscreen) {
             const bool on = s == 1 || (s == 2 && !it->second.fullscreen);
+            if (!on) it->second.gameOptOut = true;   // F11 do jogo: respeitar a janela
             setFullscreen(it->second, on);
             return;
         }
@@ -1378,6 +1511,17 @@ static int selftest() {
         check(activationRestores(f, 1, 0x10), "ativar: hora X com volta do contador");
         f.minimizedAt = 0;
         check(!activationRestores(f, 1, 5000), "ativar: hora da minimização desconhecida não repõe");
+    }
+    {
+        const std::set<std::string> desks = {"horizon", "sober", "minecraft-launcher", "steam"};
+        check(gameIdentity("horizon", "horizon", {}, false, false, desks), "jogo: app com Categories=Game");
+        check(!gameIdentity("Horizon-launcher", "horizon-launcher", {}, false, false, desks), "jogo: lançador não é jogo");
+        check(!gameIdentity("Steam", "steam", {}, false, false, desks), "jogo: cliente Steam não é jogo");
+        check(gameIdentity("java", "java", {"bash", "minecraft-launcher"}, false, false, desks), "jogo: lançado por um lançador");
+        check(gameIdentity("x", "steam_app_1234", {}, false, false, {}), "jogo: steam_app_*");
+        check(gameIdentity("Game.exe", "game.exe", {}, true, false, {}), "jogo: SteamAppId no ambiente");
+        check(!gameIdentity("com.anthropic.Claude", "com.anthropic.claude", {"systemd"}, false, false, desks),
+              "jogo: Claude maximizado não é jogo");
     }
     printf("wm selftest: %d falhas\n", fails);
     return fails ? 1 : 0;
@@ -1571,6 +1715,7 @@ int main(int argc, char** argv) {
                 unsigned m = ev.xconfigurerequest.value_mask;
                 int nw = (m & CWWidth) ? ev.xconfigurerequest.width : f.w - 2 * bwOf(f);
                 int nh = (m & CWHeight) ? ev.xconfigurerequest.height : f.h - tbhOf(f) - 2 * bwOf(f);
+                f.reqW = nw; f.reqH = nh;
                 if (f.maximized) {
                     f.rx = (m & CWX) ? ev.xconfigurerequest.x : f.rx;
                     f.ry = (m & CWY) ? ev.xconfigurerequest.y : f.ry;
@@ -1582,6 +1727,7 @@ int main(int argc, char** argv) {
                                        nh + tbhOf(f) + 2 * bwOf(f),
                                        false, (m & (CWWidth | CWHeight)) != 0);
                 }
+                considerGame(f);   // jogo que passa a ocupar o ecrã (sem moldura do tamanho do monitor)
                 break;
             }
             case UnmapNotify: {

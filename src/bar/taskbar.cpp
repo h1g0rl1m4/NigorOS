@@ -1425,6 +1425,7 @@ void drawBar() {
 }
 
 void updateBarGeometry();
+bool activeIsFullscreen();
 
 void setAutoHidden(bool hidden) {
     if (barHidden() == hidden) return;
@@ -1450,7 +1451,8 @@ void updateAutoHide() {
     const bool atBarEdge = onMonitor && (barPos == "top" ? rootY < 1 : rootY >= screenH - 1);
     const bool overVisibleBar = !barHidden() && onMonitor &&
         (barPos == "top" ? rootY < barH : rootY >= screenH - barH);
-    if (atBarEdge || overVisibleBar) {
+    // Num jogo em ecrã inteiro o rato encosta à borda a toda a hora: a barra não aparece.
+    if ((atBarEdge || overVisibleBar) && !activeIsFullscreen()) {
         autoHideAwayTiming = false;
         setAutoHidden(false);
         return;
@@ -1540,7 +1542,7 @@ void updateBarGeometry() {
     wc.width = screenW;
     wc.height = barH;
     XConfigureWindow(dpy, barWin, CWX | CWY | CWWidth | CWHeight, &wc);
-    if (!hidden) XRaiseWindow(dpy, barWin);
+    if (!hidden && !activeIsFullscreen()) XRaiseWindow(dpy, barWin);   // nunca por cima de um jogo
     unsigned long autoValue = autoHide ? 1 : 0;
     const Atom autoAtom = XInternAtom(dpy, "_NIGOR_BAR_AUTO_HIDE", False);
     Atom type; int format; unsigned long count, after; unsigned char* data=nullptr;
