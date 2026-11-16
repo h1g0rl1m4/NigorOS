@@ -762,7 +762,7 @@ class SecurityCenter {
         drawService(x0, cw, y);
         drawFirewall(x0, cw, y);
         item("Dependências e motores", "cybersafe-linux-diagnose");
-        item("Canal de atualizações", "cybersafe-linux-update prefs --stable | --experimental");
+        item("Canal de atualizações", (sec::updateBinary().substr(9) + " prefs --stable | --experimental"));
         item("Avisos", "Ameaças e quarentenas aparecem como notificação do NigorOS (canto inferior direito); "
                        "clicar abre este Centro. Com a aplicação CyberSafe aberta, é ela que avisa.");
     }
@@ -1125,6 +1125,7 @@ int selftest() {
 
 int main(int argc, char** argv) {
     ClientConfig cfg;
+    cfg.updateBinary = sec::updateBinary();
     bool selfTest = false;
     std::string shots;
     std::optional<Tab> startTab;

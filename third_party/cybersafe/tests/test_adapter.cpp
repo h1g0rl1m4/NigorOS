@@ -51,6 +51,8 @@ static void testUnknownIsNotSafe() {
   CHECK(r.value->engines.native.state == EngineState::Unknown);
   CHECK(!r.value->latestScan.has_value());
   CHECK(!fullyProtected(*r.value));
+  auto active = parseStatus(R"({"version":1,"serviceRunning":true,"protection":{"status":"safe","enabled":true},"engines":{"clamav":"active","yara":"active","hashDb":"active","native":"active"},"monitoring":{"mode":"post-write","preventionConfirmed":false,"queueDepth":3,"rootCount":2}})");
+  CHECK(active.ok() && !fullyProtected(*active.value));
   // Contagem desconhecida não é «limpa».
   auto partial = parseStatus(R"({"version":1,"latestScan":{"status":"completed","filesAnalyzed":2}})");
   CHECK(partial.ok() && !partial.value->latestScan->clean());
@@ -118,6 +120,17 @@ static void testProcesses() {
 
   cfg.updateBinary = fixtures + "/sem-atualizador";
   CHECK(Client(cfg).updates().error.kind == ErrorKind::NotInstalled);
+  cfg.updateBinary = script("update-flow.sh", "case \"$1\" in\n"
+    "download) printf '{\"schema\":1,\"state\":\"available\",\"download\":{\"state\":\"verified\"}}';;\n"
+    "install) [ \"$2\" = --consent ] && [ \"$3\" = --graphical ] && [ \"$4\" = --sha256=$(printf 'a%.0s' $(seq 1 64)) ] || exit 2; "
+    "printf '{\"schema\":1,\"state\":\"available\",\"install\":{\"state\":\"terminal-requested\",\"ok\":false}}';;\n"
+    "*) exit 1;;\nesac");
+  auto download = Client(cfg).downloadUpdate();
+  CHECK(download.ok() && download.value->downloadState == "verified");
+  CHECK(Client(cfg).requestUpdateInstall(std::string(64, 'a'), false).error.kind == ErrorKind::Refused);
+  CHECK(Client(cfg).requestUpdateInstall("--unsafe", true).error.kind == ErrorKind::Refused);
+  auto request = Client(cfg).requestUpdateInstall(std::string(64, 'a'), true);
+  CHECK(request.ok() && request.value->installState == "terminal-requested");
 }
 
 static void testPoller() {

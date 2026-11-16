@@ -184,14 +184,19 @@ inline std::optional<std::string> loadUpdateCache(long maxAgeSeconds) {
     std::fclose(f);
     return out;
 }
+// Edição Nigor: cybersafe-nigor-update; a edição Linux genérica só tem cybersafe-linux-update.
+inline std::string updateBinary() {
+    static const char* nigor = "/usr/bin/cybersafe-nigor-update";
+    return access(nigor, X_OK) == 0 ? nigor : cs::ClientConfig{}.updateBinary;
+}
 // Consulta o canal (bloqueia até ao timeout do adaptador: chamar numa thread de trabalho).
 inline cs::Result<cs::UpdateStatus> checkUpdates(const cs::ClientConfig& cfg) {
-    const auto p = cs::runProcess({cfg.updateBinary, "check"}, cfg.statusTimeout);
-    if (p.spawnFailed) return {std::nullopt, {cs::ErrorKind::NotInstalled, "Atualizador Linux não instalado."}};
+    const auto p = cs::runProcess({cfg.updateBinary, "check"}, std::chrono::seconds(65));
+    if (p.spawnFailed) return {std::nullopt, {cs::ErrorKind::NotInstalled, "Atualizador CyberSafe não instalado."}};
     if (p.timedOut) return {std::nullopt, {cs::ErrorKind::Timeout, "O atualizador não respondeu a tempo."}};
     auto r = cs::parseUpdate(p.out);
     // Só o atualizador oficial alimenta a cache (os ensaios com --update-binary não).
-    if (r.ok() && cfg.updateBinary == cs::ClientConfig{}.updateBinary) saveUpdateCache(p.out);
+    if (r.ok() && cfg.updateBinary == updateBinary()) saveUpdateCache(p.out);
     return r;
 }
 
@@ -256,7 +261,9 @@ class AlertTracker {
 // A janela da app CyberSafe (processo principal do Electron, sem argumentos) já
 // envia os seus avisos; com ela aberta o NigorOS não repete.
 inline bool appWindowOpen() {
-    static const std::string app = "/opt/cybersafe-assistant-linux-lite/cybersafe-assistant-linux-lite";
+    // Edição Nigor e edição Linux genérica (o executável tem o mesmo nome nas duas).
+    static const std::string apps[] = {"/opt/cybersafe-assistant-nigor/cybersafe-assistant-linux-lite",
+                                       "/opt/cybersafe-assistant-linux-lite/cybersafe-assistant-linux-lite"};
     DIR* d = opendir("/proc");
     if (!d) return false;
     bool found = false;
@@ -268,7 +275,9 @@ inline bool appWindowOpen() {
         const size_t n = std::fread(buf, 1, sizeof buf, f);
         std::fclose(f);
         // cmdline = "caminho\0" e nada mais
-        if (n == app.size() + 1 && !std::memcmp(buf, app.c_str(), app.size() + 1)) { found = true; break; }
+        for (const auto& app : apps)
+            if (n == app.size() + 1 && !std::memcmp(buf, app.c_str(), app.size() + 1)) found = true;
+        if (found) break;
     }
     closedir(d);
     return found;

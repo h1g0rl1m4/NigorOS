@@ -636,6 +636,7 @@ int selftest() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    config.updateBinary = sec::updateBinary();
     if (argc > 1 && !std::strcmp(argv[1], "--selftest")) return selftest();
     return run(argc, argv);
 }
