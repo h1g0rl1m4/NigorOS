@@ -44,7 +44,11 @@
 using namespace cybersafe;
 namespace sec = nigor_security;
 
-constexpr const char* kToast = "/nigor/bin/nigor-toast";
+// NIGOR_FIREWALL só para ensaios antes de instalar.
+inline std::string firewallBinary() {
+    const char* t = std::getenv("NIGOR_FIREWALL");
+    return t && *t == '/' ? t : "/nigor/bin/nigor-firewall";
+}
 constexpr const char* kZenity = "/usr/bin/zenity";
 constexpr const char* kXterm = "/usr/bin/xterm";
 
@@ -219,6 +223,7 @@ class SecurityCenter {
     int run(bool selfTest) {
         if (startTab) tab_ = *startTab;
         refreshUnit();
+        refreshFirewall();
         const int xfd = ConnectionNumber(dpy_);
         int frames = 0;
         while (!quit_) {
@@ -271,6 +276,8 @@ class SecurityCenter {
     nigor_text::Font font_, bold_, title_, small_;
     struct Pix { unsigned long bg, surface, surfaceHi, fg, muted, accent, accentFill, ok, warn, crit, outline, sheen; } c_{};
     int w_ = 880, h_ = 600;
+    int dy_ = 0, bottom_ = 0, scroll_ = 0, maxScroll_ = 0;
+    Tab scrollTab_ = Tab::Overview;
     Tab tab_ = Tab::Overview;
     bool quit_ = false, dirty_ = true, polling_ = false;
     std::vector<Button> buttons_;
@@ -282,6 +289,8 @@ class SecurityCenter {
     std::string jobMessage_;
     sec::UnitState unit_;
     std::string unitMessage_;
+    std::string fwService_, fwProfile_, fwMessage_;
+    bool fwBad_ = false, fwBusy_ = false, fwConfirm_ = false;
     bool unitBad_ = false, unitBusy_ = false, unitConfirm_ = false;
     bool jobBad_ = false;
     std::optional<std::string> scanId_;
@@ -328,12 +337,15 @@ class SecurityCenter {
     }
 
     // ── desenho (sobre um pixmap; copiado de uma vez para a janela) ──
+    // dy_: deslocamento do conteúdo (scroll); bottom_: fundo do conteúdo sem deslocamento.
     void rect(int x, int y, int w, int h, unsigned long ink, int radius = nigor_appearance::r0) {
-        ember::rounded(dpy_, d_, gc_, x, y, w, h, radius, ink);
+        bottom_ = std::max(bottom_, y + h);
+        ember::rounded(dpy_, d_, gc_, x, y + dy_, w, h, radius, ink);
     }
     void text(int x, int top, const std::string& s, unsigned long ink, const nigor_text::Font& f, int maxW = 1 << 20) {
+        bottom_ = std::max(bottom_, top + f.height());
         XSetForeground(dpy_, gc_, ink);
-        nigor_text::draw(dpy_, d_, gc_, f, x, top + f.ascent, nigor_text::fit(dpy_, f, s, maxW));
+        nigor_text::draw(dpy_, d_, gc_, f, x, top + dy_ + f.ascent, nigor_text::fit(dpy_, f, s, maxW));
     }
     // Texto partido por palavras; devolve o y seguinte.
     int para(int x, int y, const std::string& s, unsigned long ink, const nigor_text::Font& f, int maxW, int maxLines = 4) {
@@ -359,7 +371,7 @@ class SecurityCenter {
         const int w = nigor_text::width(dpy_, font_, label) + 2 * s4, h = font_.height() + 2 * s2;
         rect(x, y, w, h, enabled ? (primary ? c_.accentFill : c_.surfaceHi) : c_.surface, r1);
         text(x + s4, y + s2, label, enabled ? c_.fg : c_.muted, font_);
-        if (enabled) buttons_.push_back({x, y, w, h, id});
+        if (enabled) buttons_.push_back({x, y + dy_, w, h, id});
         return w;
     }
     int buttonH() const { return font_.height() + 2 * nigor_appearance::s2; }
@@ -395,6 +407,9 @@ class SecurityCenter {
             y += rowH + s1;
         }
         const int x0 = nav + s5, cw = w_ - x0 - s5;
+        if (tab_ != scrollTab_) { scroll_ = 0; scrollTab_ = tab_; }
+        dy_ = -scroll_;
+        bottom_ = 0;
         auto snap = poller_->latest();
         if (!snap) text(x0, s5, "A consultar o CyberSafe…", c_.muted, bold_);
         else switch (tab_) {
@@ -404,6 +419,16 @@ class SecurityCenter {
             case Tab::History: drawHistory(x0, cw, *snap); break;
             case Tab::Updates: drawUpdates(x0, cw); break;
             case Tab::Settings: drawSettings(x0, cw); break;
+        }
+        dy_ = 0;
+        // O conteúdo que subiu não pisa a margem de cima; o fim fica alcançável.
+        rect(nav, 0, w_ - nav, s3, c_.bg);
+        rect(0, 0, w_, 3, c_.accentFill);
+        maxScroll_ = std::max(0, bottom_ + s5 - h_);
+        if (scroll_ > maxScroll_) { scroll_ = maxScroll_; dirty_ = true; }
+        if (maxScroll_ > 0) {   // indicador discreto de posição
+            const int track = h_ - 2 * s3, thumb = std::max(24, track * h_ / (bottom_ + s5));
+            rect(w_ - 5, s3 + (track - thumb) * scroll_ / maxScroll_, 3, thumb, c_.surfaceHi, 1);
         }
         XCopyArea(dpy_, buf, win_, gc_, 0, 0, w_, h_, 0, 0);
         XFreePixmap(dpy_, buf);
@@ -422,8 +447,8 @@ class SecurityCenter {
         y += title_.height() + nigor_appearance::s2;
         y = para(x0, y, s.error.message + " O estado é desconhecido: não se assume proteção.", c_.muted, font_, cw);
         if (!missing && s.error.kind == ErrorKind::Offline)
-            y = para(x0, y, "Abra a aplicação CyberSafe ou inicie o serviço em segundo plano: "
-                            "systemctl --user start cybersafe-linux.service", c_.muted, font_, cw);
+            y = para(x0, y, "Abra a aplicação CyberSafe ou ligue a proteção em segundo plano em Definições.",
+                     c_.muted, font_, cw);
         y += nigor_appearance::s3;
         const int w = button(x0, y, "Atualizar", "refresh", !polling_);
         button(x0 + w + nigor_appearance::s2, y, "Abrir CyberSafe", "open");
@@ -684,6 +709,7 @@ class SecurityCenter {
             y = para(x0, y, cmd, c_.muted, font_, cw, 2) + s2;
         };
         drawService(x0, cw, y);
+        drawFirewall(x0, cw, y);
         item("Dependências e motores", "cybersafe-linux-diagnose");
         item("Canal de atualizações", "cybersafe-linux-update prefs --stable | --experimental");
         item("Avisos", "Ameaças e quarentenas aparecem como notificação do NigorOS (canto inferior direito); "
@@ -726,6 +752,74 @@ class SecurityCenter {
         }
         if (!msg.empty()) y = para(x0, y, msg, bad ? c_.crit : c_.fg, font_, cw, 2);
         y += s4;
+    }
+    // Firewall: estado sem privilégios; ativar/desativar só com confirmação e autorização (polkit).
+    void drawFirewall(int x0, int cw, int& y) {
+        using namespace nigor_appearance;
+        std::string service, profile, msg; bool bad = false, busy = false, confirm = false, known = false;
+        {
+            std::lock_guard l(jobM_);
+            service = fwService_; profile = fwProfile_; msg = fwMessage_; bad = fwBad_; busy = fwBusy_;
+            confirm = fwConfirm_; known = !fwService_.empty();
+        }
+        const bool on = service == "active";
+        text(x0, y, "Firewall (nftables)", c_.fg, bold_, cw);
+        y += lh();
+        const std::string state = !known ? "A consultar…"
+            : access(firewallBinary().c_str(), X_OK) != 0 ? "O nigor-firewall não está instalado."
+            : on ? (profile == "nigor" ? "Ligada com o perfil de secretária do NigorOS." : "Ligada com regras próprias deste computador.")
+                 : "Desligada: qualquer programa que abra uma porta fica visível na rede.";
+        y = para(x0, y, state, on ? c_.ok : c_.warn, font_, cw, 2);
+        y = para(x0, y, "Perfil de secretária: bloqueia ligações que chegam sem serem pedidas e deixa sair tudo "
+                        "(navegar, jogar e atualizar continuam iguais). Pede a palavra-passe de administrador.",
+                 c_.muted, small_, cw, 3) + s2;
+        if (access(firewallBinary().c_str(), X_OK) == 0 && known) {
+            if (confirm) {
+                rect(x0, y, cw, buttonH() + 2 * s3, c_.surface, r1);
+                const int w = button(x0 + s3, y + s3, on ? "Sim, desligar a firewall" : "Sim, ligar com o perfil de secretária",
+                                     on ? "fw-off-yes" : "fw-on-yes", !busy, true);
+                button(x0 + s3 + w + s2, y + s3, "Cancelar", "fw-no");
+                y += buttonH() + 2 * s3 + s2;
+            } else {
+                button(x0, y, busy ? "A aguardar autorização…" : on ? "Desligar firewall…" : "Ligar firewall…", "fw-ask", !busy, !on);
+                y += buttonH() + s2;
+            }
+        }
+        if (!msg.empty()) y = para(x0, y, msg, bad ? c_.crit : c_.fg, font_, cw, 2);
+        y += s4;
+    }
+    void readFirewall(const std::string& json) {
+        const auto j = JsonParser::parse(json);
+        const auto str = [&](const char* k) {
+            const Json* v = j ? j->get(k) : nullptr;
+            return v && v->str() ? *v->str() : std::string();
+        };
+        fwService_ = str("service").empty() ? "unknown" : str("service");
+        fwProfile_ = str("profile");
+    }
+    void refreshFirewall() {
+        background([this] {
+            const auto p = runProcess({firewallBinary(), "estado"}, std::chrono::seconds(5));
+            std::lock_guard l(jobM_);
+            readFirewall(p.out);
+        });
+    }
+    void changeFirewall(bool on) {
+        { std::lock_guard l(jobM_); fwBusy_ = true; fwConfirm_ = false; fwMessage_.clear(); }
+        background([this, on] {
+            // pkexec mostra o pedido de palavra-passe do agente polkit da sessão.
+            const auto p = runProcess({"/usr/bin/pkexec", firewallBinary(), on ? "ativar" : "desativar"}, std::chrono::minutes(3));
+            const auto st = runProcess({firewallBinary(), "estado"}, std::chrono::seconds(5));
+            std::lock_guard l(jobM_);
+            fwBusy_ = false;
+            readFirewall(st.out);
+            fwBad_ = p.exitCode != 0;
+            fwMessage_ = p.exitCode == 0 ? (on ? "Firewall ligada. Fica ligada nos próximos arranques." : "Firewall desligada.")
+                       : p.exitCode == 126 ? "Autorização recusada ou cancelada. Nada mudou."
+                       : p.exitCode == 127 ? "Sem agente de autorização na sessão (polkit). Nada mudou."
+                       : p.timedOut ? "O pedido de autorização expirou. Nada mudou."
+                       : "A firewall recusou o perfil; as regras anteriores ficaram como estavam.";
+        });
     }
     void refreshUnit() {
         background([this] {
@@ -837,6 +931,11 @@ class SecurityCenter {
         else if (e.type == ConfigureNotify) {
             if (e.xconfigure.width != w_ || e.xconfigure.height != h_) { w_ = e.xconfigure.width; h_ = e.xconfigure.height; dirty_ = true; }
         } else if (e.type == PropertyNotify && nigor_appearance::changed(dpy_, e)) { loadTheme(); dirty_ = true; }
+        else if (e.type == ButtonPress && (e.xbutton.button == Button4 || e.xbutton.button == Button5)) {
+            const int step = 3 * lh();
+            scroll_ = std::clamp(scroll_ + (e.xbutton.button == Button5 ? step : -step), 0, maxScroll_);
+            dirty_ = true;
+        }
         else if (e.type == ButtonPress && e.xbutton.button == Button1) {
             for (auto& b : buttons_)
                 if (e.xbutton.x >= b.x && e.xbutton.x < b.x + b.w && e.xbutton.y >= b.y && e.xbutton.y < b.y + b.h) { click(b.id); break; }
@@ -878,7 +977,7 @@ class SecurityCenter {
         });
     }
     void click(const std::string& id) {
-        for (auto& [t, label] : kTabs) if (id == std::string("tab:") + label) { tab_ = t; if (t == Tab::Settings) refreshUnit(); return; }
+        for (auto& [t, label] : kTabs) if (id == std::string("tab:") + label) { tab_ = t; if (t == Tab::Settings) { refreshUnit(); refreshFirewall(); } return; }
         if (id == "refresh") poller_->refreshNow();
         else if (id == "open") { if (!client_.openApp()) setJob("Não foi possível abrir o CyberSafe.", true); }
         else if (id == "pick-file") pick(false);
@@ -922,7 +1021,11 @@ class SecurityCenter {
                               : "Cancelamento falhou: " + r.error.message, !r.ok());
                 poller_->refreshNow();
             });
-        } else if (id == "unit-enable") { std::lock_guard l(jobM_); unitConfirm_ = true; }
+        } else if (id == "fw-ask") { std::lock_guard l(jobM_); fwConfirm_ = true; }
+        else if (id == "fw-no") { std::lock_guard l(jobM_); fwConfirm_ = false; }
+        else if (id == "fw-on-yes") changeFirewall(true);
+        else if (id == "fw-off-yes") changeFirewall(false);
+        else if (id == "unit-enable") { std::lock_guard l(jobM_); unitConfirm_ = true; }
         else if (id == "unit-enable-no") { std::lock_guard l(jobM_); unitConfirm_ = false; }
         else if (id == "unit-enable-yes") changeUnit({"enable", "--now"}, "Ligado: o serviço arranca sempre que iniciar sessão.");
         else if (id == "unit-disable") changeUnit({"disable", "--now"}, "Desligado: o serviço já não arranca sozinho.");

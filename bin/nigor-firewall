@@ -1,0 +1,86 @@
+#!/bin/sh
+# Firewall de secretária do NigorOS (nftables). Nada muda sem um pedido explícito.
+#
+#   nigor-firewall estado          JSON curto, sem privilégios (o que a interface mostra)
+#   nigor-firewall perfil          imprime as regras que «ativar» instalaria
+#   pkexec nigor-firewall ativar    instala o perfil em /etc/nftables.conf (o anterior fica em
+#                                   /etc/nftables.conf.pre-nigor), valida e liga o nftables.service
+#   pkexec nigor-firewall desativar desliga o nftables.service e limpa as regras ativas
+#
+# Perfil: entradas não pedidas bloqueadas, saídas livres, encaminhamento bloqueado.
+# O SSH só fica aberto se o sshd estiver ativado neste computador.
+set -eu
+CONF=/etc/nftables.conf
+MARCA="# perfil: nigor-secretaria"
+
+perfil() {
+    ssh=""
+    if systemctl is-enabled --quiet sshd 2>/dev/null; then
+        ssh='    tcp dport ssh accept comment "sshd ativado neste computador"'
+    fi
+    cat <<EOF
+#!/usr/bin/nft -f
+$MARCA
+# Gerado por nigor-firewall. Entradas não pedidas: bloqueadas. Saídas: livres.
+
+destroy table inet filter
+table inet filter {
+  chain input {
+    type filter hook input priority filter
+    policy drop
+
+    ct state invalid drop comment "ligações inválidas"
+    ct state { established, related } accept comment "respostas ao que este computador pediu"
+    iif lo accept comment "local"
+    meta l4proto { icmp, icmpv6 } accept comment "ping e IPv6 (vizinhança, routers)"
+    ip6 saddr fe80::/10 udp dport 546 accept comment "cliente DHCPv6"
+$ssh
+    pkttype host limit rate 5/second counter reject with icmpx type admin-prohibited
+    counter
+  }
+  chain forward {
+    type filter hook forward priority filter
+    policy drop
+  }
+}
+EOF
+}
+
+estado() {
+    ativo=$(systemctl is-active nftables.service 2>/dev/null || true)
+    arranque=$(systemctl is-enabled nftables.service 2>/dev/null || true)
+    if [ -r "$CONF" ] && grep -qx "$MARCA" "$CONF"; then origem=nigor
+    elif [ -e "$CONF" ]; then origem=outro
+    else origem=nenhum; fi
+    printf '{"version":1,"service":"%s","atLogin":"%s","profile":"%s","ssh":%s}\n' \
+        "${ativo:-unknown}" "${arranque:-unknown}" "$origem" \
+        "$(systemctl is-enabled --quiet sshd 2>/dev/null && echo true || echo false)"
+}
+
+raiz() { [ "$(id -u)" = 0 ] || { echo "precisa de autorização (pkexec)" >&2; exit 126; }; }
+
+case "${1:-}" in
+    estado) estado ;;
+    perfil) perfil ;;
+    ativar)
+        raiz
+        novo=$(mktemp /etc/nftables.conf.nigor.XXXXXX)
+        trap 'rm -f "$novo"' EXIT
+        perfil > "$novo"
+        nft -c -f "$novo"                      # recusa antes de tocar no que existe
+        if [ -e "$CONF" ] && ! grep -qx "$MARCA" "$CONF" && [ ! -e "$CONF.pre-nigor" ]; then
+            cp -a "$CONF" "$CONF.pre-nigor"
+        fi
+        chmod 644 "$novo"
+        mv "$novo" "$CONF"
+        trap - EXIT
+        systemctl enable nftables.service
+        systemctl restart nftables.service
+        estado ;;
+    desativar)
+        raiz
+        systemctl disable --now nftables.service
+        nft flush ruleset
+        estado ;;
+    *) echo "uso: nigor-firewall estado|perfil|ativar|desativar" >&2; exit 2 ;;
+esac
