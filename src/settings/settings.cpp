@@ -225,11 +225,11 @@ void buildPages() {
     {
         Page p{"Personalização", "Tema, cores e letra", {}};
         p.rows.push_back({"Claro ou escuro", "tema", "appearance", "theme",
-                          "", {"dark", "light"}, 0, 0, 1, CHOICE});
+                          "", {"dark", "light", "contraste"}, 0, 0, 1, CHOICE});
         p.rows.push_back({"Cor de destaque", "", "appearance", "accent_color",
                           "", {}, 0, 0, 1, COLOR});
         p.rows.push_back({"Tamanho da letra", "em píxeis", "appearance",
-                          "font_size", "", {}, 10, 16, 2, STEPPER});
+                          "font_size", "", {}, 10, 20, 2, STEPPER});
         pages.push_back(p);
     }
     // ---- Som, Rede, Bluetooth, Contas, Aplicações, Atualizações, Abrir com ----
@@ -240,6 +240,14 @@ void buildPages() {
     auto action = [](Page& p, const std::string& label, const std::string& hint, const std::string& button, const std::string& cmd) {
         p.rows.push_back({label, hint, "run", button, cmd, {}, 0, 0, 1, ACTION});
     };
+    {
+        Page p{"Acessibilidade", "Letra, contraste e teclado no ecrã", {}};
+        p.rows.push_back({"Tamanho da letra", "em píxeis · até 20", "appearance", "font_size", "", {}, 10, 20, 2, STEPPER});
+        p.rows.push_back({"Tema", "«contraste»: preto e branco, máximo contraste", "appearance", "theme",
+                          "", {"dark", "light", "contraste"}, 0, 0, 1, CHOICE});
+        action(p, "Teclado no ecrã", "Ctrl+Super+O · escrever com o rato", "Abrir", "/nigor/bin/nigor-teclado");
+        pages.push_back(p);
+    }
     {
         Page p{"Som", "Saída, entrada e volume", {}};
         info(p, "Saída", runOut("pactl list sinks 2>/dev/null | sed -n 's/^\\s*Description: //p' | head -1"));

@@ -461,7 +461,7 @@ int run(int argc, char** argv) {
 
     loadPalette();
     std::string fs = nigor_appearance::setting("appearance", "font_size");
-    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 16);
+    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 20);
     fBody = nigor_text::open(dpy, px);
     fSmall = nigor_text::open(dpy, std::max(10, px - 2));
     fTitle = nigor_text::open(dpy, px + 4, true);

@@ -149,7 +149,7 @@ int main(int argc, char** argv) {
     using namespace nigor_appearance;
     const Tokens& t = tokens(light());
     const std::string fs = setting("appearance", "font_size");
-    nigor_text::Font font = nigor_text::open(dpy, std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 16));
+    nigor_text::Font font = nigor_text::open(dpy, std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 20));
     if (!font) return 1;
 
     const auto mon = nigor_display::primary(dpy);

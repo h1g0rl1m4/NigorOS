@@ -265,6 +265,7 @@ void addSettingsPages(std::vector<App>& apps) {
     if (access("/nigor/bin/nigor-settings", X_OK) != 0) return;
     static const char* const pages[][2] = {
         {"Personalização", "tema escuro claro cor destaque letra fonte aparencia"},
+        {"Acessibilidade", "letra grande contraste teclado no ecra virtual ver mal"},
         {"Som", "volume audio colunas altifalante microfone saida entrada"},
         {"Rede e Wi-Fi", "wifi internet ligacao rede sem fios ethernet"},
         {"Bluetooth", "auscultadores comando dispositivos emparelhar"},
@@ -898,7 +899,7 @@ int main(int argc, char** argv) {
     aScreenshotComplete = XInternAtom(dpy, screenshot_shortcuts::complete, False);
 
     const std::string fs = cfg("font_size");
-    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 16);
+    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 20);
     fBody = nigor_text::open(dpy, px);
     fSmall = nigor_text::open(dpy, std::max(10, px - 2));
     fTitle = nigor_text::open(dpy, px + 4, true);

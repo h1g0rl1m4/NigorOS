@@ -688,7 +688,7 @@ int main(int argc, char** argv) {
     if (!s.dpy) { std::fprintf(stderr, "nigor-notify: sem ecrã X\n"); return 1; }
     s.t = &nigor_appearance::tokens(nigor_appearance::light());
     const std::string fs = nigor_appearance::setting("appearance", "font_size");
-    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 16);
+    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 20);
     s.font = nigor_text::open(s.dpy, px);
     s.bold = nigor_text::open(s.dpy, px, true);
     s.small = nigor_text::open(s.dpy, std::max(10, px - 2));

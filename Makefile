@@ -17,7 +17,7 @@ NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
 # CyberSafe: adaptador oficial (third_party/cybersafe, cópia do pacote 0.2.4-2).
 CYBERSAFE := -Ithird_party/cybersafe/include -pthread
 SEC_DEPS  := src/security/security_common.h third_party/cybersafe/include/cybersafe/nigor.hpp
-BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display osd notify lock clip)
+BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display osd notify lock clip teclado)
 
 all: $(BINS)
 
@@ -62,6 +62,9 @@ $(OUT)/nigor-lock: src/lock/lock.cpp $(UI)
 # Histórico da área de transferência (Super+V).
 $(OUT)/nigor-clip: src/clip/clip.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXfixes $(XFT_L)
+# Teclado no ecrã (acessibilidade, XTest).
+$(OUT)/nigor-teclado: src/teclado/teclado.cpp $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXtst $(XFT_L)
 # Bandeja de sistema (programas em segundo plano, protocolo XEmbed).
 $(OUT)/nigor-tray: src/tray/tray.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ $(X11)
@@ -87,6 +90,7 @@ check: all
 	$(OUT)/nigor-notify --selftest | tail -1
 	$(OUT)/nigor-lock --selftest | tail -1
 	$(OUT)/nigor-clip --selftest | tail -1
+	$(OUT)/nigor-teclado --selftest | tail -1
 	bin/nigor-theme-sync --selftest | tail -1
 
 limpar:

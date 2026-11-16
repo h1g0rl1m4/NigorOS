@@ -41,7 +41,7 @@ int main(int argc, char** argv) {
 
     const nigor_appearance::Tokens& t = nigor_appearance::tokens(nigor_appearance::light());
     const std::string fs = nigor_appearance::setting("appearance", "font_size");
-    nigor_text::Font font = nigor_text::open(dpy, std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 16));
+    nigor_text::Font font = nigor_text::open(dpy, std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 20));
     if (!font) return 1;
 
     using namespace nigor_appearance;

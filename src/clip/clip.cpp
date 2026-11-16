@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
     using namespace nigor_appearance;
     const Tokens* t = &tokens(light());
     const std::string fs = setting("appearance", "font_size");
-    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 16);
+    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 20);
     nigor_text::Font font = nigor_text::open(dpy, px), bold = nigor_text::open(dpy, px, true), small = nigor_text::open(dpy, std::max(10, px - 2));
     const GC gc = XCreateGC(dpy, root, 0, nullptr);
     subscribe(dpy);

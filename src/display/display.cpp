@@ -302,7 +302,7 @@ int menu(Display* d) {
     const Tokens& t = tokens(light());
     auto col = [&](const char* hex) { return ember::color(d, hex); };
     const std::string fs = setting("appearance", "font_size");
-    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 16);
+    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 20);
     nigor_text::Font body = nigor_text::open(d, px), small = nigor_text::open(d, std::max(10, px - 2)),
                      title = nigor_text::open(d, px + 2, true);
     if (!body || !small || !title) return 1;
@@ -457,7 +457,7 @@ int arrange(Display* d, const std::vector<Output>& outs) {
     auto col = [&](const char* hex) { return ember::color(d, hex); };
     const std::string accent = setting("appearance", "accent_color");
     const std::string fs = setting("appearance", "font_size");
-    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 16);
+    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 20);
     nigor_text::Font body = nigor_text::open(d, px), small = nigor_text::open(d, std::max(10, px - 2)),
                      title = nigor_text::open(d, px + 2, true), big = nigor_text::open(d, px * 2 + 8, true);
     if (!body || !small || !title || !big) return 1;

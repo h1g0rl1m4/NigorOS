@@ -72,7 +72,7 @@ struct Theme {
 Theme nigorTheme() {
     const nigor_appearance::Tokens& t = nigor_appearance::tokens(nigor_appearance::light());
     const std::string fs = nigor_appearance::setting("appearance", "font_size");
-    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 16);
+    const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 20);
     return {t.bg, t.surface, t.raised, t.text, t.textDim, t.accent, t.accentFill,
             t.text, t.warn, t.error, t.outline, t.sheen, px};
 }

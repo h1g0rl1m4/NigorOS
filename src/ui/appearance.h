@@ -40,7 +40,14 @@ inline std::string setting(const std::string& section,const std::string& key) {
     }
     return value;
 }
-inline bool light() {return setting("appearance","theme")=="light";}
+// Alto contraste (acessibilidade): light() lê o tema e deixa o resultado aqui; tokens() usa-o.
+// Todos os componentes chamam tokens(light()), por isso o tema é lido uma só vez por pintura.
+inline bool& highContrast() {static bool on=false;return on;}
+inline bool light() {
+    const std::string theme=setting("appearance","theme");
+    highContrast()=theme=="contraste";
+    return theme=="light";
+}
 inline Atom atom(Display* display) {return XInternAtom(display,"_NIGOR_SETTINGS_CHANGED",False);}
 inline void subscribe(Display* display) {
     XWindowAttributes attrs{};
@@ -74,6 +81,10 @@ struct Tokens {
     const char* sheen;       // fio de luz no topo das superfícies elevadas
 };
 inline const Tokens& tokens(bool isLight) {
+    // Preto e branco puros, com a fita num rosa vivo: contraste AA/AAA em todo o texto.
+    static const Tokens contrast={"#000000","#0A0A0A","#262626","#000000","#FFFFFF","#FFFFFF","#E8E8E8",
+                                  "#A3003C","#FF6B9A","#FF7A7A","#FFD166","#FFFFFF"};
+    if(highContrast())return contrast;
     static const Tokens dark={"#141014","#24171D","#39232E","#100C10","#3A2833","#F5F0F2","#A99AA1",
                               "#9B284D","#C64A70","#E4737C","#E0A96A","#4A3340"};
     // No claro, o estado ativo é um rosa-pálido para o texto escuro continuar legível.
