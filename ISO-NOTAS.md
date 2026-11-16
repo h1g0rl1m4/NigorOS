@@ -46,3 +46,17 @@ Todos já eram usados pelo sistema; confirmar que estão na lista de pacotes da 
   `nigor-intro-player`, `nigor-theme-xsettings`.
 - `/nigor` não tem controlo de versões (`git init` recomendado).
 - A cópia em `~/NigorOS-publicacao/conteudo` é anterior a estas alterações.
+
+## 2026-11-16 — segurança, notificações e sistema instalado
+
+- **Pacotes a acrescentar à lista da ISO:** `libnotify` (notify-send), `polkit-gnome`,
+  `nftables` (já vem com o Arch base), `systemd-libs` (sd-bus do `nigor-notify`).
+- **Não incluir** o CyberSafe, o ClamAV nem o YARA: são opcionais (ver
+  `docs/cybersafe/DISTRIBUICAO.md`). A integração Nigor esconde-se sem o pacote.
+- **Retirar do sistema instalado as sobras da ISO live:** a unidade
+  `etc-pacman.d-gnupg.mount` (tmpfs no porta-chaves do pacman — partia todas as
+  instalações; ver `tools/corrigir-keyring.sh`) e o `livecd-alsa-unmuter.service`.
+  O `nigor-install` deve apagá-los no alvo e correr `pacman-key --init` +
+  `--populate archlinux` no disco.
+- Novos: `nigor-notify` (arranca no `nigor-session-start`), `nigor-osd`,
+  `nigor-firewall` (desligada por omissão).

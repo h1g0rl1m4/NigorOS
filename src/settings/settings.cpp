@@ -271,8 +271,8 @@ void buildPages() {
                           "position", "", {"direita", "esquerda", "cima", "baixo"}, 0, 0, 1, CHOICE});
         pages.push_back(p);
     }
-    {
-        // Atalho para o Centro de Segurança (CyberSafe). Não guarda nada: só abre a janela.
+    if (access("/usr/bin/cybersafe-nigor-status", X_OK) == 0) {
+        // Atalho para o Centro de Segurança (CyberSafe, opcional). Não guarda nada: só abre a janela.
         Page p{"Segurança", "CyberSafe e Centro de Segurança", {}};
         p.rows.push_back({"Centro de Segurança", "estado, Scanner, histórico e atualizações",
                           "security", "center", "", {}, 0, 0, 1, ACTION});

@@ -256,6 +256,9 @@ std::vector<App> loadApps(int pinnedCount) {
     std::vector<App> apps;
     for (const Item& it : items) {
         if (!it.cmd || it.kind != 0) continue;
+        // Fixado sem programa instalado não aparece (o CyberSafe é opcional no NigorOS).
+        if (access(it.cmd, X_OK) != 0) continue;
+        if (!std::strcmp(it.cmd, "/nigor/bin/nigor-security-center") && access("/usr/bin/cybersafe-nigor-status", X_OK) != 0) continue;
         App a;
         a.name = it.label;
         a.exec = it.cmd;
