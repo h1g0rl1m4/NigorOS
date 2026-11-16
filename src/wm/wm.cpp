@@ -127,7 +127,54 @@ struct Frame {
     bool bare = false;  // a aplicação desenha a sua própria barra de título
     int desktop = 0;    // área de trabalho (_NET_WM_DESKTOP)
     bool fullscreen = false;  // _NET_WM_STATE_FULLSCREEN: ocupa o ecrã inteiro, sem moldura
+    int snap = 0;             // zona de encaixe (Snap) atual; 0 = livre
 };
+
+// ---------- Snap (encaixe como no Windows) ----------
+// Super+setas e arrastar para a borda/canto. Funções puras: testadas no --selftest.
+enum Zone { ZNone = 0, ZLeft, ZRight, ZTopLeft, ZTopRight, ZBotLeft, ZBotRight, ZMax, ZMin, ZRestore };
+// Próxima zona a partir da atual e da seta ('L','R','U','D'), como no Windows 11.
+int nextZone(int cur, char dir) {
+    switch (cur) {
+        case ZNone: return dir == 'L' ? ZLeft : dir == 'R' ? ZRight : dir == 'U' ? ZMax : ZMin;
+        case ZLeft: return dir == 'R' ? ZRestore : dir == 'U' ? ZTopLeft : dir == 'D' ? ZBotLeft : ZLeft;
+        case ZRight: return dir == 'L' ? ZRestore : dir == 'U' ? ZTopRight : dir == 'D' ? ZBotRight : ZRight;
+        case ZTopLeft: return dir == 'D' ? ZLeft : dir == 'R' ? ZTopRight : ZTopLeft;
+        case ZTopRight: return dir == 'D' ? ZRight : dir == 'L' ? ZTopLeft : ZTopRight;
+        case ZBotLeft: return dir == 'U' ? ZLeft : dir == 'R' ? ZBotRight : dir == 'D' ? ZMin : ZBotLeft;
+        case ZBotRight: return dir == 'U' ? ZRight : dir == 'L' ? ZBotLeft : dir == 'D' ? ZMin : ZBotRight;
+        case ZMax: return dir == 'D' ? ZRestore : dir == 'L' ? ZLeft : dir == 'R' ? ZRight : ZMax;
+    }
+    return ZNone;
+}
+nigor_display::Rect zoneRect(nigor_display::Rect a, int z) {
+    const int hw = a.w / 2, hh = a.h / 2;
+    switch (z) {
+        case ZLeft: return {a.x, a.y, hw, a.h};
+        case ZRight: return {a.x + hw, a.y, a.w - hw, a.h};
+        case ZTopLeft: return {a.x, a.y, hw, hh};
+        case ZTopRight: return {a.x + hw, a.y, a.w - hw, hh};
+        case ZBotLeft: return {a.x, a.y + hh, hw, a.h - hh};
+        case ZBotRight: return {a.x + hw, a.y + hh, a.w - hw, a.h - hh};
+    }
+    return a;
+}
+// Zona pelo sítio onde o rato larga a janela: cantos → quartos, lados → metades, topo → maximizar.
+int dragZone(int px, int py, nigor_display::Rect m) {
+    constexpr int edge = 2, corner = 48;
+    const bool left = px <= m.x + edge, right = px >= m.x + m.w - 1 - edge;
+    const bool top = py <= m.y + edge, bottom = py >= m.y + m.h - 1 - edge;
+    const bool nearTop = py < m.y + corner, nearBottom = py > m.y + m.h - 1 - corner;
+    const bool nearLeft = px < m.x + corner, nearRight = px > m.x + m.w - 1 - corner;
+    if ((left && nearTop) || (top && nearLeft)) return ZTopLeft;
+    if ((right && nearTop) || (top && nearRight)) return ZTopRight;
+    if ((left && nearBottom) || (bottom && nearLeft)) return ZBotLeft;
+    if ((right && nearBottom) || (bottom && nearRight)) return ZBotRight;
+    if (left) return ZLeft;
+    if (right) return ZRight;
+    if (top) return ZMax;
+    return ZNone;
+}
 
 // Áreas de trabalho: começa com uma; cresce por pedido (vista geral, Super+→ na
 // última não cria) e as vazias no fim desaparecem quando se sai delas.
@@ -566,6 +613,30 @@ void toggleMaximize(Window c) {
     }
 }
 
+void minimizeWindow(Window c);
+// Aplica uma zona à janela (guarda a geometria livre na primeira vez, como o maximizar).
+void snapTo(Frame& f, int z) {
+    if (f.fullscreen || z == ZNone) return;
+    if (z == ZMin) { minimizeWindow(f.client); return; }
+    if (z == ZRestore) {
+        if (f.maximized) { toggleMaximize(f.client); }
+        else if (f.snap) {
+            f.snap = 0;
+            applyFrameGeometry(f, f.rx - bwOf(f), f.ry - tbhOf(f) - bwOf(f), f.rw + 2 * bwOf(f),
+                               f.rh + tbhOf(f) + 2 * bwOf(f), true, true);
+        }
+        return;
+    }
+    if (!f.snap && !f.maximized) saveRestoreGeometry(f);
+    f.snap = 0;
+    if (z == ZMax) { if (!f.maximized) applyMaximized(f); return; }
+    if (f.maximized) { f.maximized = false; setNetMaximized(f); }
+    const auto r = zoneRect(workArea({f.x, f.y, f.w, f.h}), z);
+    applyFrameGeometry(f, r.x, r.y, r.w, r.h, true, true);
+    f.snap = z;
+    setActiveWindow(f.client);
+}
+
 void minimizeWindow(Window c) {
     auto it = frames.find(c);
     if (it == frames.end()) return;
@@ -877,6 +948,7 @@ void beginResize(Frame& f, int gx, int gy, int edges, bool drag) {
                  GrabModeAsync, None, None, CurrentTime);
     // Redimensionar à mão uma janela maximizada torna-a uma janela normal.
     if (!drag && f.maximized) { f.maximized = false; setNetMaximized(f); }
+    if (!drag) f.snap = 0;
     setActiveWindow(f.client);
 }
 
@@ -886,9 +958,14 @@ void updateResize(int gx, int gy) {
     f.barShift = 0;  // o utilizador escolheu a posição: não repor a antiga
     int dx = gx - gDragX, dy = gy - gDragY;
     if (gDragging) {
-        if (f.maximized) {
-            // rw/rh já guardam o tamanho anterior à maximização.
-            restoreFromMaximize(f, gOrigX + dx, gOrigY + dy);
+        if (f.maximized || f.snap) {
+            // rw/rh já guardam o tamanho anterior à maximização/encaixe; a janela fica
+            // debaixo do rato na mesma proporção da barra de título.
+            const int fw = f.rw + 2 * bwOf(f);
+            const int nx = gDragX - (gDragX - gOrigX) * fw / std::max(1, gOrigW);
+            f.snap = 0;
+            restoreFromMaximize(f, nx + dx, gOrigY + dy);
+            gOrigX = nx; gOrigW = f.w;
         } else {
             applyFrameGeometry(f, gOrigX + dx, gOrigY + dy, f.w, f.h, true,
                                false);
@@ -906,6 +983,14 @@ void updateResize(int gx, int gy) {
 }
 
 void endResize() {
+    // Largar a janela numa borda ou canto encaixa-a.
+    if (gResize && gDragging && !gResize->fullscreen) {
+        Window r, ch; int px = 0, py = 0, wx, wy; unsigned mask;
+        if (XQueryPointer(dpy, root, &r, &ch, &px, &py, &wx, &wy, &mask)) {
+            const int z = dragZone(px, py, nigor_display::containing(dpy, {px, py, 1, 1}));
+            if (z != ZNone && (px != gDragX || py != gDragY)) { Frame* f = gResize; gResize = nullptr; XUngrabPointer(dpy, CurrentTime); gDragging = false; snapTo(*f, z); return; }
+        }
+    }
     if (gResize) XUngrabPointer(dpy, CurrentTime);
     gResize = nullptr;
     gDragging = false;
@@ -1046,7 +1131,7 @@ void updateConfinement() {
     gBarriers.push_back(XFixesCreatePointerBarrier(dpy, root, m.x, y2, x2, y2, 0, 0, nullptr));
 }
 
-Atom aNumDesktops, aCurDesktop, aWmDesktop, aShowingDesktop;
+Atom aNumDesktops, aCurDesktop, aWmDesktop, aShowingDesktop, aSnap;
 std::vector<Window> gShowDesktopHidden;   // janelas que o Super+D minimizou
 
 void publishCardinal(Window w, Atom a, long v) {
@@ -1133,6 +1218,12 @@ void handleClientMessage(XClientMessageEvent& ev) {
         // 0 e 1 como no EWMH; 2 (do nigor-wm --msg show-desktop) alterna.
         if (ev.data.l[0] == 2) toggleShowingDesktop();
         else setShowingDesktop(ev.data.l[0] != 0);
+        return;
+    }
+    if (ev.message_type == aSnap && ev.format == 32) {
+        auto it = frames.find(ev.window);
+        if (it != frames.end() && !it->second.minimized)
+            snapTo(it->second, nextZone(it->second.maximized ? ZMax : it->second.snap, (char)ev.data.l[0]));
         return;
     }
     if (ev.message_type == aActive && ev.format == 32) {
@@ -1249,6 +1340,21 @@ static int selftest() {
     check(trimDesktopCount({0, 2}, 3, 0) == 3, "uma área com janelas fica");
     check(trimDesktopCount({}, 4, 2) == 3, "a área atual nunca desaparece");
     check(trimDesktopCount({}, 0, 0) == 1, "há sempre pelo menos uma área");
+    check(nextZone(ZNone, 'L') == ZLeft && nextZone(ZLeft, 'R') == ZRestore && nextZone(ZLeft, 'U') == ZTopLeft,
+          "snap: Super+← metade, Super+→ volta, Super+↑ quarto");
+    check(nextZone(ZNone, 'U') == ZMax && nextZone(ZMax, 'D') == ZRestore && nextZone(ZNone, 'D') == ZMin,
+          "snap: ↑ maximiza, ↓ restaura e depois minimiza");
+    check(nextZone(ZBotRight, 'D') == ZMin && nextZone(ZTopRight, 'L') == ZTopLeft, "snap: quartos");
+    {
+        const nigor_display::Rect a{0, 0, 1920, 1032};
+        const auto l = zoneRect(a, ZLeft), r = zoneRect(a, ZRight), q = zoneRect(a, ZBotRight);
+        check(l.w + r.w == 1920 && r.x == 960 && l.h == 1032 && q.x == 960 && q.y == 516 && q.h == 516,
+              "snap: metades e quartos cobrem a área");
+        const nigor_display::Rect m{1920, 0, 1360, 768};
+        check(dragZone(1920, 400, m) == ZLeft && dragZone(3279, 400, m) == ZRight && dragZone(2500, 0, m) == ZMax &&
+              dragZone(1920, 10, m) == ZTopLeft && dragZone(3279, 767, m) == ZBotRight && dragZone(2500, 400, m) == ZNone,
+              "snap: bordas e cantos do 2.º ecrã");
+    }
     printf("wm selftest: %d falhas\n", fails);
     return fails ? 1 : 0;
 }
@@ -1290,6 +1396,8 @@ static int sendMessage(int argc, char** argv) {
         send(r, "_NET_NUMBER_OF_DESKTOPS", count + 1);
         send(r, "_NET_CURRENT_DESKTOP", count);
     } else if (order == "desktop" && argc > 3) send(r, "_NET_CURRENT_DESKTOP", atol(argv[3]));
+    else if (order == "snap" && argc > 3 && active && strchr("LRUD", argv[3][0]) && argv[3][0])
+        send(active, "_NIGOR_SNAP", argv[3][0]);
     else if ((order == "move-next" || order == "move-prev") && active) {
         const long to = order == "move-next" ? cur + 1 : cur - 1;
         if (to >= 0 && to < kMaxDesktops) {
@@ -1344,6 +1452,7 @@ int main(int argc, char** argv) {
     aCurDesktop = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
     aWmDesktop = XInternAtom(dpy, "_NET_WM_DESKTOP", False);
     aShowingDesktop = XInternAtom(dpy, "_NET_SHOWING_DESKTOP", False);
+    aSnap = XInternAtom(dpy, "_NIGOR_SNAP", False);
     aFullscreen = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
     {
         int event = 0, error = 0, major = 5, minor = 0;
