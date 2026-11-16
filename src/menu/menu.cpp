@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <linux/magic.h>
@@ -122,6 +123,7 @@ std::vector<Item> itemsFor(bool /* live */) { return {std::begin(allItems),std::
 struct App {
     std::string id, name, generic, keywords, exec, icon;
     bool terminal = false;
+    int kind = 0;              // 0 aplicação, 1 página das Definições, 2 ficheiro/pasta (só na pesquisa)
     int glyph = -1;            // fixados do NigorOS: ícone geométrico ember
     std::string foldName, foldExtra;
     Image img;
@@ -227,18 +229,93 @@ int score(const App& a, const std::string& q) {
     return total > 1 && found == total ? 20 : -1;
 }
 
+constexpr int kMaxFileHits = 8;
 std::vector<int> search(const std::vector<App>& apps, const std::string& query) {
     const std::string q = fold(nigor_appearance::trim(query));
     std::vector<std::pair<int, int>> hits;
-    for (int i = 0; i < (int)apps.size(); ++i)
-        if (const int s = score(apps[(size_t)i], q); s >= 0) hits.push_back({s, i});
+    int files = 0;
+    for (int i = 0; i < (int)apps.size(); ++i) {
+        const App& a = apps[(size_t)i];
+        if (a.kind != 0 && q.empty()) continue;                 // sem pesquisa: só aplicações
+        if (a.kind == 2 && (q.size() < 2 || files >= 200)) continue;
+        // Aplicações acima das definições, definições acima dos ficheiros (a mesma pontuação).
+        if (const int s = score(a, q); s >= 0) { hits.push_back({s * 4 - a.kind, i}); files += a.kind == 2; }
+    }
     std::stable_sort(hits.begin(), hits.end(), [&](const auto& a, const auto& b) {
         if (a.first != b.first) return a.first > b.first;
         return apps[(size_t)a.second].foldName < apps[(size_t)b.second].foldName;
     });
     std::vector<int> out;
-    for (const auto& h : hits) out.push_back(h.second);
+    int shownFiles = 0;
+    for (const auto& h : hits) {
+        if (apps[(size_t)h.second].kind == 2 && ++shownFiles > kMaxFileHits) continue;
+        out.push_back(h.second);
+    }
     return out;
+}
+
+// Aspas simples para o sh: nomes de ficheiros nunca são interpretados pela shell.
+std::string shellQuote(const std::string& s) {
+    std::string out = "'";
+    for (char ch : s) { if (ch == '\'') out += "'\\''"; else out += ch; }
+    return out + "'";
+}
+// Páginas das Definições, com palavras que as pessoas usam para as procurar.
+void addSettingsPages(std::vector<App>& apps) {
+    if (access("/nigor/bin/nigor-settings", X_OK) != 0) return;
+    static const char* const pages[][2] = {
+        {"Personalização", "tema escuro claro cor destaque letra fonte aparencia"},
+        {"Som", "volume audio colunas altifalante microfone saida entrada"},
+        {"Rede e Wi-Fi", "wifi internet ligacao rede sem fios ethernet"},
+        {"Bluetooth", "auscultadores comando dispositivos emparelhar"},
+        {"Contas", "utilizador palavra-passe senha password nome conta"},
+        {"Aplicações", "instalar remover desinstalar programas abrir com predefinidas omissao"},
+        {"Atualizações", "atualizar update pacman sistema"},
+        {"Área de trabalho", "imagem de fundo wallpaper icones grelha"},
+        {"Barra de tarefas", "barra posicao ocultar relogio"},
+        {"Janelas", "molduras barra de titulo gelatina wobbly alt tab"},
+        {"Sistema", "ecra ecras monitor resolucao segundo ecra hdmi sessao"},
+        {"Segurança", "cybersafe antivirus firewall seguranca"},
+    };
+    for (const auto& pg : pages) {
+        if (!std::strcmp(pg[0], "Segurança") && access("/usr/bin/cybersafe-nigor-status", X_OK) != 0) continue;
+        App a;
+        a.kind = 1;
+        a.name = pg[0];
+        a.generic = "Definições";
+        a.exec = std::string("/nigor/bin/nigor-settings --pagina ") + shellQuote(pg[0]);
+        a.glyph = 5;
+        a.foldName = fold(a.name);
+        a.foldExtra = fold(std::string("definicoes ") + pg[1]);
+        apps.push_back(a);
+    }
+}
+// Ficheiros e pastas pessoais (sem ocultos), até 3 níveis e 4000 entradas: rápido ao abrir o menu.
+void addFiles(std::vector<App>& apps, const std::string& home) {
+    int budget = 4000;
+    std::function<void(const std::string&, int)> walk = [&](const std::string& dir, int depth) {
+        DIR* d = opendir(dir.c_str());
+        if (!d) return;
+        while (dirent* e = readdir(d)) {
+            if (budget <= 0) break;
+            if (e->d_name[0] == '.') continue;
+            const std::string path = dir + "/" + e->d_name;
+            const bool isDir = e->d_type == DT_DIR;
+            if (e->d_type != DT_DIR && e->d_type != DT_REG) continue;
+            --budget;
+            App a;
+            a.kind = 2;
+            a.name = e->d_name;
+            a.generic = dir == home ? "pasta pessoal" : dir.substr(home.size() + 1);
+            a.exec = "xdg-open " + shellQuote(path);
+            a.glyph = isDir ? 2 : 3;
+            a.foldName = fold(a.name);
+            apps.push_back(a);
+            if (isDir && depth < 3) walk(path, depth + 1);
+        }
+        closedir(d);
+    };
+    walk(home, 1);
 }
 
 std::string userLang() {
@@ -450,7 +527,7 @@ std::string accentHex;
 std::vector<int> targets() {
     std::vector<int> t;
     if (query.empty()) {
-        for (int i = 0; i < (int)apps.size(); ++i) t.push_back(i);
+        for (int i = 0; i < (int)apps.size(); ++i) if (apps[(size_t)i].kind == 0) t.push_back(i);
     } else {
         t = results;
     }
@@ -631,7 +708,7 @@ void draw() {
             text(buf, pad, y, "Todas as aplicações", c.dim, fSmall, inner);
             y += fSmall.height() + s2;
         } else {
-            text(buf, pad, y, results.empty() ? "Nenhuma aplicação encontrada" : "Resultados", c.dim, fSmall, inner);
+            text(buf, pad, y, results.empty() ? "Nada encontrado" : "Resultados · aplicações, definições e ficheiros", c.dim, fSmall, inner);
             y += fSmall.height() + s2;
         }
         // lista (rolável)
@@ -720,8 +797,14 @@ void move(int dx, int dy) {
     }
     ensureVisible();
 }
+bool filesLoaded = false;
 void setQuery(const std::string& q) {
     query = q;
+    // Os ficheiros só são lidos quando a pesquisa começa a sério: o menu abre sem esperar pelo disco.
+    if (!filesLoaded && nigor_appearance::trim(q).size() >= 2) {
+        filesLoaded = true;
+        if (const char* home = std::getenv("HOME"); home && *home == '/') addFiles(apps, home);
+    }
     results = search(apps, query);
     sel = 0;
     scroll = 0;
@@ -778,6 +861,20 @@ int selftest() {
           "programa de um Exec (fixados sem duplicados)");
     check(search(list, "zzz").empty() && search(list, "").size() == 4, "sem resultados / tudo");
     check(search(list, "editor texto") == std::vector<int>{0}, "várias palavras: todas têm de aparecer");
+    {
+        std::vector<App> g(3);
+        g[0].name = "Somador"; g[0].foldName = fold("Somador");
+        g[1].kind = 1; g[1].name = "Som"; g[1].foldName = fold("Som"); g[1].foldExtra = fold("definicoes volume microfone");
+        g[2].kind = 2; g[2].name = "som.mp3"; g[2].foldName = fold("som.mp3");
+        const auto r = search(g, "som");
+        check(r == std::vector<int>({0, 1, 2}), "pesquisa global: aplicações, depois definições, depois ficheiros");
+        check(search(g, "volume") == std::vector<int>{1}, "definições pelas palavras do dia a dia");
+        check(search(g, "").size() == 1 && search(g, "s").size() == 2, "sem pesquisa só aplicações; ficheiros a partir de 2 letras");
+        std::vector<App> many(20);
+        for (auto& a : many) { a.kind = 2; a.name = "relatorio"; a.foldName = "relatorio"; }
+        check(search(many, "rel").size() == (size_t)kMaxFileHits, "no máximo 8 ficheiros");
+        check(shellQuote("a'b; rm -rf ~") == "'a'\\''b; rm -rf ~'", "nomes de ficheiros nunca chegam à shell");
+    }
     std::printf("SUMMARY %d PASS %d FAIL\n", pass, fail);
     return fail ? 1 : 0;
 }
@@ -815,6 +912,7 @@ int main(int argc, char** argv) {
 
     for (const Item& it : items) pinnedCount += it.cmd && it.kind == 0;
     apps = loadApps(pinnedCount);
+    addSettingsPages(apps);
     results = search(apps, "");
 
     int barH = std::atoi(cfg("height").c_str());
