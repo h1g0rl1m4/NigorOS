@@ -1,0 +1,19 @@
+/* NigorOS — cores do ecrã de login (tokens escuros de src/ui/appearance.h). */
+#panel_window { background: rgba(16, 12, 16, 0.82); color: #F5F0F2; }
+#panel_window menubar, #panel_window menubar > menuitem { color: #F5F0F2; }
+#login_window, #restart_dialog, #shutdown_dialog {
+    background: rgba(36, 23, 29, 0.94); color: #F5F0F2;
+    border: 1px solid #3A2833; border-radius: 14px; padding: 8px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+}
+#login_window label { color: #F5F0F2; }
+#login_window entry, #login_window combobox button {
+    background: #100C10; color: #F5F0F2; border: 1px solid #3A2833; border-radius: 8px;
+}
+#login_window entry:focus { border-color: #C64A70; box-shadow: 0 0 0 1px #C64A70; }
+#login_window button { border-radius: 8px; }
+#login_window #login_button, #login_window button.suggested-action {
+    background: #9B284D; color: #FFFFFF; border: none;
+}
+#login_window #login_button:hover { background: #C64A70; }
+#message_label { color: #E4737C; }

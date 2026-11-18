@@ -1,0 +1,14 @@
+#!/bin/bash
+# nigor-xsession — sessão NigorOS arrancada pelo gestor de login (LightDM).
+# Faz o mesmo que o ~/.xinitrc do arranque por startx: teclado PT, animação de
+# abertura e nigor-session-start dentro de um bus D-Bus de sessão.
+export XDG_CURRENT_DESKTOP=NigorOS DESKTOP_SESSION=nigoros
+command -v setxkbmap >/dev/null 2>&1 && setxkbmap pt 2>/dev/null || true
+[ -x /nigor/bin/nigor-login-intro ] && { /nigor/bin/nigor-login-intro || true; }
+# Com logind/LightDM já existe o bus do utilizador (o mesmo do pipewire e do porta-chaves
+# desbloqueado no login); só sem ele se cria um bus próprio, como no startx.
+if [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus"
+    exec /nigor/bin/nigor-session-start
+fi
+exec dbus-run-session -- /nigor/bin/nigor-session-start

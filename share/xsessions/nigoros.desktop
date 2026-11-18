@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=NigorOS
+Comment=Ambiente de trabalho NigorOS
+Exec=/nigor/bin/nigor-xsession
+Type=Application
+DesktopNames=NigorOS
