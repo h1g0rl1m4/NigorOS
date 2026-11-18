@@ -7,9 +7,11 @@
 # sessão arranca normalmente.
 #
 # Reprodutor: nigor-intro-player (X11 + Xrandr + libjpeg), sem browser, sem GPU
-# e sem rede. Os frames vêm do vídeo oficial (ver /nigor/share/intro). A partir
-# da r15 o reprodutor adapta-se ao monitor XRandR realmente usado, preservando
-# a proporção oficial 1280x800 com letterbox.
+# e sem rede. Os frames vêm do vídeo oficial (ver /nigor/share/intro), em
+# 1920x1080 com a proporção do vídeo (16:9). O reprodutor encaixa-os no monitor
+# sem deformar; num monitor de outra proporção (16:10, 4:3, ultrawide) usam-se
+# frames recortados para PREENCHER esse monitor, gerados uma vez em segundo plano
+# e guardados em ~/.cache/nigor/intro/LxA (até lá, a versão encaixada).
 #
 # Overrides apenas para ensaio privado (nunca definidos na sessão live):
 #   NIGOR_INTRO_DIR, NIGOR_INTRO_FRAMES, NIGOR_INTRO_PLAYER,
@@ -22,6 +24,9 @@ PLAYER="${NIGOR_INTRO_PLAYER:-/nigor/bin/nigor-intro-player}"
 LOG="${NIGOR_INTRO_LOG:-/tmp/nigor-login-intro.log}"
 LOCK="${NIGOR_INTRO_LOCK:-/tmp/nigor-login-intro.lock}"
 MAX_SECONDS=8          # limite rígido: o desktop nunca espera mais do que isto
+VIDEO="${NIGOR_INTRO_VIDEO:-$INTRO_DIR/nigor-login-intro-1080p.mp4}"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/nigor/intro"
+COLOR='#191416'        # cor da borda do vídeo: as margens, se houver, não se notam
 
 log() { printf '== %s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null || true; }
 
@@ -50,9 +55,34 @@ if [ -n "$SESSION_KEY" ]; then
     printf '%s\n' "$SESSION_KEY" >"$TOKEN" 2>/dev/null || true
 fi
 
-log "intro start display=$DISPLAY frames=$(ls "$FRAMES" 2>/dev/null | wc -l)"
+# Monitor principal (o mesmo que o reprodutor usa): LxA em píxeis.
+monitor=$(xrandr --listmonitors 2>/dev/null | awk 'NR>1 && $2 ~ /\*/ {split($3,a,"[/x+]"); print a[1]"x"a[3]; exit}')
+[ -n "$monitor" ] || monitor=$(xrandr --listmonitors 2>/dev/null | awk 'NR==2 {split($3,a,"[/x+]"); print a[1]"x"a[3]}')
+mw=${monitor%x*}; mh=${monitor#*x}
+case "$mw$mh" in *[!0-9]*|'') mw=0; mh=0 ;; esac
+# 16:9 (o vídeo) já preenche; outra proporção usa a cache recortada para este monitor.
+if [ "$mw" -gt 0 ] && [ "$mh" -gt 0 ] && [ $(( mw * 9 - mh * 16 )) -ne 0 ] && [ -r "$VIDEO" ]; then
+    # Limite de 1920 de largura: o reprodutor amplia, a cache fica pequena.
+    tw=$mw; th=$mh
+    if [ "$tw" -gt 1920 ]; then th=$(( th * 1920 / tw )); tw=1920; fi
+    th=$(( th / 2 * 2 )); tw=$(( tw / 2 * 2 ))
+    dest="$CACHE/${tw}x${th}"
+    if [ -e "$dest/.pronto" ] && [ "$dest/.pronto" -nt "$VIDEO" ]; then
+        FRAMES="$dest"
+    elif command -v ffmpeg >/dev/null 2>&1 && mkdir -p "$CACHE" 2>/dev/null; then
+        log "a gerar frames para ${tw}x${th} (fica para o próximo login)"
+        ( tmp="$dest.tmp.$$"; rm -rf "$tmp"; mkdir -p "$tmp" &&
+          nice -n 19 ffmpeg -v error -nostdin -i "$VIDEO" \
+              -vf "scale=${tw}:${th}:force_original_aspect_ratio=increase:flags=lanczos,crop=${tw}:${th},setsar=1" \
+              -q:v 3 -start_number 1 "$tmp/f-%03d.jpg" &&
+          [ -r "$tmp/f-001.jpg" ] && rm -rf "$dest" && mv "$tmp" "$dest" && touch "$dest/.pronto" ||
+          rm -rf "$tmp" ) 9>&- >/dev/null 2>&1 &
+    fi
+fi
 
-"$PLAYER" --frames "$FRAMES" --fps 24 --color '#15131c' 9>&- 2>>"$LOG" &
+log "intro start display=$DISPLAY monitor=${mw}x${mh} frames=$FRAMES ($(ls "$FRAMES" 2>/dev/null | wc -l))"
+
+"$PLAYER" --frames "$FRAMES" --fps 24 --color "$COLOR" 9>&- 2>>"$LOG" &
 pid=$!
 
 # Rede de segurança: se o reprodutor ficar preso, é terminado e a sessão segue.
