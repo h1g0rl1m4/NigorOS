@@ -731,6 +731,79 @@ HitBox gWifiBox{0, 0};
 // a thread só levanta gSecurityFresh e o ciclo da barra lê o resultado.
 HitBox gSecurityBox{0, 0};
 HitBox gClockBox{0, 0};   // relógio: abre o painel (notificações, controlos, calendário)
+
+// ---------- bateria ----------
+// Lida de /sys/class/power_supply (sem UPower). Sem bateria (desktop) nada aparece.
+struct Battery { bool present = false; int pct = 0; bool charging = false; };
+// Pura (testada): "Discharging" é a única descarga; "Charging", "Full" e "Not charging"
+// (ligado à corrente com limite de carga) contam como ligado.
+Battery parseBattery(const std::string& capacity, const std::string& status) {
+    Battery b;
+    char* end = nullptr;
+    const long v = std::strtol(capacity.c_str(), &end, 10);
+    if (end == capacity.c_str()) return b;
+    b.present = true;
+    b.pct = (int)std::clamp(v, 0L, 100L);
+    b.charging = status.rfind("Discharging", 0) != 0;
+    return b;
+}
+std::string readSmallFile(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return "";
+    char buf[64] = {};
+    const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+    std::fclose(f);
+    std::string v(buf, n);
+    while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back();
+    return v;
+}
+Battery readBattery() {
+    // NIGOR_POWER_SUPPLY: só para ensaio (uma pasta com BAT0/{type,capacity,status}).
+    const char* env = std::getenv("NIGOR_POWER_SUPPLY");
+    const std::string root = env && *env == '/' ? env : "/sys/class/power_supply";
+    DIR* d = opendir(root.c_str());
+    if (!d) return {};
+    Battery b;
+    while (dirent* e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        const std::string dir = root + "/" + e->d_name;
+        if (readSmallFile(dir + "/type") != "Battery" || readSmallFile(dir + "/present") == "0") continue;
+        b = parseBattery(readSmallFile(dir + "/capacity"), readSmallFile(dir + "/status"));
+        if (b.present) break;
+    }
+    closedir(d);
+    return b;
+}
+// Pura (testada): limiar a anunciar (10 ou 5) ou 0. Cada um uma vez por descarga; ligar
+// o carregador rearma. Abaixo de 5 sem aviso dos 10 anuncia só o 5.
+int batteryAlert(const Battery& b, int& announced) {
+    if (!b.present || b.charging) { announced = 100; return 0; }
+    for (const int t : {5, 10})
+        if (b.pct <= t && announced > t) { announced = t; return t; }
+    return 0;
+}
+Battery gBattery;
+HitBox gBatteryBox{0, 0};
+// Lê a bateria a cada 5 s; true se o que a barra mostra mudou. Avisa aos 10 % e 5 %.
+bool batteryTick() {
+    static auto next = std::chrono::steady_clock::time_point{};
+    static int announced = 100;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next) return false;
+    next = now + std::chrono::seconds(5);
+    const Battery b = readBattery();
+    const bool changed = b.present != gBattery.present || b.pct != gBattery.pct || b.charging != gBattery.charging;
+    gBattery = b;
+    if (const int t = batteryAlert(b, announced)) {
+        const std::string pct = std::to_string(b.pct);
+        nigor_security::spawnDetached({"/usr/bin/notify-send", "-a", "NigorOS", "-u", t <= 5 ? "critical" : "normal",
+            "-i", t <= 5 ? "battery-empty" : "battery-caution",
+            t <= 5 ? "Bateria quase vazia" : "Bateria fraca",
+            t <= 5 ? "Restam " + pct + " %. Liga o carregador já: o computador vai desligar-se em breve."
+                   : "Restam " + pct + " %. Liga o carregador."});
+    }
+    return changed;
+}
 Image gSecurityIcon;
 std::unique_ptr<cybersafe::AsyncPoller> gSecurityPoller;
 std::atomic<bool> gSecurityFresh{false};
@@ -1219,6 +1292,9 @@ void drawBar() {
     const int speakerGap = std::max(8,gBar.glyphGap);
     int rightReserve = 8;
     if (!clock.empty()) rightReserve += textW(clock) + gBar.glyphGap;
+    const std::string batteryText = gBattery.present ? std::to_string(gBattery.pct) + "%" : "";
+    const int batteryW = wifiW;   // pilha deitada, da largura de um ícone
+    if (gBattery.present) rightReserve += batteryW + 4 + textW(batteryText) + gBar.glyphGap;
     rightReserve += speakerW + speakerGap;
     rightReserve += wifiW + gBar.glyphGap;
     if (gSecurityIcon.ok()) rightReserve += wifiW + gBar.glyphGap;
@@ -1331,6 +1407,37 @@ void drawBar() {
         XSetForeground(dpy, gc, cText);
         nigor_text::draw(dpy, target, gc, font, rx - tw, base, clock);
         rx -= tw + gBar.glyphGap;
+    }
+    // Bateria: pilha deitada que enche com a carga, e a percentagem. Âmbar até 20 %,
+    // vermelho até 10 %; a carregar, enchimento no acento e um raio.
+    gBatteryBox = {0, 0};
+    if (gBattery.present) {
+        const int tw = textW(batteryText);
+        XSetForeground(dpy, gc, gBattery.charging ? cText : gBattery.pct <= 10 ? cError : cMuted);
+        nigor_text::draw(dpy, target, gc, font, rx - tw, base, batteryText);
+        rx -= tw + 4;
+        const int bh = std::max(8, batteryW * 11 / 20), bw = batteryW - 3;
+        const int bx = rx - batteryW, by = (barH - bh) / 2;
+        const unsigned long fill = gBattery.charging ? cRibbonHi : gBattery.pct <= 10 ? cError
+                                 : gBattery.pct <= 20 ? cWarn : cText;
+        XSetForeground(dpy, gc, cText);
+        XSetLineAttributes(dpy, gc, 1, LineSolid, CapButt, JoinMiter);
+        XDrawRectangle(dpy, target, gc, bx, by, bw, bh);
+        XFillRectangle(dpy, target, gc, bx + bw + 1, by + bh / 3, 2, bh - 2 * (bh / 3));   // polo
+        const int inner = bw - 3, fw = std::max(gBattery.pct > 0 ? 1 : 0, inner * gBattery.pct / 100);
+        XSetForeground(dpy, gc, fill);
+        XFillRectangle(dpy, target, gc, bx + 2, by + 2, fw, bh - 3);
+        if (gBattery.charging) {
+            // Raio da altura da pilha, inclinado: ocupa ~40 % da largura para se ler em 10 px.
+            const int cx = bx + bw / 2, top = by + 1, bot = by + bh, mid = by + bh / 2, dx = std::max(3, bw / 5);
+            XPoint bolt[] = {{short(cx + dx / 2), short(top)}, {short(cx - dx), short(mid + 1)},
+                             {short(cx), short(mid + 1)}, {short(cx - dx / 2), short(bot)},
+                             {short(cx + dx), short(mid - 1)}, {short(cx), short(mid - 1)}};
+            XSetForeground(dpy, gc, cText);
+            XFillPolygon(dpy, target, gc, bolt, 6, Nonconvex, CoordModeOrigin);
+        }
+        gBatteryBox = {bx - 2, rx - bx + 4 + tw};
+        rx -= batteryW + gBar.glyphGap;
     }
     // Flow vectors, rasterized at build time. Existing AUDIO-006 state only.
     const auto* output=audio.master();
@@ -1939,6 +2046,23 @@ int runSelfTest() {
         check(tall.cards[0].second == 80 + 2 * nigor_appearance::s2 && tall.cards[1].second == 200 + 2 * nigor_appearance::s2,
               "janelas muito estreitas ou largas ficam com miniaturas razoáveis");
     }
+    {
+        const Battery none = parseBattery("", "Discharging");
+        const Battery low = parseBattery("9\n", "Discharging"), plug = parseBattery("100", "Not charging");
+        check(!none.present && low.present && low.pct == 9 && !low.charging, "bateria: leitura e descarga");
+        check(plug.charging && parseBattery("50", "Charging").charging && parseBattery("101", "Full").pct == 100,
+              "bateria: ligado à corrente e limite de 100 %");
+        int announced = 100;
+        check(batteryAlert(parseBattery("11", "Discharging"), announced) == 0, "bateria: 11 % sem aviso");
+        check(batteryAlert(parseBattery("10", "Discharging"), announced) == 10, "bateria: aviso aos 10 %");
+        check(batteryAlert(parseBattery("9", "Discharging"), announced) == 0, "bateria: 10 % avisa só uma vez");
+        check(batteryAlert(parseBattery("5", "Discharging"), announced) == 5 &&
+              batteryAlert(parseBattery("4", "Discharging"), announced) == 0, "bateria: aviso aos 5 %, uma vez");
+        check(batteryAlert(parseBattery("4", "Charging"), announced) == 0 &&
+              batteryAlert(parseBattery("8", "Discharging"), announced) == 10, "bateria: carregar rearma os avisos");
+        int fresh = 100;
+        check(batteryAlert(parseBattery("3", "Discharging"), fresh) == 5, "bateria: abaixo de 5 % avisa o 5 %");
+    }
     printf("SELFTEST checks=%d failures=%d\n", checks, failures);
     return failures ? 1 : 0;
 }
@@ -2179,6 +2303,7 @@ int main(int argc, char** argv) {
         }
         updateAutoHide();
         if (readSecurityTone()) dirty = true;
+        if (batteryTick()) dirty = true;
         if (dirty) {
             dirty = false;
             drawBar();
