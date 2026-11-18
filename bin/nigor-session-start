@@ -156,6 +156,12 @@ PICOM_CONF=/nigor/etc/nigor/picom.conf
 [ -f "$PICOM_CONF" ] || PICOM_CONF=/etc/xdg/picom.conf
 picom -b --config "$PICOM_CONF" --backend xrender --vsync --no-fading-openclose 2>/dev/null || picom -b --no-vsync 2>/dev/null || true
 
+# 0.9. Pastas de utilizador (Documents, Music, ...) antes de qualquer app: sem elas o Flatpak
+#      não liga xdg-documents ao disco e apps como o CurseForge perdem o que instalam.
+if [ -x /nigor/bin/nigor-user-dirs ]; then
+    /nigor/bin/nigor-user-dirs && nigor_startup_log "user_dirs_ok" || nigor_startup_log "user_dirs_failed"
+fi
+
 # 1. Carregar papel de parede configurado
 if [ -x /nigor/bin/nigor-wallpaper-init ]; then
     /nigor/bin/nigor-wallpaper-init &

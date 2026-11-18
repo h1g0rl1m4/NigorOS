@@ -1,0 +1,44 @@
+#!/bin/sh
+# nigor-user-dirs — garante as pastas de utilizador (Documents, Music, ...) e declara-as em
+# ~/.config/user-dirs.dirs. Sem isto o «Documentos» do sistema é a própria $HOME e o Flatpak
+# não liga xdg-documents ao disco: o CurseForge (xdg-documents/curseforge) escrevia numa pasta
+# temporária da sandbox e perdia os modpacks ao fechar.
+# Idempotente: não muda linhas que já existam nem renomeia pastas.
+#   nigor-user-dirs              aplica à $HOME
+#   nigor-user-dirs --selftest   verifica numa $HOME temporária
+set -eu
+
+aplicar() {
+    conf="${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs"
+    mkdir -p "$(dirname "$conf")"
+    [ -e "$conf" ] || printf '# Pastas de utilizador (nigor-user-dirs). Formato: XDG_xxx_DIR="$HOME/yyy"\n' > "$conf"
+    for par in DESKTOP:Desktop DOWNLOAD:Downloads TEMPLATES:Templates PUBLICSHARE:Public \
+               DOCUMENTS:Documents MUSIC:Music PICTURES:Pictures VIDEOS:Videos; do
+        chave=${par%%:*}; nome=${par#*:}
+        if grep -q "^XDG_${chave}_DIR=" "$conf"; then
+            # já declarada: só garante que a pasta existe
+            valor=$(sed -n "s/^XDG_${chave}_DIR=\"\(.*\)\"$/\1/p" "$conf" | head -1)
+            caminho=$(printf '%s' "$valor" | sed "s|^\$HOME|$HOME|")
+            [ "$caminho" = "$HOME" ] || mkdir -p "$caminho"
+        else
+            printf 'XDG_%s_DIR="$HOME/%s"\n' "$chave" "$nome" >> "$conf"
+            mkdir -p "$HOME/$nome"
+        fi
+    done
+}
+
+if [ "${1:-}" = --selftest ]; then
+    t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+    mkdir -p "$t/.config" "$t/Videos"
+    printf 'XDG_VIDEOS_DIR="$HOME/Videos"\n' > "$t/.config/user-dirs.dirs"
+    HOME=$t XDG_CONFIG_HOME=$t/.config aplicar
+    HOME=$t XDG_CONFIG_HOME=$t/.config aplicar   # segunda vez não duplica
+    f=0
+    [ -d "$t/Documents" ] || { echo "FALHA: Documents criada"; f=1; }
+    [ "$(grep -c '^XDG_DOCUMENTS_DIR=' "$t/.config/user-dirs.dirs")" = 1 ] || { echo "FALHA: sem duplicados"; f=1; }
+    [ "$(grep -c '^XDG_VIDEOS_DIR=' "$t/.config/user-dirs.dirs")" = 1 ] || { echo "FALHA: linha existente mantida"; f=1; }
+    [ "$(grep -c '^XDG_' "$t/.config/user-dirs.dirs")" = 8 ] || { echo "FALHA: 8 pastas"; f=1; }
+    echo "user-dirs selftest: $f falhas"
+    exit $f
+fi
+aplicar

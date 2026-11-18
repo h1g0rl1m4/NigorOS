@@ -96,6 +96,7 @@ check: all
 	$(OUT)/nigor-teclado --selftest | tail -1
 	$(OUT)/nigor-widgets --selftest | tail -1
 	bin/nigor-theme-sync --selftest | tail -1
+	bin/nigor-user-dirs --selftest | tail -1
 
 limpar:
 	rm -f bin/*~ etc/nigor/*~
