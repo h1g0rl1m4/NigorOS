@@ -1378,11 +1378,13 @@ void moveToDesktop(Window c, int d) {
 
 // Prevenção de roubo de foco (EWMH): a barra, o Alt+Tab e os painéis (origem 2) repõem sempre.
 // A própria aplicação (origem 1, ou 0 antiga) só repõe se trouxer uma interação do utilizador
-// posterior à minimização: o Electron/Chromium pede ativação logo a seguir ao Super+D e voltava.
+// claramente posterior à minimização: o Electron/Chromium pede ativação logo a seguir ao Super+D,
+// e com a hora de largar a tecla Super (que ainda recebe), uns milissegundos depois de minimizar.
+constexpr int32_t kActivationGraceMs = 1500;
 bool activationRestores(const Frame& f, long source, Time when) {
     if (source == 2) return true;
     if (!when || !f.minimizedAt) return false;
-    return static_cast<int32_t>(static_cast<uint32_t>(when) - static_cast<uint32_t>(f.minimizedAt)) > 0;
+    return static_cast<int32_t>(static_cast<uint32_t>(when) - static_cast<uint32_t>(f.minimizedAt)) > kActivationGraceMs;
 }
 void handleClientMessage(XClientMessageEvent& ev) {
     if (ev.message_type == aCurDesktop && ev.format == 32) { switchDesktop((int)ev.data.l[0]); return; }
@@ -1536,9 +1538,10 @@ static int selftest() {
         check(activationRestores(f, 2, 0), "ativar: barra/Alt+Tab repõe sempre");
         check(!activationRestores(f, 1, 990) && !activationRestores(f, 1, 1000), "ativar: app sem interação nova não repõe");
         check(!activationRestores(f, 1, 0) && !activationRestores(f, 0, 0), "ativar: app sem hora não repõe");
-        check(activationRestores(f, 1, 1500), "ativar: app com interação posterior repõe");
+        check(!activationRestores(f, 1, 1090), "ativar: largar a tecla Super logo a seguir não repõe");
+        check(activationRestores(f, 1, 4000), "ativar: app com interação posterior repõe");
         f.minimizedAt = 0xFFFFFF00u;
-        check(activationRestores(f, 1, 0x10), "ativar: hora X com volta do contador");
+        check(activationRestores(f, 1, 0x1000), "ativar: hora X com volta do contador");
         f.minimizedAt = 0;
         check(!activationRestores(f, 1, 5000), "ativar: hora da minimização desconhecida não repõe");
     }
