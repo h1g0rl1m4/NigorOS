@@ -1127,7 +1127,8 @@ void setFullscreen(Frame& f, bool on) {
 // ecrã ou maximizada, sem _NET_WM_STATE_FULLSCREEN: a barra ficava por cima e a barra de
 // título à vista. A geometria não chega (o Claude e os browsers também cobrem o ecrã), por
 // isso conta a identidade: Steam/Wine, uma app com Categories=Game que não seja lançador,
-// ou um processo lançado por um lançador de jogos.
+// um processo lançado por um lançador de jogos, ou um motor de jogo carregado (SDL, GLFW/
+// LWJGL do Minecraft Java, Unity, Godot, FNA, MonoGame, raylib).
 const std::set<std::string> kGameLaunchers = {
     "steam", "steamwebhelper", "heroic", "lutris", "curseforge", "com.overwolf.curseforge",
     "overwolf", "minecraft-launcher", "horizon-launcher", "itch", "bottles", "minigalaxy",
@@ -1137,11 +1138,28 @@ std::string lowerStr(std::string v) {
     return v;
 }
 bool isLauncherName(const std::string& n) { return kGameLaunchers.count(lowerStr(n)) > 0; }
+// Pura (testada): uma linha de /proc/PID/maps com uma biblioteca de motor de jogo.
+bool engineLibrary(const std::string& path) {
+    const std::string file = lowerStr(path.substr(path.rfind('/') + 1));
+    static const char* const kEngines[] = {"libsdl2", "libsdl3", "libsdl-1.2", "libglfw", "liblwjgl",
+                                           "unityplayer", "libgodot", "libfna3d", "libmonogame", "libraylib"};
+    for (const char* e : kEngines) if (file.rfind(e, 0) == 0) return true;
+    return false;
+}
+bool loadsGameEngine(long pid) {
+    std::ifstream maps("/proc/" + std::to_string(pid) + "/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        const size_t slash = line.find('/');
+        if (slash != std::string::npos && engineLibrary(line.substr(slash))) return true;
+    }
+    return false;
+}
 // Pura (testada no --selftest).
 bool gameIdentity(const std::string& cls, const std::string& inst, const std::vector<std::string>& ancestors,
-                  bool steamEnv, bool wine, const std::set<std::string>& gameClasses) {
+                  bool steamEnv, bool wine, const std::set<std::string>& gameClasses, bool engine = false) {
     if (isLauncherName(cls) || isLauncherName(inst)) return false;
-    if (steamEnv || wine) return true;
+    if (steamEnv || wine || engine) return true;
     if (lowerStr(inst).rfind("steam_app_", 0) == 0) return true;
     if (gameClasses.count(lowerStr(cls)) || gameClasses.count(lowerStr(inst))) return true;
     for (const auto& a : ancestors) if (isLauncherName(a)) return true;
@@ -1216,7 +1234,7 @@ bool isGameWindow(Window c) {
                                &got, &fmt, &n, &after, &p) == Success && p && n) pid = *(long*)p;
         if (p) XFree(p);
     }
-    bool steamEnv = false, wine = false;
+    bool steamEnv = false, wine = false, engine = false;
     std::vector<std::string> ancestors;
     if (pid > 1) {
         std::ifstream env("/proc/" + std::to_string(pid) + "/environ");
@@ -1228,20 +1246,32 @@ bool isGameWindow(Window c) {
         wine = exe.find("wine") != std::string::npos ||
                (exe.size() > 4 && exe.compare(exe.size() - 4, 4, ".exe") == 0);
         for (long p = parentPid(pid), i = 0; p > 1 && i < 32; p = parentPid(p), i++) ancestors.push_back(exeName(p));
+        engine = loadsGameEngine(pid);
     }
-    const bool game = gameIdentity(cls, inst, ancestors, steamEnv, wine, gameDesktops());
-    dbg("jogo? 0x%lx %s/%s steam=%d wine=%d -> %d", c, inst.c_str(), cls.c_str(), steamEnv, wine, game);
+    const bool game = gameIdentity(cls, inst, ancestors, steamEnv, wine, gameDesktops(), engine);
+    dbg("jogo? 0x%lx %s/%s steam=%d wine=%d motor=%d -> %d", c, inst.c_str(), cls.c_str(), steamEnv, wine, engine, game);
     return game;
 }
-// Jogo que ocupa o monitor (maximizado ou do tamanho do ecrã) passa a ecrã inteiro:
-// sem barra de título, por cima da barra de tarefas, modo de jogo e rato preso ao ecrã.
+// Só a janela principal do jogo: diálogos, janelas filhas e janelinhas (instaladores do Wine,
+// avisos) ficam como estão.
+bool mainGameWindow(const Frame& f) {
+    Window owner = None;
+    if (XGetTransientForHint(dpy, f.client, &owner) && owner) return false;
+    if (f.reqW < 640 || f.reqH < 400) return false;
+    Atom got; int fmt; unsigned long n, after; unsigned char* p = nullptr;
+    bool normal = true;
+    if (XGetWindowProperty(dpy, f.client, aWindowType, 0, 8, False, XA_ATOM, &got, &fmt, &n, &after, &p) ==
+            Success && p && n)
+        normal = ((Atom*)p)[0] == XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_NORMAL", False);
+    if (p) XFree(p);
+    return normal;
+}
+// Jogo reconhecido passa a ecrã inteiro, mesmo que abra em janela: sem barra de título, por
+// cima da barra de tarefas, modo de jogo e rato preso ao ecrã. O F11 do jogo volta a janela.
 void considerGame(Frame& f) {
     if (f.fullscreen || f.gameOptOut || f.minimized) return;
-    if (f.game < 0) f.game = isGameWindow(f.client) ? 1 : 0;
-    if (!f.game) return;
-    const auto m = nigor_display::containing(dpy, {f.x, f.y, f.w, f.h});
-    // Conta o tamanho pedido: o WM já o encolheu para caber com a barra e a barra de título.
-    if (f.maximized || (f.reqW >= m.w && f.reqH >= m.h - gBarH - gTitlebarH)) setFullscreen(f, true);
+    if (f.game < 0) f.game = mainGameWindow(f) && isGameWindow(f.client) ? 1 : 0;
+    if (f.game) setFullscreen(f, true);
 }
 
 // Enquanto a janela ativa está em ecrã inteiro (_NET_WM_STATE_FULLSCREEN, o que os
@@ -1522,6 +1552,11 @@ static int selftest() {
         check(gameIdentity("Game.exe", "game.exe", {}, true, false, {}), "jogo: SteamAppId no ambiente");
         check(!gameIdentity("com.anthropic.Claude", "com.anthropic.claude", {"systemd"}, false, false, desks),
               "jogo: Claude maximizado não é jogo");
+        check(gameIdentity("Minecraft", "minecraft", {}, false, false, {}, true), "jogo: motor de jogo carregado");
+        check(!gameIdentity("steam", "steam", {}, false, false, {}, true), "jogo: lançador com SDL não é jogo");
+        check(engineLibrary("/usr/lib/libSDL2-2.0.so.0") && engineLibrary("/x/natives/liblwjgl_glfw.so") &&
+              engineLibrary("/g/UnityPlayer.so") && !engineLibrary("/usr/lib/libGL.so.1") &&
+              !engineLibrary("/usr/lib/libgdk-3.so"), "jogo: bibliotecas de motor");
     }
     printf("wm selftest: %d falhas\n", fails);
     return fails ? 1 : 0;
