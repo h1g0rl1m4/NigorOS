@@ -226,6 +226,11 @@ if [ -x /nigor/bin/nigor-clip ]; then
 fi
 
 # 5.28. Widgets do ambiente de trabalho (relógio e sistema); desligam-se nas Definições.
+# Avisos de bateria fraca dos dispositivos sem fios (auscultadores, rato, teclado).
+if [ -x /nigor/bin/nigor-power ]; then
+    /nigor/bin/nigor-power --vigiar >/tmp/nigor-power.log 2>&1 &
+    nigor_startup_log "component_spawned name=nigor-power pid=$!"
+fi
 if [ -x /nigor/bin/nigor-widgets ]; then
     /nigor/bin/nigor-widgets >/tmp/nigor-widgets.log 2>&1 &
     nigor_startup_log "component_spawned name=nigor-widgets pid=$!"

@@ -768,6 +768,7 @@ Battery readBattery() {
         if (e->d_name[0] == '.') continue;
         const std::string dir = root + "/" + e->d_name;
         if (readSmallFile(dir + "/type") != "Battery" || readSmallFile(dir + "/present") == "0") continue;
+        if (readSmallFile(dir + "/scope") == "Device") continue;   // rato/auscultadores: são do nigor-power
         b = parseBattery(readSmallFile(dir + "/capacity"), readSmallFile(dir + "/status"));
         if (b.present) break;
     }
@@ -2270,6 +2271,9 @@ int main(int argc, char** argv) {
                 } else if (boxHit(gTrayBox, ev.xbutton.x)) {
                     // programas em segundo plano: o nigor-tray mostra ou esconde o painel
                     launchAnchored(NIGOR_TRAY_EXECUTABLE, "nigor-tray", gTrayBox);
+                } else if (boxHit(gBatteryBox, ev.xbutton.x)) {
+                    // bateria: portátil e dispositivos sem fios (clicar fora fecha)
+                    launchAnchored("/nigor/bin/nigor-power", "nigor-power", gBatteryBox);
                 } else if (boxHit(gClockBox, ev.xbutton.x)) {
                     // relógio: painel do nigor-notify (como a data/hora no Windows)
                     if (fork() == 0) { setsid(); execl("/nigor/bin/nigor-notify", "nigor-notify", "--painel", (char*)nullptr); _exit(127); }
