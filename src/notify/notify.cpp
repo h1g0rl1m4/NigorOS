@@ -107,8 +107,13 @@ struct Note {
 constexpr int kDefaultTimeoutMs = 6000;
 constexpr size_t kMaxVisible = 4;
 
+bool hasButtons(const Note& n) {
+    for (size_t i = 0; i + 1 < n.actions.size(); i += 2) if (n.actions[i] != "default") return true;
+    return false;
+}
 Clock::time_point deadline(const Note& n, Clock::time_point now) {
-    if (n.urgency >= 2 && n.timeoutMs <= 0) return Clock::time_point::max();  // crítico: fica até ser fechado
+    // Crítico, ou à espera de resposta (ex.: código de emparelhamento): fica até ser fechado.
+    if ((n.urgency >= 2 || hasButtons(n)) && n.timeoutMs <= 0) return Clock::time_point::max();
     const int ms = n.timeoutMs < 0 ? kDefaultTimeoutMs : n.timeoutMs == 0 ? kDefaultTimeoutMs * 2 : n.timeoutMs;
     return now + std::chrono::milliseconds(ms);
 }
@@ -123,6 +128,18 @@ const Note* duplicateOf(const std::vector<Note>& notes, const Note& n, Clock::ti
 bool hasDefault(const Note& n) {
     for (size_t i = 0; i + 1 < n.actions.size(); i += 2) if (n.actions[i] == "default") return true;
     return false;
+}
+// Botões das ações (tudo menos "default"), numa linha ao fundo do cartão, larguras iguais.
+// Pura (testada): o desenho e o clique usam a mesma geometria.
+struct Button { int x, y, w, h; std::string key, label; };
+std::vector<Button> buttonsFor(const Note& n, int left, int right, int bh) {
+    std::vector<Button> out;
+    for (size_t i = 0; i + 1 < n.actions.size(); i += 2)
+        if (n.actions[i] != "default") out.push_back({0, 0, 0, bh, n.actions[i], n.actions[i + 1]});
+    if (out.empty()) return out;
+    const int gap = 8, k = static_cast<int>(out.size()), bw = (n.w - left - right - gap * (k - 1)) / k;
+    for (int i = 0; i < k; ++i) out[i] = {left + i * (bw + gap), n.h - 12 - bh, bw, bh, out[i].key, out[i].label};
+    return out;
 }
 
 // ---------- painel: modelo (puro, testado) ----------
@@ -254,7 +271,10 @@ struct Server {
             [&](const std::string& s) { return nigor_text::width(dpy, font, s); },
             [&](const std::string& s) { return nigor_text::fit(dpy, font, s, text); });
         n.h = s3 + small.height() + s1 + bold.height() + (body.empty() ? 0 : s1 + int(body.size()) * font.height()) + s3;
+        if (hasButtons(n)) n.h += buttonH() + s2;
     }
+    int buttonH() const { return font.height() + 2 * nigor_appearance::s2; }
+    std::vector<Button> buttons(const Note& n) const { return buttonsFor(n, nigor_appearance::s4 + 4, nigor_appearance::s4, buttonH()); }
 
     void layout() {
         using namespace nigor_appearance;
@@ -326,6 +346,15 @@ struct Server {
             [&](const std::string& s) { return nigor_text::fit(dpy, font, s, text); });
         XSetForeground(dpy, gc, ember::color(dpy, t->textDim));
         for (const auto& line : body) { nigor_text::draw(dpy, buf, gc, font, x, y + font.ascent, line); y += font.height(); }
+        bool first = true;   // a primeira ação é a principal (ex.: «Confirmar»)
+        for (const auto& b : buttons(n)) {
+            ember::rounded(dpy, buf, gc, b.x, b.y, b.w, b.h, r1, ember::color(dpy, first ? t->accentFill : t->surface));
+            const std::string label = nigor_text::fit(dpy, font, b.label, b.w - 2 * s2);
+            XSetForeground(dpy, gc, ember::color(dpy, t->text));
+            nigor_text::draw(dpy, buf, gc, font, b.x + (b.w - nigor_text::width(dpy, font, label)) / 2,
+                             nigor_text::baseline(b.y, b.h, font), label);
+            first = false;
+        }
         XCopyArea(dpy, buf, n.win, gc, 0, 0, n.w, n.h, 0, 0);
         XFreePixmap(dpy, buf);
     }
@@ -525,6 +554,15 @@ struct Server {
         for (auto& n : notes) {
             if (n.win != w) continue;
             const uint32_t id = n.id;
+            if (!onClose(n, x, y))
+                for (const auto& b : buttons(n))
+                    if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) {
+                        sd_bus_emit_signal(bus, "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                                           "ActionInvoked", "us", id, b.key.c_str());
+                        close(id, 2);
+                        return;
+                    }
+            if (hasButtons(n) && !onClose(n, x, y)) return;   // pede uma resposta: clicar no texto não a dá
             if (!onClose(n, x, y) && hasDefault(n))
                 sd_bus_emit_signal(bus, "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
                                    "ActionInvoked", "us", id, "default");
@@ -621,6 +659,15 @@ int selftest() {
     check(plain("<b>Ameaça</b> em &lt;Downloads&gt; &amp; mais") == "Ameaça em <Downloads> & mais", "marcação e entidades");
     check(plain("sem marcação") == "sem marcação", "texto simples intacto");
     check(plain("a & b") == "a & b", "& solto intacto");
+    {
+        Note n; n.w = 360; n.h = 150; n.actions = {"default", "Abrir", "yes", "Confirmar", "no", "Recusar"};
+        const auto bs = buttonsFor(n, 20, 16, 30);
+        check(bs.size() == 2 && bs[0].key == "yes" && bs[1].label == "Recusar", "ações viram botões (sem a default)");
+        check(bs[1].x + bs[1].w <= 360 - 16 && bs[0].x + bs[0].w < bs[1].x && bs[0].y == 150 - 12 - 30, "botões cabem no cartão");
+        check(deadline(n, Clock::now()) == Clock::time_point::max(), "à espera de resposta: não expira");
+        n.actions = {"default", "Abrir"};
+        check(buttonsFor(n, 20, 16, 30).empty() && deadline(n, Clock::now()) != Clock::time_point::max(), "só default: sem botões");
+    }
     auto w = [](const std::string& s) { return int(s.size()); };
     auto f = [](const std::string& s) { return s.substr(0, 10); };
     auto l = wrap("um dois tres quatro", 9, 4, w, f);
