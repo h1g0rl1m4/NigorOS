@@ -41,6 +41,13 @@ if command -v xset >/dev/null 2>&1; then
     xset fp rehash >/dev/null 2>&1 || true
 fi
 
+# Tamanho do cursor fixo: sem ele, a libXcursor deriva-o do ecrã virtual (com dois
+# monitores empilhados dá ~52 px) e cada toolkit escolhe um tamanho diferente.
+export XCURSOR_THEME="${XCURSOR_THEME:-Adwaita}" XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+printf 'Xcursor.theme: %s\nXcursor.size: %s\n' "$XCURSOR_THEME" "$XCURSOR_SIZE" | xrdb -merge 2>/dev/null || true
+command -v systemctl >/dev/null 2>&1 && systemctl --user import-environment XCURSOR_THEME XCURSOR_SIZE 2>/dev/null || true
+dbus-update-activation-environment XCURSOR_THEME XCURSOR_SIZE 2>/dev/null || true
+
 # Sem isto o X mostra o cursor em "X" sobre o desktop e as molduras.
 xsetroot -cursor_name left_ptr 2>/dev/null || true
 
