@@ -595,6 +595,7 @@ void draw() {
     ember::rounded(dpy, buf, gc, 0, 0, mw, 3, 0, c.accentFill);
     XSetForeground(dpy, gc, c.accent);
     XDrawLine(dpy, buf, gc, 0, 0, mw - 1, 0);
+    nigor_glass::rim(dpy, buf, gc, surf, tk->bg, 1, 3, mw - 2, s3);   // vidro: luz logo abaixo da fita
     const int pad = s4, inner = mw - 2 * pad;
 
     // rodapé: utilizador e energia
@@ -918,7 +919,7 @@ int main(int argc, char** argv) {
     }
     auto col = [](const char* hex) { return surf.argb ? surf.pixel(dpy, hex) : ember::color(dpy, hex); };
     c = {col(tk->bg), col(tk->surface), col(tk->raised), col(tk->sunken), col(tk->outline), col(tk->text),
-         col(tk->textDim), col(accentHex.empty() ? tk->accentFill : accentHex.c_str()), col(tk->accent),
+         col(surf.dim.empty() ? tk->textDim : surf.dim.c_str()), col(accentHex.empty() ? tk->accentFill : accentHex.c_str()), col(tk->accent),
          col(tk->error), col(tk->sheen)};
     if (surf.argb) c.surface = c.bg = surf.pixel(dpy, tk->bg, surf.alpha);   // o vidro tem o tom e o alfa da barra
 

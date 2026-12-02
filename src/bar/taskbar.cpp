@@ -106,6 +106,7 @@ int screenW = 0, screenH = 0, barX = 0, barY = 0, rootH = 0, randrBase = -1;
 // Superfície da barra (e da pré-visualização e da lista, que partilham o GC):
 // vidro ARGB quando o material e o compositor o permitem, senão a clássica.
 nigor_glass::Surface gSurf;
+std::string gTint;   // tom do vidro (token bg), para o rebordo especular
 unsigned long cBg, cRaised, cOutline, cSheen, cText, cMuted, cRibbon, cRibbonHi, cError, cWarn;
 Atom aType, aTypeDock, aStrut, aStrutPartial, aHidden, aClientList, aActive,
      aWmName, aNetWmName, aUtf8, aSupported, aNetWmIcon, aCells;
@@ -1249,10 +1250,15 @@ void drawBar() {
     XSetForeground(dpy, gc, cBg);
     XFillRectangle(dpy, target, gc, 0, 0, screenW, barH);
     // Lábio da laca: contorno e, logo abaixo, o fio de luz que vem de cima.
-    XSetForeground(dpy, gc, cOutline);
-    XDrawLine(dpy, target, gc, 0, 0, screenW, 0);
-    XSetForeground(dpy, gc, cSheen);
-    XDrawLine(dpy, target, gc, 0, 1, screenW, 1);
+    if (gSurf.argb) {   // vidro: luz no rebordo, a apagar-se para dentro da barra
+        if (barPos == "top") nigor_glass::rim(dpy, target, gc, gSurf, gTint.c_str(), 0, barH - 1, screenW, 1);
+        else nigor_glass::rim(dpy, target, gc, gSurf, gTint.c_str(), 0, 0, screenW, std::max(4, barH / 7));
+    } else {
+        XSetForeground(dpy, gc, cOutline);
+        XDrawLine(dpy, target, gc, 0, 0, screenW, 0);
+        XSetForeground(dpy, gc, cSheen);
+        XDrawLine(dpy, target, gc, 0, 1, screenW, 1);
+    }
 
     // O emblema assenta diretamente na laca, sem caixa à volta.
     if (gStartLogo.ok()) {
@@ -1874,7 +1880,8 @@ void applyPalette() {
     cOutline = hexColor(t.outline, WhitePixel(dpy, scr));
     cSheen = hexColor(t.sheen, cOutline);
     cText = hexColor(t.text, WhitePixel(dpy, scr));
-    cMuted = hexColor(t.textDim, cText);
+    cMuted = hexColor(gSurf.dim.empty() ? t.textDim : gSurf.dim.c_str(), cText);
+    gTint = t.bg;
     cRibbonHi = hexColor(t.accent, cText);
     cRibbon = hexColor(accent.empty() ? t.accentFill : accent.c_str(),
                        hexColor(t.accentFill, cRibbonHi));

@@ -82,25 +82,46 @@ inline double minAlpha(const Rgb& tint, const std::vector<Rgb>& texts,
     return 1.0;
 }
 
+inline Rgb mix(const Rgb& a, const Rgb& b, double k) { return over(b, k, a); }   // k=0 -> a, k=1 -> b
+inline std::string hex(const Rgb& c) {
+    char out[8];
+    std::snprintf(out, sizeof out, "#%02X%02X%02X", (int)std::lround(c.r * 255), (int)std::lround(c.g * 255),
+                  (int)std::lround(c.b * 255));
+    return out;
+}
+
 struct Spec {
     double alpha = 1.0;  // 1 = opaco (superfície clássica)
     bool blur = false;   // pede desfoque ao compositor
+    std::string dim;     // texto secundário legível neste vidro (vazio = o textDim do tema)
 };
+// Texto secundário sobre vidro: o textDim do tema, aproximado do texto principal
+// só o necessário para continuar >= ratio sobre todos os fundos com este alfa.
+inline std::string legibleDim(const nigor_appearance::Tokens& t, double alpha,
+                              const std::vector<Rgb>& backgrounds, double ratio = 4.5) {
+    for (int step = 0; step <= 20; ++step) {
+        const Rgb d = mix(rgb(t.textDim), rgb(t.text), step / 20.0);
+        if (minAlpha(rgb(t.bg), {d}, backgrounds, ratio) <= alpha + 1e-9) return hex(d);
+    }
+    return t.text;
+}
 // Material + perfil -> alfa e desfoque. `behind` são as cores por trás da
 // superfície (só o Adaptive as usa; vazio = qualquer fundo).
 inline Spec spec(Material m, Profile p, const nigor_appearance::Tokens& t,
                  const std::vector<Rgb>& behind = {}) {
     if (p == Profile::Performance || m == Material::Solid) return {};
-    const std::vector<Rgb> texts{rgb(t.text), rgb(t.textDim)};
+    // O alfa segue o texto principal; o secundário ajusta a cor (legibleDim) em vez
+    // de tornar o vidro opaco.
     const bool measured = m == Material::Adaptive && !behind.empty();
-    double a = minAlpha(rgb(t.bg), texts, measured ? behind : anyBackground());
+    const std::vector<Rgb>& bgs = measured ? behind : anyBackground();
+    double a = minAlpha(rgb(t.bg), {rgb(t.text)}, bgs);
     // Frosted: mais denso que o mínimo legível — o desfoque mostra cor, não forma.
-    if (m == Material::Frosted) a = std::max(a, 0.90);
+    if (m == Material::Frosted) a = std::max(a, 0.75);
     // Adaptive sobre um fundo muito favorável podia chegar a 0: a superfície tem de se ler como superfície.
-    if (m == Material::Adaptive) a = std::max(a, 0.40);
+    if (m == Material::Adaptive) a = std::max(a, 0.35);
     // Equilibrado: sem desfoque, por isso quase opaco (o que está por trás veria-se nítido).
-    if (p == Profile::Balanced) return {std::max(a, 0.94), false};
-    return {a, a < 1.0};
+    if (p == Profile::Balanced) a = std::max(a, 0.94);
+    return {a, p != Profile::Balanced && a < 1.0, legibleDim(t, a, bgs)};
 }
 
 // ---- X ----
@@ -117,6 +138,7 @@ struct Surface {
     bool argb = false;
     double alpha = 1.0;
     bool blur = false;
+    std::string dim;   // texto secundário legível (vazio = textDim do tema)
     // Píxel para esta superfície; em ARGB, pré-multiplicado com o alfa dado.
     unsigned long pixel(Display* d, const char* hex, double a = 1.0) const {
         if (!argb) {
@@ -182,7 +204,25 @@ inline Surface surface(Display* d, int scr, int x = 0, int y = 0, int w = 0, int
     s.argb = true;
     s.alpha = sp.alpha;
     s.blur = sp.blur;
+    s.dim = sp.dim;
     return s;
+}
+
+// Rebordo especular do vidro: 1 px de luz no topo e um degradê que se apaga em
+// `h` px, composto sobre o tom (`tint` a s.alpha). Só em ARGB; desenha por cima
+// do fundo já pintado, por isso vai antes do conteúdo.
+inline void rim(Display* d, Drawable dst, GC gc, const Surface& s, const char* tint,
+                int x, int y, int w, int h, double peak = 0.28) {
+    if (!s.argb || w <= 0 || h <= 0) return;
+    const Rgb base = rgb(tint), white{1, 1, 1};
+    for (int i = 0; i < h; ++i) {
+        const double k = i == 0 ? peak : peak * 0.45 * (1.0 - (double)i / h);
+        // branco a k sobre o tom a alfa: alfa final e cor (não pré-multiplicada)
+        const double outA = k + s.alpha * (1 - k);
+        const Rgb c = mix(base, white, k / outA);
+        XSetForeground(d, gc, s.pixel(d, hex(c).c_str(), outA));
+        XFillRectangle(d, dst, gc, x, y + i, (unsigned)w, 1);
+    }
 }
 
 // Atributos obrigatórios de uma janela com esta superfície (visual próprio

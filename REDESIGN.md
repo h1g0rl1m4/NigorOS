@@ -519,3 +519,37 @@ leitor e 0,13 % com leitor (a resolução da medida é 0,03 %).
 
 Não feito: anterior, barra de progresso, capa do álbum, escolher entre vários
 leitores, ouvir `PropertiesChanged` em vez de sondar.
+
+## Fase 12 — vidro mais visível
+
+O vidro das fases 8–10 mal se via: o alfa garantia texto **e** texto secundário
+a 4,5:1 sobre branco, o que dava 0,85–0,90. Agora:
+
+- O alfa segue só o texto principal. O texto secundário passa a ser o
+  `textDim` do tema, aproximado do `text` apenas o necessário para continuar a
+  ≥ 4,5:1 sobre o mesmo vidro (`nigor_glass::legibleDim`). A regra de
+  acessibilidade mantém-se para todo o texto.
+- Alfas (`nigor-settings --selftest`), escuro / claro: Frosted 0,75 / 0,75,
+  Clear 0,61 / 0,55, Adaptive medido com mínimo de 0,35.
+- Rebordo especular (`nigor_glass::rim`): 1 px de luz no rebordo e um degradê
+  que se apaga, na barra (topo, ou base se a barra estiver em cima) e no menu
+  (logo abaixo da fita).
+- Desfoque do picom: gaussiano 21/10 (era 13/6).
+
+Medição (`tools/medir-vidro.sh`, Xephyr 1920x1080, barra com segundos, 20 s,
+% de um núcleo):
+
+| modo | Xephyr | picom | nigor-bar |
+|---|---:|---:|---:|
+| solid | 0,05 | 0,05 | 0,15 |
+| frosted + equilibrado | 0,05 | 0,00 | 0,10 |
+| frosted + premium | 7,90 | 0,00 | 0,10 |
+| frosted + premium, menu aberto | 9,30 | 0,10 | 0,15 |
+
+O desfoque 21/10 custa cerca do dobro do 13/6 (4,35 %) no Xephyr. Na sessão
+real (Xorg), o custo não foi medido.
+
+Ferramentas de ensaio: `tools/ensaio-vidro.sh`, `tools/medir-vidro.sh`,
+`tools/raiz.c` (fundo do root com `_XROOTPMAP_ID`; no Xephyr o feh não a
+publica) e `tools/leitor-mpris.py` (leitor MPRIS de ensaio).
+Capturas: `capturas/vidro2-frosted-clear.png`.

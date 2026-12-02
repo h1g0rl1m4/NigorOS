@@ -901,22 +901,24 @@ static int selftest() {
         const std::vector<Rgb> brightPaper{{0.95, 0.95, 0.97}, {0.80, 0.85, 0.90}};
         for (bool light : {false, true}) {
             const auto& t = nigor_appearance::tokens(light);
-            const std::vector<Rgb> texts{rgb(t.text), rgb(t.textDim)};
-            auto worst = [&](double a, const std::vector<Rgb>& bgs) {
+            // Texto principal e o secundário que o vidro escolheu (sp.dim).
+            auto worst = [&](const Spec& sp, const std::vector<Rgb>& bgs) {
                 double w = 99;
-                for (const Rgb& bg : bgs) for (const Rgb& tx : texts) w = std::min(w, contrast(tx, over(rgb(t.bg), a, bg)));
+                for (const Rgb& bg : bgs)
+                    for (const Rgb& tx : {rgb(t.text), rgb(sp.dim.c_str())})
+                        w = std::min(w, contrast(tx, over(rgb(t.bg), sp.alpha, bg)));
                 return w;
             };
             for (Material m : {Material::Frosted, Material::Clear}) {
                 const Spec sp = spec(m, Profile::Premium, t);
-                const double w = worst(sp.alpha, anyBackground());
+                const double w = worst(sp, anyBackground());
                 printf("%s vidro %s %s: alfa %.2f, pior contraste %.2f\n", w >= 4.5 ? "PASS" : "FAIL",
                        light ? "claro" : "escuro", m == Material::Clear ? "clear" : "frosted", sp.alpha, w);
                 if (w < 4.5) ++failures;
             }
             const auto paper = light ? brightPaper : darkPaper;
             const Spec ad = spec(Material::Adaptive, Profile::Premium, t, paper);
-            const double wa = worst(ad.alpha, paper);
+            const double wa = worst(ad, paper);
             printf("%s vidro %s adaptive (papel %s): alfa %.2f, pior contraste %.2f\n", wa >= 4.5 ? "PASS" : "FAIL",
                    light ? "claro" : "escuro", light ? "claro" : "escuro", ad.alpha, wa);
             if (wa < 4.5) ++failures;
@@ -924,8 +926,10 @@ static int selftest() {
                   "adaptive sobre papel favorável é mais transparente que clear");
             check(spec(Material::Adaptive, Profile::Premium, t).alpha == spec(Material::Clear, Profile::Premium, t).alpha,
                   "adaptive sem medição = pior caso (igual a clear)");
-            check(spec(Material::Frosted, Profile::Premium, t).alpha >= 0.90, "frosted >= 0.90");
-            check(ad.alpha >= 0.40, "adaptive nunca abaixo de 0.40");
+            check(spec(Material::Frosted, Profile::Premium, t).alpha >= 0.75, "frosted >= 0.75");
+            check(ad.alpha >= 0.35, "adaptive nunca abaixo de 0.35");
+            check(legibleDim(t, 1.0, anyBackground()) == hex(rgb(t.textDim)),
+                  "vidro opaco: o texto secundário é o do tema");
             check(spec(Material::Solid, Profile::Premium, t).alpha == 1.0 && !spec(Material::Solid, Profile::Premium, t).blur,
                   "solid é opaco");
             check(spec(Material::Clear, Profile::Performance, t).alpha == 1.0, "perfil desempenho = sólido");
