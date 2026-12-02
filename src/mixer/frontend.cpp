@@ -6,6 +6,8 @@
 #include <memory>
 #include <chrono>
 #include "../ui/fluent.h"
+#include "../ui/liquid.h"
+#include <poll.h>
 #include <X11/Xft/Xft.h>
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
@@ -129,9 +131,13 @@ class Frontend {
         for(auto& s:state.sessions)out<<s.id<<"="<<s.volume<<","<<s.muted<<"\n";
         const auto str=out.str();XChangeProperty(d,w,XInternAtom(d,"_NIGOR_MIXER_DEMO_STATE",False),XA_STRING,8,PropModeReplace,reinterpret_cast<const unsigned char*>(str.data()),static_cast<int>(str.size()));
     }
+    nigor_liquid::WindowGlass glass;   // o vidro do menu Iniciar sobre o papel de parede
     void draw() {
         controls.clear();clampScroll();
         rounded({0,0,width,height},0,0);
+        // O vidro cobre a parte visível (a vista desliza dentro de um pixmap mais alto).
+        if(glass.panel.on&&glass.panel.g.w==width&&glass.panel.g.h==viewportHeight)
+            glass.panel.paint(d,pix,gc,-1e9,-1e9,0,viewportOffset);
         rounded({20,24,38,38},12,1);speaker(27,33,false,3);
         text(70,43,"Mixer de Volume",4,title,width-132);
         text(70,63,"NigorOS Flow  /  Áudio",5,small,width-110);
@@ -339,8 +345,15 @@ public:
         XMapWindow(d,w);
         while(running){
             if(presenter)pump();
+            if(glass.due(d,w))dirty=true;   // vidro refeito: desenha já, antes de voltar a esperar
             if(dirty)draw();
-            if(audioPort&&!XPending(d)){audioPort->wait(ConnectionNumber(d),presenter->waitMs(nowMs()));continue;}
+            if(audioPort&&!XPending(d)){
+                auto ms=presenter->waitMs(nowMs());
+                const int gw=glass.wait();
+                if(gw>=0&&(ms<0||gw<ms))ms=gw;
+                audioPort->wait(ConnectionNumber(d),ms);continue;
+            }
+            if(glass.wait()>=0&&!XPending(d)){pollfd pf{ConnectionNumber(d),POLLIN,0};poll(&pf,1,glass.wait());continue;}
             XEvent e{};XNextEvent(d,&e); // Blocking wait: zero polling/timer/idle redraw.
             if(e.type==MotionNotify) while(XPending(d)){
                 XEvent next{};XPeekEvent(d,&next);
@@ -350,7 +363,7 @@ public:
             if(nigor_appearance::changed(d,e)){applyTheme();continue;}
             switch(e.type){
                 case Expose:dirty=true;break;
-                case ConfigureNotify:if(e.xconfigure.width!=width||e.xconfigure.height!=viewportHeight)resize(e.xconfigure.width,e.xconfigure.height);break;
+                case ConfigureNotify:glass.moved();if(e.xconfigure.width!=width||e.xconfigure.height!=viewportHeight)resize(e.xconfigure.width,e.xconfigure.height);break;
                 case ButtonPress:press(e.xbutton);break;
                 case MotionNotify:
                     if(grabbed){if(!(e.xmotion.state&Button1Mask))cancel();else {if(drag.motion(state,e.xmotion.x)&&presenter)presenter->volume(drag.id,state.find(drag.id)->volume);if(drag.id.empty())cancel();dirty=true;}}

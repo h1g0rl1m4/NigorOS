@@ -3,7 +3,7 @@
 #   make            compila para bin/
 #   make check      corre os self-tests (não abrem janelas)
 #   make limpar     apaga as cópias de segurança (*~) antes de gerar a ISO
-# Os restantes binários de bin/ (hotkeys, menu, settings, mixer, network, ...)
+# Os restantes binários de bin/ (hotkeys, ...)
 # NÃO são reconstruídos aqui: o fonte de alguns não corresponde ao binário.
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra
@@ -17,7 +17,7 @@ NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
 # CyberSafe: adaptador oficial (third_party/cybersafe, cópia do pacote 0.2.4-2).
 CYBERSAFE := -Ithird_party/cybersafe/include -pthread
 SEC_DEPS  := src/security/security_common.h third_party/cybersafe/include/cybersafe/nigor.hpp
-BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display osd notify lock clip teclado widgets power capture files appcenter)
+BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display osd notify lock clip teclado widgets power capture files appcenter mixer)
 
 all: $(BINS)
 
@@ -89,6 +89,10 @@ $(OUT)/nigor-files: src/files/files.cpp $(UI)
 # Centro de Aplicações (pacman via pkexec + Flatpak do utilizador; pesquisa em fios).
 $(OUT)/nigor-appcenter: src/appcenter/appcenter.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -pthread -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+# Painel de som (Mixer Flow). Reconstruído a partir de src/mixer/frontend.cpp: o resultado é
+# igual píxel a píxel ao binário de 30/10 (ensaio --demo no Xephyr, 2/12).
+$(OUT)/nigor-mixer: src/mixer/frontend.cpp $(wildcard src/mixer/*.h) $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/mixer $(XFT_C) $$(pkg-config --cflags libpulse) $< -o $@ $(XFT_L) $$(pkg-config --libs libpulse) -lX11 -lXext -lXrandr
 # Modos do segundo ecrã (aplica com o xrandr).
 $(OUT)/nigor-display: src/display/display.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
