@@ -497,3 +497,25 @@ Definições e ficheiros da pasta pessoal (a partir de 2 letras, no máximo 8).
 O texto do campo passou a dizê-lo. Não há calculadora nem pesquisa na web.
 
 Ensaio: Xephyr com picom, `nigor-menu --probe`, Frosted e Solid lado a lado.
+
+## Fase 11 — Activity Bar (MPRIS)
+
+Novo `src/ui/mpris.h` (`nigor_mpris`) e uma pílula ao centro da barra com o
+que está a tocar: glifo de estado (pausa quando toca, triângulo quando está em
+pausa), «título · artista» e ⏭. Clique na pílula = `PlayPause`; no ⏭ = `Next`.
+
+- Leitura: um fio com a sua própria ligação sd-bus (sessão) chama `ListNames`,
+  `PlaybackStatus` e `Metadata` uma vez por segundo, com limite de 300 ms por
+  chamada. A barra só copia o resultado; um leitor pendurado não a bloqueia.
+- Escolha: o leitor a tocar ganha ao que está em pausa; parado ou sem título
+  não aparece. A pílula encolhe entre as janelas e as leituras da direita e
+  desaparece quando não cabem ~6 letras.
+- A barra passa a ligar à `libsystemd` (já usada pelo `nigor-notify`).
+
+Ensaio no Xephyr com um leitor MPRIS mínimo (Gio, só de ensaio): a tocar →
+clique → em pausa → ⏭ → segunda faixa; o leitor registou `PlayPause` e `Next`.
+Medição (Xephyr 1920x1080, vidro, 30 s): `nigor-bar` 0,13 % de um núcleo sem
+leitor e 0,13 % com leitor (a resolução da medida é 0,03 %).
+
+Não feito: anterior, barra de progresso, capa do álbum, escolher entre vários
+leitores, ouvir `PropertiesChanged` em vez de sondar.

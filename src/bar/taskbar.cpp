@@ -26,6 +26,7 @@
 #include "icon_image.h"
 #include "text.h"
 #include "glass.h"
+#include "mpris.h"
 #include "audio_client.h"
 #include "mixer_anchor.h"
 #include "volume_flow_icons.h"
@@ -741,6 +742,10 @@ int startW = 108;
 // isto os glifos de som/rede eram desenhados mas não reagiam ao clique.
 struct HitBox { int x, w; };
 HitBox gSpeakerBox{0, 0};
+// Activity Bar: o que está a tocar (MPRIS), ao centro. Clique = play/pausa; ⏭ = seguinte.
+nigor_mpris::Watcher gMedia;
+nigor_mpris::Player gPlaying;
+HitBox gMediaBox{0, 0}, gMediaNextBox{0, 0};
 HitBox gWifiBox{0, 0};
 // CyberSafe: o botão só existe quando o cliente oficial e o painel estão instalados.
 // O estado no botão vem do adaptador oficial (cybersafe::AsyncPoller a 60 s, o
@@ -1541,6 +1546,42 @@ void drawBar() {
         const int tw = textW(host);
         XSetForeground(dpy, gc, cMuted);
         nigor_text::draw(dpy, target, gc, font, rx - tw, base, host);
+        rx -= tw + gBar.glyphGap;
+    }
+    // Activity Bar: pílula ao centro com o que está a tocar. Encolhe para caber entre as
+    // janelas e as leituras da direita; sem espaço para ~6 letras, não aparece.
+    gMediaBox = gMediaNextBox = {0, 0};
+    if (!gPlaying.bus.empty()) {
+        using namespace nigor_appearance;
+        const std::string lab = nigor_mpris::label(gPlaying);
+        const int g = std::max(10, font.height() * 3 / 4), ph = std::min(barH - 2 * gBar.cellInset, font.height() + 2 * s2);
+        const int chrome = s3 + g + s2 + s2 + g + s3, py = (barH - ph) / 2;
+        int pw = std::min(chrome + textW(lab), std::max(chrome, screenW / 4));
+        int pxl = std::max(x + gBar.cellGap, screenW / 2 - pw / 2);
+        pw = std::min(pw, rx - pxl);
+        if (pw >= chrome + textW("abcdef")) {
+            ember::rounded(dpy, target, gc, pxl, py, pw, ph, ph / 2, cRaised);
+            XSetForeground(dpy, gc, cSheen);
+            XDrawLine(dpy, target, gc, pxl + ph / 2, py, pxl + pw - ph / 2, py);
+            const int gx = pxl + s3, gy = py + (ph - g) / 2;
+            XSetForeground(dpy, gc, cRibbonHi);
+            if (gPlaying.status == "Playing") {   // a tocar: mostra pausa
+                XFillRectangle(dpy, target, gc, gx + g / 6, gy, g / 4, g);
+                XFillRectangle(dpy, target, gc, gx + g - g / 6 - g / 4, gy, g / 4, g);
+            } else {
+                XPoint tri[] = {{short(gx + g / 6), short(gy)}, {short(gx + g), short(gy + g / 2)}, {short(gx + g / 6), short(gy + g)}};
+                XFillPolygon(dpy, target, gc, tri, 3, Convex, CoordModeOrigin);
+            }
+            const int tx = gx + g + s2, nx = pxl + pw - s3 - g;
+            XSetForeground(dpy, gc, cText);
+            nigor_text::draw(dpy, target, gc, font, tx, base, nigor_text::fit(dpy, font, lab, nx - s2 - tx));
+            XSetForeground(dpy, gc, cMuted);   // seguinte: triângulo e barra
+            XPoint nxt[] = {{short(nx), short(gy)}, {short(nx + g * 2 / 3), short(gy + g / 2)}, {short(nx), short(gy + g)}};
+            XFillPolygon(dpy, target, gc, nxt, 3, Convex, CoordModeOrigin);
+            XFillRectangle(dpy, target, gc, nx + g * 2 / 3, gy, std::max(2, g / 6), g);
+            gMediaNextBox = {nx - s2, pxl + pw - (nx - s2)};
+            gMediaBox = {pxl, gMediaNextBox.x - pxl};
+        }
     }
     XCopyArea(dpy, target, barWin, gc, 0, 0, screenW, barH, 0, 0);
     XFreePixmap(dpy, target);
@@ -2097,6 +2138,16 @@ int runSelfTest() {
         int fresh = 100;
         check(batteryAlert(parseBattery("3", "Discharging"), fresh) == 5, "bateria: abaixo de 5 % avisa o 5 %");
     }
+    {   // Activity Bar: que leitor se mostra
+        using nigor_mpris::Player;
+        const std::vector<Player> ps{{"a", "Paused", "Pausado", ""}, {"b", "Playing", "A tocar", "Banda"},
+                                     {"c", "Playing", "", ""}, {"d", "Stopped", "Parado", ""}};
+        check(nigor_mpris::pick(ps) == 1, "mpris: a tocar ganha à pausa; sem título não conta");
+        check(nigor_mpris::pick({ps[0], ps[3]}) == 0 && nigor_mpris::pick({ps[2], ps[3]}) == -1,
+              "mpris: pausa mostra-se; parado ou sem título, nada");
+        check(nigor_mpris::label(ps[1]) == "A tocar · Banda" && nigor_mpris::label(ps[0]) == "Pausado",
+              "mpris: rótulo título · artista");
+    }
     printf("SELFTEST checks=%d failures=%d\n", checks, failures);
     return failures ? 1 : 0;
 }
@@ -2190,6 +2241,7 @@ int main(int argc, char** argv) {
     applyPalette();
     loadSecurityIcon();
     startSecurityPoller();
+    if (!probeMode) gMedia.start();
 
     if (!loadImageFile(NIGOR_START_LOGO_PATH, gStartLogo) || !gStartLogo.ok()) {
         gStartLogo = Image{};
@@ -2297,7 +2349,11 @@ int main(int argc, char** argv) {
                         else restoreOrFocusWindow(c.win);
                         break;
                     }
-                if (ev.xbutton.x < startW) {
+                if (boxHit(gMediaNextBox, ev.xbutton.x)) {
+                    gMedia.command("Next");
+                } else if (boxHit(gMediaBox, ev.xbutton.x)) {
+                    gMedia.command("PlayPause");
+                } else if (ev.xbutton.x < startW) {
                     // lançar menu (mesmo mecanismo do hotkey super)
                     launchDetached("/nigor/bin/nigor-menu", "nigor-menu");
                 } else if (boxHit(gSpeakerBox, ev.xbutton.x)) {
@@ -2327,6 +2383,7 @@ int main(int argc, char** argv) {
         }
         audio.tick();
         if (audio.takeChanged()) dirty = true;
+        if (gMedia.take(gPlaying)) dirty = true;
         // Rede no mesmo batimento (audio.wait tem timeout de 500 ms): tick() nunca
         // faz D-Bus nem dorme, e a barra continua a arrancar sem NM.
         network.tick();
