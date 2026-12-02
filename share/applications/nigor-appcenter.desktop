@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Centro de Aplicações
+GenericName=Instalar aplicações
+Comment=Procurar, instalar e remover aplicações do Arch e do Flathub
+Exec=/nigor/bin/nigor-appcenter
+Icon=system-software-install
+Terminal=false
+Categories=System;PackageManager;
+Keywords=instalar;loja;aplicações;pacman;flatpak;store;
+StartupWMClass=Nigor-appcenter

@@ -291,7 +291,7 @@ void buildPages() {
         Page p{"Aplicações", "Instalar, remover e abrir com", {}};
         info(p, "Instaladas por si", runOut("pacman -Qqe 2>/dev/null | wc -l") + " pacotes · " +
                                      runOut("flatpak list --app 2>/dev/null | wc -l") + " flatpak");
-        action(p, "Gerir aplicações", "procurar, instalar e remover", "Abrir", "xterm -T 'Aplicações' -e /nigor/bin/nigor-apps");
+        action(p, "Gerir aplicações", "procurar, instalar e remover", "Abrir", "/nigor/bin/nigor-appcenter");
         static const std::pair<const char*, const char*> kinds[] = {
             {"Navegador", "x-scheme-handler/https"}, {"Pastas", "inode/directory"}, {"Imagens", "image/png"},
             {"PDF", "application/pdf"}, {"Texto", "text/plain"}, {"Vídeo", "video/mp4"}, {"Música", "audio/mpeg"}};
