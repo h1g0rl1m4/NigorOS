@@ -107,6 +107,7 @@ check: all
 	$(OUT)/nigor-power --selftest | tail -1
 	bin/nigor-theme-sync --selftest | tail -1
 	bin/nigor-user-dirs --selftest | tail -1
+	bin/nigor-index --selftest | tail -1
 	$(OUT)/nigor-capture --selftest | tail -1
 
 limpar:

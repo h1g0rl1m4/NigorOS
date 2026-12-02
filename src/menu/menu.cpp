@@ -241,12 +241,16 @@ std::vector<int> search(const std::vector<App>& apps, const std::string& query) 
     for (int i = 0; i < (int)apps.size(); ++i) {
         const App& a = apps[(size_t)i];
         if (a.kind != 0 && q.empty()) continue;                 // sem pesquisa: só aplicações
-        if (a.kind == 2 && (q.size() < 2 || files >= 200)) continue;
+        if (a.kind == 2 && (q.size() < 2 || files >= 4000)) continue;
         // Aplicações acima das definições, definições acima dos ficheiros (a mesma pontuação).
         if (const int s = score(a, q); s >= 0) { hits.push_back({s * 4 - a.kind, i}); files += a.kind == 2; }
     }
+    // Ficheiros com a mesma pontuação: os mais perto da pasta pessoal primeiro (o Index lê
+    // tudo, e as pastas de compilação fundas não devem tapar os documentos).
+    auto depth = [&](int i) { const App& a = apps[(size_t)i]; return a.kind == 2 ? (int)std::count(a.generic.begin(), a.generic.end(), '/') + (a.generic != "pasta pessoal") : 0; };
     std::stable_sort(hits.begin(), hits.end(), [&](const auto& a, const auto& b) {
         if (a.first != b.first) return a.first > b.first;
+        if (const int da = depth(a.second), db = depth(b.second); da != db) return da < db;
         return apps[(size_t)a.second].foldName < apps[(size_t)b.second].foldName;
     });
     std::vector<int> out;
@@ -295,7 +299,39 @@ void addSettingsPages(std::vector<App>& apps) {
         apps.push_back(a);
     }
 }
-// Ficheiros e pastas pessoais (sem ocultos), até 3 níveis e 4000 entradas: rápido ao abrir o menu.
+// Um ficheiro ou pasta como resultado da pesquisa.
+void addFileEntry(std::vector<App>& apps, const std::string& home, const std::string& path, bool isDir) {
+    const size_t slash = path.find_last_of('/');
+    const std::string dir = path.substr(0, slash);
+    App a;
+    a.kind = 2;
+    a.name = path.substr(slash + 1);
+    a.generic = dir == home ? "pasta pessoal" : dir.size() > home.size() ? dir.substr(home.size() + 1) : dir;
+    a.exec = "xdg-open " + shellQuote(path);   // pastas: o explorador por omissão (xdg-mime)
+    a.glyph = isDir ? 2 : 3;
+    a.foldName = fold(a.name);
+    apps.push_back(a);
+}
+// Index: lê o índice que o nigor-index escreve em segundo plano (toda a pasta pessoal,
+// com exclusões). Sem índice, cai na leitura direta: até 3 níveis e 4000 entradas.
+// Devolve quantas entradas vieram do índice (0 = não havia).
+size_t addIndexedFiles(std::vector<App>& apps, const std::string& home, const std::string& indexPath, size_t limit) {
+    FILE* f = std::fopen(indexPath.c_str(), "r");
+    if (!f) return 0;
+    size_t n = 0;
+    char line[4096];
+    while (n < limit && std::fgets(line, sizeof line, f)) {
+        std::string path(line);
+        while (!path.empty() && path.back() == '\n') path.pop_back();
+        const bool isDir = !path.empty() && path.back() == '/';
+        if (isDir) path.pop_back();
+        if (path.size() <= home.size() || path.compare(0, home.size() + 1, home + "/")) continue;
+        addFileEntry(apps, home, path, isDir);
+        ++n;
+    }
+    std::fclose(f);
+    return n;
+}
 void addFiles(std::vector<App>& apps, const std::string& home) {
     int budget = 4000;
     std::function<void(const std::string&, int)> walk = [&](const std::string& dir, int depth) {
@@ -308,14 +344,7 @@ void addFiles(std::vector<App>& apps, const std::string& home) {
             const bool isDir = e->d_type == DT_DIR;
             if (e->d_type != DT_DIR && e->d_type != DT_REG) continue;
             --budget;
-            App a;
-            a.kind = 2;
-            a.name = e->d_name;
-            a.generic = dir == home ? "pasta pessoal" : dir.substr(home.size() + 1);
-            a.exec = "xdg-open " + shellQuote(path);
-            a.glyph = isDir ? 2 : 3;
-            a.foldName = fold(a.name);
-            apps.push_back(a);
+            addFileEntry(apps, home, path, isDir);
             if (isDir && depth < 3) walk(path, depth + 1);
         }
         closedir(d);
@@ -920,7 +949,15 @@ void setQuery(const std::string& q) {
     // Os ficheiros só são lidos quando a pesquisa começa a sério: o menu abre sem esperar pelo disco.
     if (!filesLoaded && nigor_appearance::trim(q).size() >= 2) {
         filesLoaded = true;
-        if (const char* home = std::getenv("HOME"); home && *home == '/') addFiles(apps, home);
+        if (const char* home = std::getenv("HOME"); home && *home == '/') {
+            const char* xc = std::getenv("XDG_CACHE_HOME");
+            const std::string index = (xc && *xc == '/' ? std::string(xc) : std::string(home) + "/.cache") + "/nigor/index.txt";
+            if (!addIndexedFiles(apps, home, index, 200000)) addFiles(apps, home);
+            // Índice com mais de 15 minutos (ou nenhum): reconstrói em segundo plano para a próxima vez.
+            struct stat st{};
+            if (stat(index.c_str(), &st) != 0 || std::time(nullptr) - st.st_mtime > 15 * 60)
+                if (fork() == 0) { setsid(); execl("/nigor/bin/nigor-index", "nigor-index", (char*)nullptr); _exit(127); }
+        }
     }
     results = search(apps, query);
     sel = 0;
@@ -990,6 +1027,24 @@ int selftest() {
         std::vector<App> many(20);
         for (auto& a : many) { a.kind = 2; a.name = "relatorio"; a.foldName = "relatorio"; }
         check(search(many, "rel").size() == (size_t)kMaxFileHits, "no máximo 8 ficheiros");
+        {   // Index: lê o ficheiro do nigor-index
+            char tmpl[] = "/tmp/nigor-index-XXXXXX";
+            const int fd = mkstemp(tmpl);
+            const std::string idx = "/h/Docs/\n/h/Docs/fundo/relatorio.pdf\n/fora/x\n/h/a\n";
+            check(fd >= 0 && write(fd, idx.data(), idx.size()) == (ssize_t)idx.size(), "index: ficheiro de ensaio");
+            if (fd >= 0) close(fd);
+            std::vector<App> ix;
+            const size_t n = addIndexedFiles(ix, "/h", tmpl, 2);
+            unlink(tmpl);
+            check(n == 2 && ix.size() == 2 && ix[0].glyph == 2 && ix[0].name == "Docs" && ix[1].name == "relatorio.pdf" &&
+                      ix[1].generic == "Docs/fundo",
+                  "index: pastas e ficheiros fundos, fora da pasta pessoal ignorado, respeita o limite");
+            check(addIndexedFiles(ix, "/h", "/nao/existe", 10) == 0, "index: sem índice devolve 0 (cai na leitura direta)");
+            std::vector<App> dp;
+            addFileEntry(dp, "/h", "/h/a/b/c/nota.txt", false);
+            addFileEntry(dp, "/h", "/h/Docs/nota.md", false);
+            check(search(dp, "nota") == std::vector<int>({1, 0}), "index: ficheiros mais perto da pasta pessoal primeiro");
+        }
         check(shellQuote("a'b; rm -rf ~") == "'a'\\''b; rm -rf ~'", "nomes de ficheiros nunca chegam à shell");
     }
     std::printf("SUMMARY %d PASS %d FAIL\n", pass, fail);

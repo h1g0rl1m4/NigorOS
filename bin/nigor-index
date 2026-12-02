@@ -1,0 +1,41 @@
+#!/bin/sh
+# nigor-index — índice dos ficheiros pessoais para a pesquisa do menu (Index).
+# Escreve ~/.cache/nigor/index.txt (um caminho por linha; pastas terminam em /) com
+# prioridade mínima de CPU e disco. Ignora ocultos, lixo de programação e as pastas de
+# [index] exclude= em settings.conf (caminhos separados por vírgulas, ~ aceite).
+#   nigor-index              reconstrói o índice
+#   nigor-index --selftest   verifica numa $HOME temporária
+set -eu
+
+conf_exclusoes() {
+    for f in ${NIGOR_LOCAL:-/nigor}/etc/nigor/settings.conf "${XDG_CONFIG_HOME:-$HOME/.config}/nigor/settings.conf"; do
+        [ -r "$f" ] && sed -n '/^\[index\]/,/^\[/{s/^exclude[[:space:]]*=[[:space:]]*//p}' "$f"
+    done | tail -1 | tr ',' '\n' | sed "s|^[[:space:]]*||; s|[[:space:]]*$||; s|^~|$HOME|" | grep -v '^$' || true
+}
+
+indexar() {
+    dir="${XDG_CACHE_HOME:-$HOME/.cache}/nigor"
+    mkdir -p "$dir"
+    tmp="$dir/index.txt.$$"
+    set -- \( -name '.*' -o -name node_modules -o -name __pycache__ -o -name venv
+    for ex in $(conf_exclusoes | sed 's/ /?/g'); do set -- "$@" -o -path "$ex"; done
+    set -- "$@" \) -prune -o -type d -printf '%p/\n' -o -type f -print
+    # shortcut: no máximo 200 000 entradas; um disco maior pede um índice incremental (inotify).
+    nice -n 19 ionice -c3 find "$HOME" -mindepth 1 "$@" 2>/dev/null | head -n 200000 > "$tmp" || true
+    mv -f "$tmp" "$dir/index.txt"
+}
+
+if [ "${1:-}" = --selftest ]; then
+    T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+    mkdir -p "$T/h/Docs/fundo/mais/ainda" "$T/h/.oculto" "$T/h/Privado" "$T/h/proj/node_modules" "$T/c/nigor"
+    : > "$T/h/Docs/fundo/mais/ainda/relatorio.pdf"; : > "$T/h/.oculto/x"; : > "$T/h/Privado/segredo.txt"
+    printf '[index]\nexclude=~/Privado\n' > "$T/c/nigor/settings.conf"
+    HOME="$T/h" XDG_CONFIG_HOME="$T/c" XDG_CACHE_HOME="$T/k" sh "$0"
+    i="$T/k/nigor/index.txt"; f=0
+    grep -qx "$T/h/Docs/fundo/mais/ainda/relatorio.pdf" "$i" || { echo "FAIL ficheiro fundo"; f=1; }
+    grep -qx "$T/h/Docs/" "$i" || { echo "FAIL pasta com /"; f=1; }
+    grep -q "oculto\|Privado\|node_modules" "$i" && { echo "FAIL exclusões"; f=1; }
+    echo "SELFTEST checks=3 failures=$f"
+    exit $f
+fi
+indexar
