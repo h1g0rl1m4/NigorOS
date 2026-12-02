@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Aplicações Windows
+GenericName=Executar programa do Windows
+Comment=Corre ou instala um .exe num ambiente Wine só dele
+Exec=/nigor/bin/nigor-exe %f
+Icon=wine
+Terminal=false
+NoDisplay=true
+Categories=System;Emulator;
+MimeType=application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-msdownload;application/x-msi;application/x-ms-installer;

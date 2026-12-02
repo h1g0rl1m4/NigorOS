@@ -292,6 +292,14 @@ void buildPages() {
         info(p, "Instaladas por si", runOut("pacman -Qqe 2>/dev/null | wc -l") + " pacotes · " +
                                      runOut("flatpak list --app 2>/dev/null | wc -l") + " flatpak");
         action(p, "Gerir aplicações", "procurar, instalar e remover", "Abrir", "/nigor/bin/nigor-appcenter");
+        // Programas Windows: cada .exe num prefixo Wine próprio (bin/nigor-exe).
+        if (access("/usr/bin/wine", X_OK) == 0) {
+            const std::string w = runOut("/nigor/bin/nigor-exe --listar 2>/dev/null | grep -c '\t'");
+            info(p, "Aplicações Windows", (w.empty() || w == "0" ? std::string("nenhuma") : w) + " · abrir um .exe instala-o num ambiente só dele");
+            action(p, "Remover aplicação Windows", "o ambiente vai para o Lixo (recuperável)", "Gerir",
+                   "xterm -T 'Aplicações Windows' -e sh -c '/nigor/bin/nigor-exe --listar; printf \"\\nNome a remover (vazio = nada): \"; "
+                   "read n; [ -n \"$n\" ] && /nigor/bin/nigor-exe --remover \"$n\"; sleep 3'");
+        }
         static const std::pair<const char*, const char*> kinds[] = {
             {"Navegador", "x-scheme-handler/https"}, {"Pastas", "inode/directory"}, {"Imagens", "image/png"},
             {"PDF", "application/pdf"}, {"Texto", "text/plain"}, {"Vídeo", "video/mp4"}, {"Música", "audio/mpeg"}};

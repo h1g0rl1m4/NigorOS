@@ -114,6 +114,7 @@ check: all
 	bin/nigor-theme-sync --selftest | tail -1
 	bin/nigor-user-dirs --selftest | tail -1
 	bin/nigor-index --selftest | tail -1
+	bin/nigor-exe --selftest | tail -1
 	$(OUT)/nigor-capture --selftest | tail -1
 	$(OUT)/nigor-files --selftest | tail -1
 	$(OUT)/nigor-appcenter --selftest | tail -1

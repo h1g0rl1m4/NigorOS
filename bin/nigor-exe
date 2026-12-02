@@ -1,0 +1,75 @@
+#!/bin/sh
+# nigor-exe — aplicações Windows no NigorOS: cada .exe num prefixo Wine só seu.
+#   nigor-exe PROGRAMA.exe       corre (ou instala) num prefixo próprio, criado na 1.ª vez
+#   nigor-exe --listar           prefixos existentes e espaço ocupado
+#   nigor-exe --remover NOME     envia o prefixo para o Lixo (recuperável) e tira os atalhos do menu
+#   nigor-exe --selftest
+# Prefixos em ~/.local/share/nigor/wine/<nome>. Os atalhos que os instaladores criam vão para o
+# menu (o Wine escreve-os em ~/.local/share/applications/wine) e levam o WINEPREFIX certo.
+# shortcut: isolamento = um prefixo por aplicação; o disco Z: (todo o sistema) fica visível,
+# como no Wine normal. Tirar o Z: pede copiar o .exe para dentro do prefixo antes de correr.
+set -eu
+
+BASE="${XDG_DATA_HOME:-$HOME/.local/share}/nigor/wine"
+APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+
+# «Setup Jogo 2.0.exe» -> «setup-jogo-2.0»; só letras, algarismos, . _ -
+nome_de() {
+    b=$(basename "$1"); b=${b%.[eE][xX][eE]}; b=${b%.[mM][sS][iI]}
+    printf '%s' "$b" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9._-' '-' | sed 's/--*/-/g; s/^[.-]*//; s/-$//' | cut -c1-60
+}
+avisar() { command -v notify-send >/dev/null && notify-send -a NigorOS "Aplicações Windows" "$1" || printf '%s\n' "$1" >&2; }
+
+correr() {
+    exe=$1
+    [ -f "$exe" ] || { avisar "Ficheiro não encontrado: $exe"; exit 1; }
+    command -v wine >/dev/null || { avisar "O Wine não está instalado (Centro de Aplicações → wine)."; exit 1; }
+    n=$(nome_de "$exe"); [ -n "$n" ] || n=programa
+    pfx="$BASE/$n"
+    mkdir -p "$BASE"
+    if [ ! -d "$pfx" ]; then
+        avisar "A preparar o ambiente Windows para «$n» (só da primeira vez)..."
+        WINEPREFIX="$pfx" WINEDEBUG=-all wineboot -i >/dev/null 2>&1 || true
+    fi
+    case "$exe" in
+        *.[mM][sS][iI]) WINEPREFIX="$pfx" WINEDEBUG=-all exec wine msiexec /i "$exe" ;;
+        *) cd "$(dirname "$exe")" && WINEPREFIX="$pfx" WINEDEBUG=-all exec wine "$exe" ;;
+    esac
+}
+
+listar() {
+    [ -d "$BASE" ] || { echo "Nenhuma aplicação Windows instalada."; return; }
+    for p in "$BASE"/*/; do
+        [ -d "$p" ] || continue
+        printf '%s\t%s\n' "$(basename "$p")" "$(du -sh "$p" 2>/dev/null | cut -f1)"
+    done
+}
+
+remover() {
+    n=$(nome_de "$1")
+    pfx="$BASE/$n"
+    # Só apaga dentro de $BASE e só um nome limpo (nada de ../ nem vazio).
+    [ -n "$n" ] && [ -d "$pfx" ] || { echo "Não existe: $1" >&2; exit 1; }
+    gio trash -- "$pfx" 2>/dev/null || { echo "Não foi possível enviar $pfx para o Lixo" >&2; exit 1; }
+    # Atalhos do menu que apontam para este prefixo.
+    [ -d "$APPS" ] && grep -rlF -- "WINEPREFIX=\"$pfx\"" "$APPS" 2>/dev/null | while IFS= read -r f; do gio trash -- "$f" 2>/dev/null || true; done
+    [ -d "$APPS" ] && grep -rlF -- "WINEPREFIX=$pfx " "$APPS" 2>/dev/null | while IFS= read -r f; do gio trash -- "$f" 2>/dev/null || true; done
+    echo "«$n» removida (está no Lixo, pode ser recuperada)."
+}
+
+if [ "${1:-}" = --selftest ]; then
+    f=0
+    [ "$(nome_de '/x/Setup Jogo 2.0.exe')" = setup-jogo-2.0 ] || { echo "FAIL nome"; f=1; }
+    [ "$(nome_de 'a/../../etc.EXE')" = etc ] || { echo "FAIL nome sem caminho"; f=1; }
+    [ "$(nome_de 'Instalador.MSI')" = instalador ] || { echo "FAIL msi"; f=1; }
+    T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+    XDG_DATA_HOME="$T" sh "$0" --remover '../..' >/dev/null 2>&1 && { echo "FAIL remover fora da base"; f=1; }
+    echo "SELFTEST checks=4 failures=$f"
+    exit $f
+fi
+case "${1:-}" in
+    --listar) listar ;;
+    --remover) [ $# -ge 2 ] || { echo "uso: nigor-exe --remover NOME" >&2; exit 2; }; remover "$2" ;;
+    ''|-h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) correr "$1" ;;
+esac
