@@ -1,0 +1,86 @@
+d3bbf1b05cc9 1a736c1e1f15 Estado de /nigor antes do redesign (Fase 0)
+acfdaafd76dd 4c218a84a739 Fase 0: auditoria e registo inicial (REDESIGN.md)
+cea9c69072c9 2b691b67a478 Fase 0: script de ensaio no Xephyr e capturas 'antes'
+3be30759e857 ae2a9fdff84b Fase 1: tokens em appearance.h, teste de contraste, fluent.h apagado
+04d564d97be1 2ace8d88b86e Repor fluent.h e fontes antigas: frontend.cpp usa as formas do fluent.h
+04c916ddfafd 2ef39657ade8 Fase 2: text.h (Xft com recuo bitmap) em barra, WM, Definições, switcher e desktop
+b313bc99076e f0ff55ce6af0 Fase 3: barra de tarefas com tokens, laca e fita; script de instalação
+e8b9914e52fd ee9260e12186 Fase 4: molduras de janela com tokens, degrau de tom e fita de foco
+fcf091880820 cd3fe009709c Fase 5: Definições com tokens, lista plana, fita e português de Portugal
+1bb035a1ce5c ea58b75e2e71 Fase 6: switcher e desktop com tokens, laca e fita
+7cc86f09d11f 0368080fd8b5 Fase 7: login com a paleta dos tokens, fita e cursor de seta
+c03e2d7ac4a7 3ecb071e6b67 Painel de rede: alturas reais das fontes, recorte do texto e scroll a funcionar
+c739999585e5 c5317d024c61 CyberSafe: relatório do primeiro teste, documentação de integração e painel na barra
+8d436cfae103 4d93c625c520 Fase 1 das novas funcionalidades: wobbly regulável, Alt+Tab vertical, toque no touchpad, Ctrl+C/Ctrl+V no xterm
+bf041f235636 5d4b46bfc9b4 Terminal: Ctrl+V cola também logo após um Ctrl+C; ensaio permanente das teclas
+20248977c6a9 5f8545371656 Instalador: aceita o wobbly; script de instalação da Fase 1
+657dc5881ef4 ecfef8fe3f78 Barra: janelas da mesma aplicação agrupadas num botão, com lista para escolher
+e4573fc065e8 b289bb0f2345 Bandeja de sistema (nigor-tray) e seta na barra para os programas em segundo plano
+882df44988fd 32a8d0720423 Áreas de trabalho e Super+D no nigor-wm; vista geral (Super+Tab); barra e Alt+Tab só da área atual
+e10bd9734063 f5aa90a816fb Segundo ecrã (nigor-display): modos, Super+P, Definições e vigia de cabos; script de instalação das Fases 2-4
+e2225c192b26 fa221a07a97e Instalação das Fases 2-4 guarda também a versão atual (.pre-fase2)
+ae031d282aec 9151d0d022b2 Super+P abre a lista dos modos do segundo ecrã
+1670df2ba009 49c693e86ff4 Segundo ecrã: barra em cada ecrã, wobbly em todos os ecrãs, ecrã inteiro e rato preso ao ecrã do jogo
+a14af4883d8e da68f3a5f2b0 CyberSafe 0.2.4-2: adaptador oficial na barra e no painel, Centro de Segurança, menu e Definições
+966d7e47fba9 e576f98445f1 Wobbly: escala de intensidade larga (sente-se de 1 a 10); Alt+Tab vertical em álbum à esquerda com roda do rato/touchpad
+1e183783e18d 2bfc99a0d40a Alt+Tab horizontal também em álbum (fila ao centro, roda do rato/touchpad)
+1fdc3de8d31d cf9ce4c77a09 Super+P: Organizar ecrãs (arrastar o segundo ecrã para a direita, esquerda, cima ou baixo)
+ae687c4b3e89 4b134cb26cbc Estender: posições explícitas e escala 1:1 (a escala do duplicar fazia um ecrã invadir o outro)
+6442d3728680 026c2636a347 Rato só fica preso a um ecrã com ecrã inteiro explícito (janelas sem moldura maximizadas já não contam como jogo)
+afd07c105772 46403eb43b2e Barra: pré-visualização das janelas ao passar o rato (miniaturas ao vivo, clicar escolhe, ✕ fecha)
+a1f98ff4dc5a e3a5defdac16 Otimização: wobbly liberta o OpenGL após 60 s parado; sem vigia xrandr de 1 s; barra acorda menos; código morto retirado
+4fdf43ef7c25 bada6b536beb Jogos: ecrã inteiro sem compositor, modo de jogo automático (gamemode) e CyberSafe em pausa
+59474a956ffc 6406155ebca1 Menu Iniciar novo: pesquisa, fixados em grelha, todas as aplicações com ícones, energia no rodapé
+119d2a451be1 94fe1bf6f95c tools/corrigir-keyring.sh: porta-chaves do pacman no disco (a unidade tmpfs da live ficava no sistema instalado)
+825143a29131 0adcd78f5244 tools: instalar-motores.sh (ClamAV, YARA, freshclam, agente polkit)
+84cb7ade728c 5aa70ae27097 docs: diagnóstico dos motores CyberSafe (keyring tmpfs, polkit, bases ClamAV)
+73215aa0f766 467124594699 osd: indicador de volume e brilho nas teclas do teclado
+e399be3186db bf24f14f33f0 docs: avaliação do CyberSafe como antivírus do NigorOS
+ac9cc8af7028 5adce32c5898 notificações nativas (nigor-notify) e CyberSafe: avisos, estado desligado, serviço com consentimento
+b95df2d01ffc 8166247ed4e2 firewall: nigor-firewall (perfil de secretária nftables) e controlo consentido no Centro
+1cb291010979 c0941ae3c7d1 segurança (fase Nigor): CyberSafe opcional no menu/Definições, medição de desempenho, distribuição, instalação
+1bbe46e56bdb 872e7c426dde Centro de Segurança: logótipo próprio (janela, navegação, .desktop)
+4bcd1aa30860 f7fcd584b031 logótipo do Centro sem fundo
+caee34f4f122 62c26a814542 docs: causa do CPU do Xorg em repouso (redesenhos da janela CyberSafe + picom xrender)
+a20c86631072 779d5290bc87 wm: Snap como no Windows (Super+setas, arrastar para bordas e cantos); áreas de trabalho passam a Ctrl+Super+setas
+30398dba3d72 88b9a512d251 painel do relógio: controlos rápidos, histórico de notificações com Não incomodar, calendário
+ce68462b68b4 d96de455e4c0 painel: mosaico Silenciar cabe na largura
+e90e5d6c31b9 7f8054f1fd8d ecrã de bloqueio (nigor-lock, Super+L), menu Energia com Bloquear/Suspender, avisos escondidos com o ecrã bloqueado; instalação da fase
+2a9efac60207 b837c5485ab4 nigor-tarefas: gestor de tarefas (Ctrl+Shift+Esc) com CPU, memória e Terminar tarefa
+24e3bfa309a1 dcd37fc30967 nigor-clip: histórico da área de transferência (Super+V), sem segredos e só em memória; Ctrl+Shift+Esc abre o CyberSafe (sem gestor de tarefas duplicado)
+5b92c4b2ee0a 94a1f7981332 Definições: Som, Rede e Wi-Fi, Bluetooth, Contas, Aplicações (com Abrir com), Atualizações; --pagina
+c8cf8572f7f6 18faae83a705 menu: pesquisa global (aplicações, definições, ficheiros); instalação da fase P1
+2ec1e289f8aa 20eadee47f7e acessibilidade: alto contraste, letra até 20, teclado no ecrã (nigor-teclado, Ctrl+Super+O), página nas Definições
+612725dedb50 b4c9596b7c7e widgets do ambiente de trabalho (relógio, CPU, memória, disco, bateria); instalação da fase P2
+494e7d518cc8 abed55ce83c9 docs: relatório das funcionalidades P0 a P2
+213a7a907d1a 1012db5b239d screenshot: copiar captura para a area de transferencia
+c90cd5ec2daf 09136b123d5b widgets: CPU so amostrado a cada 2 s (eventos X causavam valores aleatorios)
+4d4952a1879b 79505a33cc9e cybersafe: adaptador da Nigor Edition Preview 1, comandos cybersafe-nigor-update e scripts de migracao/reversao
+e82084948473 a3c0bcda48d9 cybersafe: pkill com o nome truncado do processo
+cae922cf8caf 214dfaf068e9 cybersafe: backup da quarentena (modo 000) como root
+2b35ce5ea6dd 62cd6886ba92 docs: aceitacao intermedia da CyberSafe Nigor Edition Preview 1
+0eacc4c7e2f2 2144eeac06b5 cybersafe: aceitacao atualizada (testes 1,2,4,9,10) e pkill so da janela
+91d5df9e2685 1174b8f99caa docs: aceitacao - Lembrar-me aprovado com gnome-keyring
+b5e8a222f06c 18fc3950c538 docs: aceitacao - logout aprovado
+89c275705795 6b77cc5facad docs: aceitacao - quarentena em USB falha (protected-path /run)
+0e7b8525cb1e efd5d2561e38 firewall: estado certo com nftables oneshot; aceitacao - polkit aprovado
+d02cf3641b4b e40453035da2 docs: relatorio final de aceitacao da CyberSafe Nigor Edition Preview 1
+5edd616c5ef8 e6b6313574bf wm: Super+D com apps Electron (Claude) - prevencao de roubo de foco
+fe474e51f018 bc21f57f3c7d jogos: ecra inteiro automatico (sem barra de titulo nem barra de tarefas)
+26d451c8b435 1ca5509de708 jogos: qualquer jogo reconhecido vai para ecra inteiro; detecao por motor
+9a751378c962 c5d81e646055 wm: Super+D no Claude - margem de 1,5 s na prevencao de roubo de foco
+a051fcfe0f3c 85fe869ede18 user-dirs: pastas de utilizador declaradas (CurseForge perdia os modpacks)
+f871035dff3e fba641d3fceb login: ecra de login grafico (LightDM com tema NigorOS)
+43cf58f78bb3 b156275fa4e9 intro: video com a proporcao certa e a preencher qualquer monitor
+bec76bdad0cd cceb9659ca25 barra: indicador de bateria e avisos aos 10 % e 5 %
+e75489465c02 fb4a5433660c Baterias: painel com portátil e dispositivos sem fios, avisos de bateria fraca
+79128cea4b4a 5e99a5fd11a4 Notificações: botões de ação (ex.: confirmar o código de emparelhamento Bluetooth)
+c6092a4fba16 52e2168dfc8c Sessão: cursor com tamanho fixo (24 px, Adwaita)
+a89ca4392b74 9576710087e7 vidro: material Liquid Glass (Clear, Frosted, Adaptive, Solid) e perfis gráficos
+df8c0774e394 066237b14f79 barra: superfície de vidro (barra, pré-visualização e lista de grupo)
+5ce0a7db4b95 e5b5756d9890 menu: superfície de vidro; o campo diz o que a pesquisa encontra
+2c6ea17bfe97 b1d1b0e9c039 barra: Activity Bar com o que está a tocar (MPRIS), play/pausa e seguinte
+6ad7987184e0 9a948655b4cb tools: instalar e reverter as fases do vidro (cópias .pre-vidro)
+df5c92512d89 a3ae04aba632 vidro: mais visível (Frosted 0,75, Clear 0,61), rebordo especular, desfoque 21
+dd24b4373406 882ee23c27db Liquid Glass: refração real do fundo (Snell, squircle), franja, luz no rebordo
+56f1ee4ca9d7 7044d34e7a6f Recuperação de 18/11, menu com máquina de estados, Liquid Glass, bloqueio e publicação

@@ -1,5 +1,8 @@
 # Redesign do NigorOS — registo
 
+> Os hashes de commit citados são os do histórico local **antes** da reescrita do autor
+> para publicação (2/12/2026). Correspondência antigo → novo: `docs/MAPA-COMMITS-2026-12-02.txt`.
+
 Cópia de trabalho: `~/nigor-redesign` (git). Árvore viva: `/nigor` (não é
 alterada até cada fase ser aprovada). Backup: `/nigor.backup-20261114-fase0`.
 

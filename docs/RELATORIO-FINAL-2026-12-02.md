@@ -1,5 +1,8 @@
 # NigorOS — relatório de 2 de dezembro de 2026
 
+> Os hashes de commit citados são os do histórico local **antes** da reescrita do autor
+> para publicação (2/12/2026). Correspondência antigo → novo: `docs/MAPA-COMMITS-2026-12-02.txt`.
+
 Missões: recuperação Git, LunariaOS, «NigorOS Next Level» e referências. Tudo o que
 está **CONCLUÍDA** tem prova nesta sessão (testes, medições, capturas). Não houve
 commits (por instrução); as alterações estão na árvore de trabalho de
