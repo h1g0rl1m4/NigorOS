@@ -2449,6 +2449,19 @@ int runSelfTest() {
             check(lum(sg.pixel(180, 22)) > lum(sg.base[(size_t)22 * 200 + 180]) && sg.pixel(5, 22) == sg.base[(size_t)22 * 200 + 5],
                   "spotlight: o feixe acende junto ao ponteiro e não chega longe");
         }
+        {   // Cartões de vidro (rede e som): tingem o vidro só dentro do cartão, com cantos
+            L::Image flat{60, 40, std::vector<uint32_t>(2400, 0x808080u)};
+            L::Glass cg;
+            L::build(cg, flat, L::preset(M::Regular), tk, false);
+            const std::vector<uint32_t> before = cg.out;
+            const L::Box bx = L::tintCard(cg, 10, 10, 30, 20, 6, {1, 0, 0}, 0.5);
+            const auto at = [&](int x, int y) { return cg.out[(size_t)y * 60 + x]; };
+            check(bx.x0 == 10 && bx.y1 == 30 && ((at(25, 20) >> 16) & 255) > ((before[(size_t)20 * 60 + 25] >> 16) & 255) &&
+                      at(5, 5) == before[(size_t)5 * 60 + 5] && at(10, 10) == before[(size_t)10 * 60 + 10],
+                  "cartão de vidro: tinge por dentro, fora e no canto arredondado fica o vidro");
+            check(L::cardAlpha(1) > 0 && L::cardAlpha(6) > L::cardAlpha(1) && L::cardAlpha(3) < 0,
+                  "cartão de vidro: só cartões, cursor e sombras ficam translúcidos; o acento fica sólido");
+        }
         {   // Janelas de aplicação: o vidro só se refaz 150 ms depois de a janela parar
             L::WindowGlass wg;
             const bool idle = wg.wait() == -1;

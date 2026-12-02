@@ -46,6 +46,7 @@ class Frontend {
     int viewportHeight=760,viewportOffset=0;
     std::optional<mixer_anchor::Anchor> origin;
     bool demo=false;
+    nigor_liquid::WindowGlass glass;   // o vidro do menu Iniciar sobre o papel de parede
     std::unique_ptr<mixer_live::AudioPort> audioPort;
     std::unique_ptr<mixer_live::Presenter> presenter;
     static int64_t nowMs(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
@@ -60,7 +61,15 @@ class Frontend {
     Atom wmDelete=0; Cursor hand=0,arrow=0;
     Layout layout() const { return {width,height}; }
     unsigned long c(int n) const { return colors[n].pixel; }
+    bool glassOn() const {return glass.panel.on&&glass.panel.g.w==width&&glass.panel.g.h==viewportHeight;}
     void rounded(Rect r,int radius,int fill) {
+        // Com vidro, cartões, cursor e sombras são vidro tingido (translúcido); o resto é sólido.
+        if(glassOn()&&nigor_liquid::cardAlpha(fill)>0){
+            nigor_liquid::card(d,pix,gc,glass.panel.g,r.x,r.y,r.w,r.h,radius,
+                               nigor_glass::rgb(nigor_appearance::panel(nigor_appearance::light())[static_cast<size_t>(fill)]),
+                               nigor_liquid::cardAlpha(fill),viewportOffset);
+            return;
+        }
         ember::rounded(d,pix,gc,r.x,r.y,r.w,r.h,radius,c(fill));
     }
     int textWidth(const std::string& s,XftFont* f) const {
@@ -131,13 +140,11 @@ class Frontend {
         for(auto& s:state.sessions)out<<s.id<<"="<<s.volume<<","<<s.muted<<"\n";
         const auto str=out.str();XChangeProperty(d,w,XInternAtom(d,"_NIGOR_MIXER_DEMO_STATE",False),XA_STRING,8,PropModeReplace,reinterpret_cast<const unsigned char*>(str.data()),static_cast<int>(str.size()));
     }
-    nigor_liquid::WindowGlass glass;   // o vidro do menu Iniciar sobre o papel de parede
     void draw() {
         controls.clear();clampScroll();
         rounded({0,0,width,height},0,0);
         // O vidro cobre a parte visível (a vista desliza dentro de um pixmap mais alto).
-        if(glass.panel.on&&glass.panel.g.w==width&&glass.panel.g.h==viewportHeight)
-            glass.panel.paint(d,pix,gc,-1e9,-1e9,0,viewportOffset);
+        if(glassOn())glass.panel.paint(d,pix,gc,-1e9,-1e9,0,viewportOffset);
         rounded({20,24,38,38},12,1);speaker(27,33,false,3);
         text(70,43,"Mixer de Volume",4,title,width-132);
         text(70,63,"NigorOS Flow  /  Áudio",5,small,width-110);

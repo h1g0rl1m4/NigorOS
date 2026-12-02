@@ -168,6 +168,13 @@ private:
 
     // ---------------- primitivas de desenho ----------------
     void paint(Rect r, int radius, Color role) {
+        // Com vidro, cartões, cursor e sombra são vidro tingido (translúcido); o resto é sólido.
+        if (glass_.on && glass_.g.w == width_ && glass_.g.h == height_ && nigor_liquid::cardAlpha(role) > 0) {
+            nigor_liquid::card(display_, pixmap_, gc_, glass_.g, r.x, r.y, r.w, r.h, radius,
+                               nigor_glass::rgb(nigor_appearance::panel(nigor_appearance::light())[static_cast<std::size_t>(role)]),
+                               nigor_liquid::cardAlpha(role));
+            return;
+        }
         ember::rounded(display_, pixmap_, gc_, r.x, r.y, r.w, r.h, radius, ink(role));
     }
     void outline(Rect r, int radius, Color role) {

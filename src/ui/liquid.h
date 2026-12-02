@@ -522,6 +522,48 @@ struct Panel {
     }
 };
 
+// Cartão translúcido: mistura `tint` (alfa a) no próprio vidro, num retângulo de cantos r, com um
+// fio de luz em cima, e põe só essa zona em dst. O X core não tem transparência: por isso o cartão
+// é pintado dentro do vidro (g.out; restore() limpa-o no desenho seguinte). oy: deslocamento
+// vertical entre dst e o vidro (vistas que deslizam dentro de um pixmap mais alto).
+struct Box { int x0 = 0, y0 = 0, x1 = 0, y1 = 0; bool empty() const { return x0 >= x1 || y0 >= y1; } };
+// A mistura do cartão no vidro (sem X; testada). Devolve a zona do vidro que mudou.
+inline Box tintCard(Glass& g, int x, int y, int w, int h, int r, Rgb tint, double a, int oy = 0) {
+    Box b;
+    if (!g.ready() || w <= 0 || h <= 0) return b;
+    const int x0 = std::max(0, x), x1 = std::min(g.w, x + w), y0 = std::max(0, y - oy), y1 = std::min(g.h, y - oy + h);
+    b = {x0, y0, x1, y1};
+    if (b.empty()) return b;
+    for (int py = y0; py < y1; ++py)
+        for (int px = x0; px < x1; ++px) {
+            double gx, gy;
+            const double dd = sdf(px + 0.5 - x, py + oy + 0.5 - y, w, h, r, gx, gy);
+            const double cover = std::clamp(0.5 - dd, 0.0, 1.0);
+            if (cover <= 0) continue;
+            uint32_t& o = g.out[(size_t)py * g.w + px];
+            Rgb c = nigor_glass::over(tint, a * cover, rgbOf(o & 0xFFFFFFu));
+            if (-dd < 1.2 && gy < 0) c = nigor_glass::over({1, 1, 1}, 0.10 * cover, c);   // fio de luz no topo
+            o = (o & 0xFF000000u) | pack(c);
+        }
+    return b;
+}
+inline void card(Display* d, Drawable dst, GC gc, Glass& g, int x, int y, int w, int h, int r, Rgb tint, double a, int oy = 0) {
+    const Box b = tintCard(g, x, y, w, h, r, tint, a, oy);
+    if (b.empty()) return;
+    const int x0 = b.x0, y0 = b.y0, x1 = b.x1, y1 = b.y1;
+    const int scr = DefaultScreen(d);
+    XImage* xi = XCreateImage(d, DefaultVisual(d, scr), (unsigned)DefaultDepth(d, scr), ZPixmap, 0,
+                              reinterpret_cast<char*>(g.out.data()), (unsigned)g.w, (unsigned)g.h, 32, 0);
+    if (!xi) return;
+    xi->byte_order = LSBFirst;
+    XPutImage(d, dst, gc, xi, x0, y0, x0, y0 + oy, (unsigned)(x1 - x0), (unsigned)(y1 - y0));
+    xi->data = nullptr;
+    XDestroyImage(xi);
+}
+// Os papéis de cor dos painéis (appearance::panel) que viram cartões de vidro, e quanto cobrem.
+// 1 superfície/cartão, 6 elevado/cursor por cima, 7 rebaixado/sombra; os outros ficam sólidos.
+inline double cardAlpha(int role) { return role == 1 ? 0.42 : role == 6 ? 0.58 : role == 7 ? 0.30 : -1; }
+
 // Janelas de aplicação (movidas e redimensionadas pelo utilizador): o vidro lê o papel de parede
 // e refaz-se 150 ms depois de a janela parar. Uso: moved() em cada ConfigureNotify; wait() como
 // limite de espera do ciclo de eventos (-1 = nada pendente); due() true quando é hora de refazer
