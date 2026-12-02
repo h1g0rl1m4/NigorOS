@@ -1308,7 +1308,10 @@ void drawBar() {
     if (gSurf.liquid && (gLiquidStale || gLiquid.w != screenW || gLiquid.h != barH)) {
         // Pílula flutuante: refrata o papel de parede que fica por trás da barra.
         gLiquidStale = false;
-        nigor_liquid::Params lp = nigor_liquid::preset(nigor_liquid::Material::Dock);
+        // A mesma refração do menu Iniciar (material Regular), mas sem tom mínimo: o escuro só
+        // entra se o texto precisar (a barra tem pouco texto; o menu guarda 0,55 por ter muito).
+        nigor_liquid::Params lp = nigor_liquid::preset(nigor_liquid::Material::Regular);
+        lp.alphaFloor = 0;
         lp.inset = std::max(3, barH / 9);
         lp.radius = (barH - 2 * lp.inset) / 2.0;
         lp.bezel = std::min(lp.bezel, lp.radius);
