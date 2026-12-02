@@ -17,7 +17,7 @@ NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
 # CyberSafe: adaptador oficial (third_party/cybersafe, cópia do pacote 0.2.4-2).
 CYBERSAFE := -Ithird_party/cybersafe/include -pthread
 SEC_DEPS  := src/security/security_common.h third_party/cybersafe/include/cybersafe/nigor.hpp
-BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display osd notify lock clip teclado widgets power capture)
+BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display osd notify lock clip teclado widgets power capture files)
 
 all: $(BINS)
 
@@ -83,6 +83,9 @@ $(OUT)/nigor-menu: src/menu/menu.cpp $(UI)
 # próprio binário). Recuperado de 18/11 (só existia no repositório de publicação).
 $(OUT)/nigor-capture: src/capture/capture.cpp
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@ $(X11) -lz
+# Explorador de ficheiros (separadores, lixo via gio, copiar/colar com cp/mv sem shell).
+$(OUT)/nigor-files: src/files/files.cpp $(UI)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 # Modos do segundo ecrã (aplica com o xrandr).
 $(OUT)/nigor-display: src/display/display.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
@@ -109,6 +112,7 @@ check: all
 	bin/nigor-user-dirs --selftest | tail -1
 	bin/nigor-index --selftest | tail -1
 	$(OUT)/nigor-capture --selftest | tail -1
+	$(OUT)/nigor-files --selftest | tail -1
 
 limpar:
 	rm -f bin/*~ etc/nigor/*~
