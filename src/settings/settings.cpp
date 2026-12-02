@@ -11,6 +11,7 @@
 #include <X11/Xutil.h>
 #include "ember.h"
 #include "text.h"
+#include "glass.h"
 
 #include <cstdio>
 #include <cerrno>
@@ -230,6 +231,10 @@ void buildPages() {
                           "", {}, 0, 0, 1, COLOR});
         p.rows.push_back({"Tamanho da letra", "em píxeis", "appearance",
                           "font_size", "", {}, 10, 20, 2, STEPPER});
+        p.rows.push_back({"Material", "vidro da barra e dos painéis", "appearance", "material",
+                          "", {"frosted", "clear", "adaptive", "solid"}, 0, 0, 1, CHOICE});
+        p.rows.push_back({"Perfil gráfico", "desempenho: sem vidro nem animações", "appearance", "graphics",
+                          "", {"premium", "equilibrado", "desempenho"}, 0, 0, 1, CHOICE});
         pages.push_back(p);
     }
     // ---- Som, Rede, Bluetooth, Contas, Aplicações, Atualizações, Abrir com ----
@@ -888,6 +893,52 @@ static int selftest() {
         }
     }
     check(nigor_appearance::contrast("#000000", "#FFFFFF") > 20.9, "contraste preto/branco = 21");
+    // Vidro: o alfa de cada material mantém texto e texto secundário >= 4.5:1
+    // sobre o fundo que o material promete (qualquer, ou o medido no Adaptive).
+    {
+        using namespace nigor_glass;
+        const std::vector<Rgb> darkPaper{{0.05, 0.04, 0.08}, {0.20, 0.10, 0.15}, {0.30, 0.25, 0.30}};
+        const std::vector<Rgb> brightPaper{{0.95, 0.95, 0.97}, {0.80, 0.85, 0.90}};
+        for (bool light : {false, true}) {
+            const auto& t = nigor_appearance::tokens(light);
+            const std::vector<Rgb> texts{rgb(t.text), rgb(t.textDim)};
+            auto worst = [&](double a, const std::vector<Rgb>& bgs) {
+                double w = 99;
+                for (const Rgb& bg : bgs) for (const Rgb& tx : texts) w = std::min(w, contrast(tx, over(rgb(t.bg), a, bg)));
+                return w;
+            };
+            for (Material m : {Material::Frosted, Material::Clear}) {
+                const Spec sp = spec(m, Profile::Premium, t);
+                const double w = worst(sp.alpha, anyBackground());
+                printf("%s vidro %s %s: alfa %.2f, pior contraste %.2f\n", w >= 4.5 ? "PASS" : "FAIL",
+                       light ? "claro" : "escuro", m == Material::Clear ? "clear" : "frosted", sp.alpha, w);
+                if (w < 4.5) ++failures;
+            }
+            const auto paper = light ? brightPaper : darkPaper;
+            const Spec ad = spec(Material::Adaptive, Profile::Premium, t, paper);
+            const double wa = worst(ad.alpha, paper);
+            printf("%s vidro %s adaptive (papel %s): alfa %.2f, pior contraste %.2f\n", wa >= 4.5 ? "PASS" : "FAIL",
+                   light ? "claro" : "escuro", light ? "claro" : "escuro", ad.alpha, wa);
+            if (wa < 4.5) ++failures;
+            check(ad.alpha <= spec(Material::Clear, Profile::Premium, t).alpha && ad.blur,
+                  "adaptive sobre papel favorável é mais transparente que clear");
+            check(spec(Material::Adaptive, Profile::Premium, t).alpha == spec(Material::Clear, Profile::Premium, t).alpha,
+                  "adaptive sem medição = pior caso (igual a clear)");
+            check(spec(Material::Frosted, Profile::Premium, t).alpha >= 0.90, "frosted >= 0.90");
+            check(ad.alpha >= 0.40, "adaptive nunca abaixo de 0.40");
+            check(spec(Material::Solid, Profile::Premium, t).alpha == 1.0 && !spec(Material::Solid, Profile::Premium, t).blur,
+                  "solid é opaco");
+            check(spec(Material::Clear, Profile::Performance, t).alpha == 1.0, "perfil desempenho = sólido");
+            const Spec bal = spec(Material::Clear, Profile::Balanced, t);
+            check(!bal.blur && bal.alpha >= 0.94 && bal.alpha < 1.0, "perfil equilibrado: translúcido sem desfoque");
+        }
+        check(material("adaptive") == Material::Adaptive && material("xyz") == Material::Frosted &&
+              profile("desempenho") == Profile::Performance && profile("") == Profile::Premium,
+              "valores de material e perfil (desconhecido = omissão)");
+        Surface s; s.argb = true;
+        check(s.pixel(nullptr, "#FF0000", 0.5) == 0x80800000ul && s.pixel(nullptr, "#141014") == 0xFF141014ul,
+              "píxel ARGB pré-multiplicado");
+    }
     printf("settings selftest: %d falhas\n", failures);
     return failures ? 1 : 0;
 }

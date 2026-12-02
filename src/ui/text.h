@@ -25,6 +25,12 @@ struct Font {
     int height() const { return ascent + descent; }
 };
 
+// Visual e colormap onde o texto Xft é desenhado. Por omissão os do ecrã; um
+// programa com superfícies de vidro (glass.h, 32 bits) indica os seus com target().
+struct Target { Visual* visual = nullptr; Colormap cmap = None; };
+inline Target& target() { static Target t; return t; }
+inline void target(Visual* v, Colormap c) { target() = {v, c}; }
+
 inline Font open(Display* d, int px, bool bold = false) {
     Font f;
     px = std::clamp(px, ember::kFontMin, ember::kFontMax);
@@ -105,8 +111,8 @@ inline void draw(Display* d, Drawable dst, GC gc, const Font& f, int x, int base
     if (f.xft) {
         XGCValues v{};
         XGetGCValues(d, gc, GCForeground, &v);
-        Visual* vis = DefaultVisual(d, DefaultScreen(d));
-        Colormap cm = DefaultColormap(d, DefaultScreen(d));
+        Visual* vis = target().visual ? target().visual : DefaultVisual(d, DefaultScreen(d));
+        Colormap cm = target().visual ? target().cmap : DefaultColormap(d, DefaultScreen(d));
         // Em TrueColor o píxel já contém as componentes; as máscaras dizem onde.
         auto channel = [&](unsigned long mask) -> unsigned short {
             if (!mask) return 0;
