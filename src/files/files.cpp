@@ -10,7 +10,9 @@
 // (Ctrl+X/C/V, em segundo plano), eliminar para o Lixo (Delete, gio trash: recuperável),
 // extrair (zip, 7z, tar.*, iso pelo bsdtar; rar pelo unrar), comprimir para ZIP, copiar
 // caminho, abrir no terminal, propriedades (Alt+Enter), nova pasta (Ctrl+Shift+N) e novo
-// documento de texto. Nomes de ficheiros nunca passam por uma shell: tudo é execvp.
+// documento de texto, «Abrir com…» (com «usar sempre»), arrastar para uma pasta ou para a
+// barra lateral (Ctrl = copiar; para o Lixo = eliminar) e barra de progresso com «Cancelar».
+// Nomes de ficheiros nunca passam por uma shell: tudo é execvp.
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
@@ -29,7 +31,11 @@
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
+#include <chrono>
 #include <fcntl.h>
+#include <fstream>
+#include <ftw.h>
+#include <map>
 #include <poll.h>
 #include <set>
 #include <string>
@@ -161,6 +167,106 @@ std::string typeName(const Entry& e) {
     for (char& c : ext) c = (char)std::toupper((unsigned char)c);
     return "Ficheiro " + ext;
 }
+// ---- «Abrir com…» (especificação Desktop Entry) ----
+// Exec= partido em argumentos: aspas duplas agrupam, «\» escapa dentro delas.
+std::vector<std::string> splitExec(const std::string& exec) {
+    std::vector<std::string> out;
+    std::string cur;
+    bool quoted = false, any = false;
+    for (size_t i = 0; i < exec.size(); ++i) {
+        const char c = exec[i];
+        if (quoted && c == '\\' && i + 1 < exec.size()) { cur += exec[++i]; continue; }
+        if (c == '"') { quoted = !quoted; any = true; continue; }
+        if (!quoted && (c == ' ' || c == '\t')) {
+            if (any || !cur.empty()) out.push_back(cur);
+            cur.clear(); any = false;
+            continue;
+        }
+        cur += c;
+    }
+    if (any || !cur.empty()) out.push_back(cur);
+    return out;
+}
+// Argumentos para abrir `file` com esta linha Exec: %f %F %u %U viram o ficheiro (se não houver
+// nenhum, vai no fim); os outros códigos de campo saem; «%%» é «%». Nunca passa por uma shell.
+std::vector<std::string> execArgs(const std::string& exec, const std::string& file) {
+    std::vector<std::string> out;
+    bool placed = false;
+    for (const std::string& tok : splitExec(exec)) {
+        if (tok == "%f" || tok == "%F" || tok == "%u" || tok == "%U") { out.push_back(file); placed = true; continue; }
+        std::string t;
+        for (size_t i = 0; i < tok.size(); ++i) {
+            if (tok[i] != '%' || i + 1 >= tok.size()) { t += tok[i]; continue; }
+            const char k = tok[++i];
+            if (k == '%') t += '%';
+            else if (k == 'f' || k == 'F' || k == 'u' || k == 'U') { t += file; placed = true; }
+            // %i %c %k %d %D %n %N %v %m: sem valor aqui
+        }
+        if (!t.empty()) out.push_back(t);
+    }
+    if (!placed) out.push_back(file);
+    return out;
+}
+// Uma linha de mimeinfo.cache («tipo=a.desktop;b.desktop;») -> os ids para `mime`.
+std::vector<std::string> cacheIds(const std::string& line, const std::string& mime) {
+    std::vector<std::string> out;
+    if (line.compare(0, mime.size() + 1, mime + "=") != 0) return out;
+    std::string id;
+    for (size_t i = mime.size() + 1; i <= line.size(); ++i) {
+        if (i == line.size() || line[i] == ';' || line[i] == '\n') { if (!id.empty()) out.push_back(id); id.clear(); }
+        else id += line[i];
+    }
+    return out;
+}
+struct AppEntry { std::string id, name, exec; };
+// Lê um .desktop: nome (em português se houver), Exec; false se não for uma aplicação visível.
+bool parseApp(const std::string& text, const std::string& id, AppEntry& out) {
+    std::string section, name, namePt, exec, type;
+    bool hide = false;
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t nl = text.find('\n', at);
+        if (nl == std::string::npos) nl = text.size();
+        std::string line = text.substr(at, nl - at);
+        at = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        if (line[0] == '[') { section = line; continue; }
+        if (section != "[Desktop Entry]") continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        if (k == "Name") name = v;
+        else if (k == "Name[pt_PT]" || (k == "Name[pt]" && namePt.empty())) namePt = v;
+        else if (k == "Exec") exec = v;
+        else if (k == "Type") type = v;
+        else if ((k == "NoDisplay" || k == "Hidden") && v == "true") hide = true;
+    }
+    if (type != "Application" || hide || exec.empty()) return false;
+    out = {id, namePt.empty() ? name : namePt, exec};
+    return !out.name.empty();
+}
+// Aceita ficheiros? (Exec com %f %F %u %U)
+bool takesFiles(const std::string& exec) {
+    return exec.find("%f") != std::string::npos || exec.find("%F") != std::string::npos ||
+           exec.find("%u") != std::string::npos || exec.find("%U") != std::string::npos;
+}
+// Progresso (0..1) de uma cópia: o que já está no destino sobre o total; -1 sem total conhecido.
+double progressOf(long long done, long long total) {
+    if (total <= 0) return -1;
+    return std::clamp((double)done / (double)total, 0.0, 1.0);
+}
+// Tamanho de um caminho (ficheiro ou pasta, sem seguir ligações).
+long long g_treeBytes = 0;
+long long treeSize(const std::string& path) {
+    g_treeBytes = 0;
+    nftw(path.c_str(), [](const char*, const struct stat* st, int type, FTW*) {
+        if (type == FTW_F) g_treeBytes += st->st_size;
+        return 0;
+    }, 32, FTW_PHYS);
+    return g_treeBytes;
+}
+
 // Seleção com Shift: do âncora ao índice clicado, inclusive.
 std::vector<int> rangeOf(int anchor, int to) {
     std::vector<int> v;
@@ -220,6 +326,77 @@ int runWait(const std::vector<std::string>& args) {
     return pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
+// Corre argv e devolve o que escreveu (primeira linha, sem espaços nas pontas).
+std::string firstLine(const std::vector<std::string>& args) {
+    int fd[2];
+    if (pipe(fd) != 0) return "";
+    const pid_t pid = fork();
+    if (pid == 0) {
+        dup2(fd[1], 1);
+        const int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) dup2(null, 2);
+        close(fd[0]); close(fd[1]);
+        std::vector<char*> av;
+        for (const auto& a : args) av.push_back(const_cast<char*>(a.c_str()));
+        av.push_back(nullptr);
+        execvp(av[0], av.data());
+        _exit(127);
+    }
+    close(fd[1]);
+    std::string out;
+    char buf[512];
+    ssize_t n;
+    while ((n = read(fd[0], buf, sizeof buf)) > 0) if (out.size() < 4096) out.append(buf, (size_t)n);
+    close(fd[0]);
+    if (pid > 0) waitpid(pid, nullptr, 0);
+    out = out.substr(0, out.find('\n'));
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\r')) out.pop_back();
+    return out;
+}
+// Aplicações para abrir um ficheiro do tipo `mime`: recomendadas (a predefinida primeiro, depois as
+// que declaram o tipo) e as outras que aceitam ficheiros, por nome.
+void appsFor(const std::string& mime, const std::string& home, std::vector<AppEntry>& rec, std::vector<AppEntry>& other) {
+    rec.clear(); other.clear();
+    const char* xd = std::getenv("XDG_DATA_HOME");
+    const std::string dataHome = xd && *xd == '/' ? xd : home + "/.local/share";
+    const std::vector<std::string> dirs{dataHome + "/applications", home + "/.local/share/flatpak/exports/share/applications",
+                                       "/var/lib/flatpak/exports/share/applications", "/usr/local/share/applications",
+                                       "/usr/share/applications"};
+    std::map<std::string, AppEntry> all;   // id -> entrada (a primeira pasta ganha)
+    std::vector<std::string> wanted;
+    if (!mime.empty()) {
+        const std::string def = firstLine({"xdg-mime", "query", "default", mime});
+        if (!def.empty()) wanted.push_back(def);
+    }
+    for (const auto& dir : dirs) {
+        std::ifstream cache(dir + "/mimeinfo.cache");
+        for (std::string line; std::getline(cache, line);)
+            for (const auto& id : cacheIds(line, mime))
+                if (std::find(wanted.begin(), wanted.end(), id) == wanted.end()) wanted.push_back(id);
+        DIR* dd = opendir(dir.c_str());
+        if (!dd) continue;
+        while (dirent* e = readdir(dd)) {
+            const std::string id = e->d_name;
+            if (id.size() < 9 || id.compare(id.size() - 8, 8, ".desktop") != 0 || all.count(id)) continue;
+            std::ifstream in(dir + "/" + id);
+            const std::string text((std::istreambuf_iterator<char>(in)), {});
+            AppEntry a;
+            if (text.size() < 64 * 1024 && parseApp(text, id, a)) all[id] = a;
+            else all[id] = AppEntry{};   // escondida ou inválida: não deixa uma pasta de baixo mostrá-la
+        }
+        closedir(dd);
+    }
+    for (const auto& id : wanted)
+        if (auto it = all.find(id); it != all.end() && !it->second.exec.empty()) rec.push_back(it->second);
+    for (const auto& [id, a] : all) {
+        if (a.exec.empty() || !takesFiles(a.exec)) continue;
+        if (std::find_if(rec.begin(), rec.end(), [&](const AppEntry& r) { return r.id == id; }) != rec.end()) continue;
+        if (id == "nigor-files.desktop") continue;
+        other.push_back(a);
+    }
+    std::sort(other.begin(), other.end(), [](const AppEntry& a, const AppEntry& b) { return lowerAscii(a.name) < lowerAscii(b.name); });
+}
+
 int selftest() {
     int fail = 0, total = 0;
     auto check = [&](bool ok, const char* what) { ++total; std::printf("%s %s\n", ok ? "PASS" : "FAIL", what); fail += !ok; };
@@ -251,6 +428,24 @@ int selftest() {
               typeName({"LEIA", false, 0, 0, 0}) == "Ficheiro",
           "tipo pelo nome");
     check(rangeOf(5, 2) == std::vector<int>({2, 3, 4, 5}), "Shift+clique: intervalo nos dois sentidos");
+    check(splitExec("app --x \"a b\" \"c\\\"d\" %F") == std::vector<std::string>({"app", "--x", "a b", "c\"d", "%F"}),
+          "abrir com: Exec partido como na especificação (aspas e escapes)");
+    check(execArgs("gimp-3 %U", "/a b.png") == std::vector<std::string>({"gimp-3", "/a b.png"}) &&
+              execArgs("vim", "/x") == std::vector<std::string>({"vim", "/x"}) &&
+              execArgs("app --name=%c -i %i --f=%f", "/x") == std::vector<std::string>({"app", "--name=", "-i", "--f=/x"}),
+          "abrir com: %f/%U viram o ficheiro (sem shell), sem campo vai no fim, %i %c saem");
+    check(cacheIds("text/plain=l3afpad.desktop;vim.desktop;", "text/plain") ==
+              std::vector<std::string>({"l3afpad.desktop", "vim.desktop"}) &&
+              cacheIds("text/plainx=a.desktop;", "text/plain").empty(),
+          "abrir com: aplicações do mimeinfo.cache para o tipo exato");
+    {
+        AppEntry ap;
+        check(parseApp("[Desktop Entry]\nType=Application\nName=Editor\nName[pt]=Editor de texto\nExec=ed %f\n", "ed.desktop", ap) &&
+                  ap.name == "Editor de texto" && ap.exec == "ed %f" &&
+                  !parseApp("[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=true\n", "x.desktop", ap),
+              "abrir com: nome em português e aplicações escondidas fora");
+    }
+    check(progressOf(50, 200) == 0.25 && progressOf(9, 0) == -1 && progressOf(300, 200) == 1, "progresso: fração limitada; sem total, indeterminado");
     check(stemEnd("foto.final.jpg", false) == 10 && stemEnd("Pasta.v2", true) == 8 && stemEnd(".bashrc", false) == 7,
           "F2: escolhe o nome sem a extensão (pastas e ocultos: tudo)");
     char tmpl[] = "/tmp/nigor-files-XXXXXX";
@@ -263,6 +458,9 @@ int selftest() {
         const auto l = listDir(t, false, ok);
         const auto h = listDir(t, true, ok);
         check(ok && l.size() == 2 && l[0].dir && l[1].size == 3 && h.size() == 3, "listar: ocultos só a pedido, tamanhos lidos");
+        if (FILE* f = std::fopen((t + "/pasta/b.bin").c_str(), "w")) { std::fputs("12345", f); std::fclose(f); }
+        check(treeSize(t + "/pasta") == 5 && treeSize(t + "/a.txt") == 3, "tamanho de pastas (para o progresso)");
+        unlink((t + "/pasta/b.bin").c_str());
         // Comprimir e extrair a sério (bsdtar), ida e volta.
         const bool zipped = runWait(compressArgs(t, {"a.txt"}, t + "/a.zip")) == 0;
         mkdir((t + "/out").c_str(), 0700);
@@ -315,7 +513,7 @@ std::string xdgDir(const std::string& home, const char* key, const char* fallbac
 // Ações do menu do clique direito (e dos atalhos equivalentes).
 enum Act {
     A_Open, A_OpenTab, A_Cut, A_Copy, A_Paste, A_Rename, A_Trash, A_ExtractHere, A_ExtractTo, A_Zip,
-    A_CopyPath, A_Terminal, A_Props, A_NewFolder, A_NewText, A_Refresh, A_Hidden, A_SelectAll
+    A_CopyPath, A_Terminal, A_Props, A_NewFolder, A_NewText, A_Refresh, A_Hidden, A_SelectAll, A_OpenWith
 };
 struct MenuItem { std::string label, keys; Act act; bool enabled = true, sepBefore = false; };
 
@@ -375,7 +573,7 @@ int run(const std::string& start) {
     int W = std::min(1000, mon.w - 80), H = std::min(640, mon.h - 120);
     XSetWindowAttributes a{};
     a.background_pixel = col(t.surface);
-    a.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | PointerMotionMask | StructureNotifyMask;
+    a.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | StructureNotifyMask;
     const Window win = XCreateWindow(d, DefaultRootWindow(d), mon.x + (mon.w - W) / 2, mon.y + (mon.h - H) / 2, W, H, 0,
                                      CopyFromParent, InputOutput, CopyFromParent, CWBackPixel | CWEventMask, &a);
     XStoreName(d, win, "Ficheiros");
@@ -414,6 +612,12 @@ int run(const std::string& start) {
     struct Rename { bool on = false; std::string from, text; size_t caret = 0, pick = 0; } ren;
     auto beginRename = [&](const std::string& nm, bool dir) { ren = {true, nm, nm, stemEnd(nm, dir), stemEnd(nm, dir)}; };
     struct Props { bool on = false; std::vector<std::pair<std::string, std::string>> rows; std::string title; } props;
+    // «Abrir com…»: recomendadas primeiro, depois as outras (índice único: rec, depois other).
+    struct OpenWith { bool on = false, always = false; std::string file, mime; std::vector<AppEntry> rec, other; int hover = -1, scroll = 0; } ow;
+    // Arrastar e largar: armado ao carregar numa linha; ativo depois de 6 px; alvo = pasta por baixo.
+    struct Drag { bool armed = false, active = false, copy = false; int x0 = 0, y0 = 0, x = 0, y = 0; std::string target, targetLabel, deferPick; } drag;
+    // Operação em segundo plano: total em bytes (-1: sem percentagem), destinos a medir, progresso.
+    struct Job { long long total = -1, done = 0; std::vector<std::string> dests; std::chrono::steady_clock::time_point started, measured; } job;
 
     auto isPicked = [&](const Tab& tb, int i) {
         return tb.picked.empty() ? i == tb.sel : tb.picked.count(tb.shown[(size_t)i].name) > 0;
@@ -430,6 +634,8 @@ int run(const std::string& start) {
         return v;
     };
 
+    pid_t busy = 0;
+    std::string busyDone;
     nigor_liquid::WindowGlass glass;   // o vidro do menu Iniciar sobre o papel de parede
     auto paint = [&] {
         Tab& tb = tabs[(size_t)cur];
@@ -510,6 +716,7 @@ int run(const std::string& start) {
         for (int i = 0; i < (int)places.size(); ++i) {
             const int y = sy0 + s2 + i * rowH;
             const bool here = tb.path == places[(size_t)i].path;
+            if (drag.active && drag.target == places[(size_t)i].path) ember::rounded(d, buf, gc, s2, y, sideW - 2 * s2, rowH, r1, col(t.accentFill));
             if (here) {
                 ember::rounded(d, buf, gc, s2, y, sideW - 2 * s2, rowH, r1, col(t.raised));
                 XSetForeground(d, gc, col(t.accent));
@@ -546,6 +753,9 @@ int run(const std::string& start) {
             const int i = tb.scroll + r, y = listTop() + r * rowH;
             const Entry& e = tb.shown[(size_t)i];
             if (isPicked(tb, i)) ember::rounded(d, buf, gc, lx + s1, y, lw - 2 * s1, rowH, r1, col(t.raised));
+            if (drag.active && e.dir && drag.target == join(tb.path, e.name)) {   // pasta onde vai largar
+                ember::rounded(d, buf, gc, lx + s1, y, lw - 2 * s1, rowH, r1, col(t.accentFill));
+            }
             if (i == tb.sel) {
                 XSetForeground(d, gc, col(t.accent));
                 XFillRectangle(d, buf, gc, lx + s1, y + s2, 3, (unsigned)(rowH - 2 * s2));
@@ -592,7 +802,40 @@ int run(const std::string& start) {
         if (hidden) foot += " · ocultos visíveis";
         if (!clip.empty()) foot += " · " + std::to_string(clip.size()) + (clipCut ? " para mover" : " para copiar");
         if (!status.empty()) foot += " · " + status;
-        nigor_text::draw(d, buf, gc, small, lx + s3, fy + s2 + small.ascent, nigor_text::fit(d, small, foot, lw - 2 * s3));
+        int footW = lw - 2 * s3;
+        if (busy > 0) {   // barra de progresso e «Cancelar» à direita do rodapé
+            const char* cancel = "Cancelar";
+            const int cw = nigor_text::width(d, small, cancel) + 2 * s3, ch2 = small.height() + s1;
+            const int cx = W - s3 - cw, cy = fy + (H - fy - ch2) / 2;
+            ember::rounded(d, buf, gc, cx, cy, cw, ch2, r1, col(t.raised));
+            XSetForeground(d, gc, col(t.text));
+            nigor_text::draw(d, buf, gc, small, cx + s3, nigor_text::baseline(cy, ch2, small), cancel);
+            hits.insert(hits.begin(), Hit{cx, cy, cw, ch2, 15, 0});
+            const int bw = std::min(220, lw / 3), bx = cx - s3 - bw, by = fy + (H - fy) / 2 - 3;
+            ember::rounded(d, buf, gc, bx, by, bw, 6, 3, col(t.sunken));
+            const double fr = progressOf(job.done, job.total);
+            if (fr >= 0) {
+                if (fr > 0) ember::rounded(d, buf, gc, bx, by, std::max(6, (int)(bw * fr)), 6, 3, col(t.accent));
+            } else {   // sem total conhecido: um segmento que vai e vem
+                const double ph = std::chrono::duration<double>(std::chrono::steady_clock::now() - job.started).count();
+                const int seg = bw / 4, pos = (int)((0.5 + 0.5 * std::sin(ph * 3.0)) * (bw - seg));
+                ember::rounded(d, buf, gc, bx + pos, by, seg, 6, 3, col(t.accent));
+            }
+            if (fr >= 0) foot += " " + std::to_string((int)(fr * 100)) + "% · " + humanSize(job.done) + " de " + humanSize(job.total);
+            footW = bx - s3 - (lx + s3);
+        }
+        nigor_text::draw(d, buf, gc, small, lx + s3, fy + s2 + small.ascent, nigor_text::fit(d, small, foot, footW));
+        // Arrastar: o que vai acontecer, junto ao ponteiro.
+        if (drag.active) {
+            const auto n = pickedNames(tb).size();
+            const std::string what = std::string(drag.copy ? "Copiar " : "Mover ") + (n == 1 ? "1 item" : std::to_string(n) + " itens") +
+                                     (drag.target.empty() ? "" : " para «" + drag.targetLabel + "»");
+            const int tw = nigor_text::width(d, small, what) + 2 * s3, th = small.height() + 2 * s1;
+            const int tx = std::min(drag.x + 16, W - tw - 2), ty2 = std::min(drag.y + 18, H - th - 2);
+            ember::rounded(d, buf, gc, tx, ty2, tw, th, r1, col(drag.target.empty() ? t.raised : t.accentFill));
+            XSetForeground(d, gc, col(t.text));
+            nigor_text::draw(d, buf, gc, small, tx + s3, nigor_text::baseline(ty2, th, small), what);
+        }
 
         // Menu do clique direito, por cima de tudo (como no Windows: atalhos à direita, separadores).
         if (menu.open) {
@@ -629,6 +872,74 @@ int run(const std::string& start) {
                 hits.insert(hits.begin(), Hit{menu.x, y, mw, ih, 8, i});
                 y += ih;
             }
+        }
+        // «Abrir com…»: cartão ao centro com a lista de aplicações.
+        if (ow.on) {
+            const int cw = std::min(480, W - 40), ih = body.height() + 2 * s2, headH2 = small.height() + s2;
+            const int ch2 = std::min(H - 40, 560), x0 = (W - cw) / 2, y0 = (H - ch2) / 2;
+            ember::rounded(d, buf, gc, x0 + 3, y0 + 4, cw, ch2, r2, col(t.bg));
+            ember::rounded(d, buf, gc, x0, y0, cw, ch2, r2, col(t.outline));
+            ember::rounded(d, buf, gc, x0 + 1, y0 + 1, cw - 2, ch2 - 2, r2 - 1, col(t.surface));
+            hits.insert(hits.begin(), Hit{x0, y0, cw, ch2, 14, 0});
+            XSetForeground(d, gc, col(t.text));
+            const std::string fname = ow.file.substr(ow.file.find_last_of('/') + 1);
+            nigor_text::draw(d, buf, gc, bold, x0 + s4, y0 + s4 + bold.ascent, nigor_text::fit(d, bold, "Abrir «" + fname + "» com", cw - 2 * s4));
+            XSetForeground(d, gc, col(t.textDim));
+            nigor_text::draw(d, buf, gc, small, x0 + s4, y0 + s4 + bold.height() + s1 + small.ascent, ow.mime.empty() ? "tipo desconhecido" : ow.mime);
+            const int listY = y0 + s4 + bold.height() + s1 + small.height() + s3;
+            const int footY = y0 + ch2 - s4 - (body.height() + 2 * s2);
+            const int checkY = footY - s2 - ih;
+            // Linhas: cabeçalhos de secção e aplicações, com deslocamento.
+            struct Line { int kind; int idx; std::string text; };   // 0 cabeçalho, 1 aplicação
+            std::vector<Line> lines;
+            if (!ow.rec.empty()) lines.push_back({0, -1, "Recomendadas"});
+            for (int i = 0; i < (int)ow.rec.size(); ++i) lines.push_back({1, i, ow.rec[(size_t)i].name});
+            if (!ow.other.empty()) lines.push_back({0, -1, "Outras aplicações"});
+            for (int i = 0; i < (int)ow.other.size(); ++i) lines.push_back({1, (int)ow.rec.size() + i, ow.other[(size_t)i].name});
+            int y = listY;
+            const int maxY = checkY - s2;
+            int total = 0;
+            for (const auto& l : lines) total += l.kind ? ih : headH2;
+            ow.scroll = std::clamp(ow.scroll, 0, std::max(0, total - (maxY - listY)));
+            int skip = ow.scroll;
+            for (const auto& l : lines) {
+                const int lh = l.kind ? ih : headH2;
+                if (skip >= lh) { skip -= lh; continue; }
+                if (y + lh > maxY) break;
+                if (l.kind == 0) {
+                    XSetForeground(d, gc, col(t.textDim));
+                    nigor_text::draw(d, buf, gc, small, x0 + s4, y + small.ascent + s1 / 2, l.text);
+                } else {
+                    if (l.idx == ow.hover) ember::rounded(d, buf, gc, x0 + s2, y, cw - 2 * s2, ih, r1, col(t.raised));
+                    ember::icon(d, buf, gc, 6, x0 + s4, y + (ih - 16) / 2, col(l.idx == 0 && !ow.rec.empty() ? t.accent : t.textDim));
+                    XSetForeground(d, gc, col(t.text));
+                    std::string label = l.text;
+                    if (l.idx == 0 && !ow.rec.empty()) label += "  (predefinida)";
+                    nigor_text::draw(d, buf, gc, body, x0 + s4 + 16 + s3, nigor_text::baseline(y, ih, body), nigor_text::fit(d, body, label, cw - 2 * s4 - 16 - s3));
+                    hits.insert(hits.begin(), Hit{x0 + s2, y, cw - 2 * s2, ih, 11, l.idx});
+                }
+                y += lh;
+            }
+            // «Usar sempre», como no Windows.
+            const int bx = x0 + s4, box = 16, by = checkY + (ih - box) / 2;
+            ember::rounded(d, buf, gc, bx, by, box, box, 3, col(ow.always ? t.accentFill : t.sunken));
+            if (ow.always) {
+                XSetForeground(d, gc, col(t.text));
+                XSetLineAttributes(d, gc, 2, LineSolid, CapRound, JoinRound);
+                XDrawLine(d, buf, gc, bx + 3, by + 8, bx + 7, by + 12);
+                XDrawLine(d, buf, gc, bx + 7, by + 12, bx + 13, by + 4);
+                XSetLineAttributes(d, gc, 0, LineSolid, CapButt, JoinMiter);
+            }
+            XSetForeground(d, gc, col(t.text));
+            nigor_text::draw(d, buf, gc, body, bx + box + s2, nigor_text::baseline(checkY, ih, body),
+                             nigor_text::fit(d, body, "Usar sempre esta aplicação para este tipo", cw - 2 * s4 - box - s2));
+            hits.insert(hits.begin(), Hit{x0 + s2, checkY, cw - 2 * s2, ih, 12, 0});
+            const char* cancel = "Cancelar";
+            const int bw = nigor_text::width(d, body, cancel) + 2 * s4, bh2 = body.height() + 2 * s2;
+            ember::rounded(d, buf, gc, x0 + cw - s4 - bw, footY, bw, bh2, r1, col(t.raised));
+            XSetForeground(d, gc, col(t.text));
+            nigor_text::draw(d, buf, gc, body, x0 + cw - s4 - bw + s4, nigor_text::baseline(footY, bh2, body), cancel);
+            hits.insert(hits.begin(), Hit{x0 + cw - s4 - bw, footY, bw, bh2, 13, 0});
         }
         // Propriedades: cartão ao centro.
         if (props.on) {
@@ -675,9 +986,8 @@ int run(const std::string& start) {
     };
     // Operações longas (copiar, mover, extrair, comprimir) em segundo plano, uma de cada vez;
     // a lista recarrega quando acabam.
-    pid_t busy = 0;
-    std::string busyDone;
-    auto startJob = [&](const std::vector<std::string>& args, const std::string& doing, const std::string& done) {
+    auto startJob = [&](const std::vector<std::string>& args, const std::string& doing, const std::string& done,
+                        long long total = -1, const std::vector<std::string>& dests = {}) {
         if (busy) { status = "espere: ainda está a decorrer outra operação"; return false; }
         signal(SIGCHLD, SIG_DFL);
         busy = fork();
@@ -693,16 +1003,33 @@ int run(const std::string& start) {
         if (busy < 0) { busy = 0; signal(SIGCHLD, SIG_IGN); status = "não foi possível iniciar"; return false; }
         status = doing;
         busyDone = done;
+        job = {};
+        job.total = total;
+        job.dests = dests;
+        job.started = job.measured = std::chrono::steady_clock::now();
         return true;
+    };
+    // Mover ou copiar caminhos para uma pasta (colar e largar), com progresso nas cópias.
+    auto transfer = [&](const std::vector<std::string>& from, const std::string& to, bool move) {
+        for (const auto& p : from)
+            if (to == p || to.compare(0, p.size() + 1, p + "/") == 0) { status = "não se pode pôr uma pasta dentro dela própria"; return false; }
+        std::vector<std::string> args{move ? "mv" : "cp", "-n"};
+        if (!move) args.push_back("-r");
+        args.push_back("--");
+        long long total = 0;
+        std::vector<std::string> dests;
+        for (const auto& p : from) {
+            args.push_back(p);
+            dests.push_back(join(to, p.substr(p.find_last_of('/') + 1)));
+            if (!move) total += treeSize(p);
+        }
+        args.push_back(to);
+        // Mover dentro do mesmo disco é instantâneo: sem percentagem.
+        return startJob(args, move ? "a mover..." : "a copiar...", move ? "movido" : "copiado", move ? -1 : total, move ? std::vector<std::string>{} : dests);
     };
     auto paste = [&](Tab& tb) {
         if (clip.empty()) return;
-        std::vector<std::string> args{clipCut ? "mv" : "cp", "-n"};
-        if (!clipCut) args.push_back("-r");
-        args.push_back("--");
-        for (const auto& c : clip) args.push_back(c);
-        args.push_back(tb.path);
-        if (startJob(args, clipCut ? "a mover..." : "a copiar...", clipCut ? "movido" : "copiado") && clipCut) clip.clear();
+        if (transfer(clip, tb.path, clipCut) && clipCut) clip.clear();
     };
     auto names = [&](const Tab& tb) {
         std::vector<std::string> v;
@@ -838,6 +1165,30 @@ int run(const std::string& start) {
         }
         spawn({"xterm"}, dir);
     };
+    auto openWith = [&](Tab& tb) {
+        const auto v = pickedNames(tb);
+        if (v.size() != 1) return;
+        for (const auto& e : tb.all) if (e.name == v[0] && e.dir) return;
+        ow = {};
+        ow.file = join(tb.path, v[0]);
+        ow.mime = firstLine({"file", "-b", "--mime-type", "--", ow.file});
+        appsFor(ow.mime, home, ow.rec, ow.other);
+        ow.on = true;
+    };
+    auto launchWith = [&](int idx) {
+        const int nr = (int)ow.rec.size();
+        if (idx < 0 || idx >= nr + (int)ow.other.size()) return;
+        const AppEntry& a = idx < nr ? ow.rec[(size_t)idx] : ow.other[(size_t)(idx - nr)];
+        spawn(execArgs(a.exec, ow.file));
+        status = "a abrir com " + a.name;
+        if (ow.always && !ow.mime.empty()) {
+            signal(SIGCHLD, SIG_DFL);
+            const int code = runWait({"xdg-mime", "default", a.id, ow.mime});
+            signal(SIGCHLD, SIG_IGN);
+            status += code == 0 ? " (passa a ser a predefinida)" : " (não foi possível torná-la predefinida)";
+        }
+        ow.on = false;
+    };
     auto runAct = [&](Tab& tb, Act act) {
         switch (act) {
             case A_Open: openEntry(tb, tb.sel); break;
@@ -861,6 +1212,7 @@ int run(const std::string& start) {
             case A_Refresh: reload(tb); status = "atualizado"; break;
             case A_Hidden: hidden = !hidden; for (auto& x : tabs) reload(x); break;
             case A_SelectAll: for (const auto& e : tb.shown) tb.picked.insert(e.name); break;
+            case A_OpenWith: openWith(tb); break;
         }
     };
     // O menu certo para o sítio do clique: sobre itens ou sobre o vazio da pasta.
@@ -876,6 +1228,7 @@ int run(const std::string& start) {
                 for (const auto& e : tb.all) if (e.name == v[0]) { oneDir = e.dir; oneArchive = !e.dir && isArchive(e.name); }
             m.push_back({"Abrir", "Enter", A_Open, v.size() == 1});
             if (oneDir) m.push_back({"Abrir num novo separador", "", A_OpenTab});
+            if (v.size() == 1 && !oneDir) m.push_back({"Abrir com…", "", A_OpenWith});
             if (oneArchive) {
                 m.push_back({"Extrair aqui", "", A_ExtractHere, true, true});
                 m.push_back({"Extrair para «" + archiveStem(v[0]) + "/»", "", A_ExtractTo});
@@ -913,9 +1266,17 @@ int run(const std::string& start) {
     for (;;) {
         // Operação em curso: espera sem bloquear e recarrega quando acabar.
         if (busy > 0) {
+            // Progresso: mede o destino de 400 em 400 ms (e anima a barra sem total).
+            const auto now = std::chrono::steady_clock::now();
+            if (now - job.measured > std::chrono::milliseconds(job.total > 0 ? 400 : 120)) {
+                job.measured = now;
+                if (job.total > 0) { long long done = 0; for (const auto& p : job.dests) done += treeSize(p); job.done = done; }
+                paint();
+            }
             int st = 0;
             if (waitpid(busy, &st, WNOHANG) == busy) {
-                status = WIFEXITED(st) && WEXITSTATUS(st) == 0 ? busyDone : "falhou (veja permissões, espaço livre ou se o arquivo está bom)";
+                status = WIFSIGNALED(st) ? "cancelado (o que já foi feito fica)"
+                       : WIFEXITED(st) && WEXITSTATUS(st) == 0 ? busyDone : "falhou (veja permissões, espaço livre ou se o arquivo está bom)";
                 busy = 0;
                 signal(SIGCHLD, SIG_IGN);
                 for (auto& tb : tabs) reload(tb);
@@ -958,6 +1319,44 @@ int run(const std::string& start) {
             continue;
         }
         if (ev.type == Expose && ev.xexpose.count == 0) { paint(); continue; }
+        if (ev.type == MotionNotify && drag.armed) {   // arrastar itens
+            drag.x = ev.xmotion.x; drag.y = ev.xmotion.y;
+            if (!drag.active && std::abs(drag.x - drag.x0) + std::abs(drag.y - drag.y0) > 6) drag.active = true;
+            if (!drag.active) continue;
+            drag.copy = ev.xmotion.state & ControlMask;
+            std::string target, label;
+            for (const Hit& ht : hits) {
+                if (drag.x < ht.x || drag.x >= ht.x + ht.w || drag.y < ht.y || drag.y >= ht.y + ht.h) continue;
+                if (ht.kind == 7) {
+                    const Entry& e = tb.shown[(size_t)ht.idx];
+                    if (e.dir && !isPicked(tb, ht.idx)) { target = join(tb.path, e.name); label = e.name; }
+                    break;
+                }
+                if (ht.kind == 6) { target = places[(size_t)ht.idx].path; label = places[(size_t)ht.idx].label; break; }
+            }
+            if (target == tb.path) target.clear();
+            drag.target = target; drag.targetLabel = label;
+            paint();
+            continue;
+        }
+        if (ev.type == ButtonRelease && ev.xbutton.button == 1 && drag.armed) {
+            if (drag.active && !drag.target.empty()) {
+                if (drag.target == places[7].path) trash(tb);   // largar no Lixo = eliminar (recuperável)
+                else transfer(pickedPaths(tb), drag.target, !drag.copy);
+            } else if (!drag.active && !drag.deferPick.empty()) {   // clique simples num item já escolhido
+                tb.picked = {drag.deferPick};
+            }
+            drag = {};
+            paint();
+            continue;
+        }
+        if (ev.type == MotionNotify && ow.on) {
+            int hv = -1;
+            for (const Hit& ht : hits)
+                if (ht.kind == 11 && ev.xmotion.x >= ht.x && ev.xmotion.x < ht.x + ht.w && ev.xmotion.y >= ht.y && ev.xmotion.y < ht.y + ht.h) hv = ht.idx;
+            if (hv != ow.hover) { ow.hover = hv; paint(); }
+            continue;
+        }
         if (ev.type == MotionNotify) {   // só o menu reage ao passar do rato
             if (!menu.open) continue;
             int hv = -1;
@@ -970,6 +1369,26 @@ int run(const std::string& start) {
             const int bx = ev.xbutton.x, by = ev.xbutton.y, btn = (int)ev.xbutton.button;
             const bool ctrl = ev.xbutton.state & ControlMask, shift = ev.xbutton.state & ShiftMask;
             if (props.on) { props.on = false; paint(); continue; }
+            if (ow.on) {   // janela «Abrir com…»
+                if (btn == 4 || btn == 5) { ow.scroll += btn == 5 ? 3 * rowH : -3 * rowH; ow.scroll = std::max(0, ow.scroll); paint(); continue; }
+                int kind = -1, idx = -1;
+                for (const Hit& ht : hits)
+                    if (bx >= ht.x && bx < ht.x + ht.w && by >= ht.y && by < ht.y + ht.h) { kind = ht.kind; idx = ht.idx; break; }
+                if (kind == 11) launchWith(idx);
+                else if (kind == 12) ow.always = !ow.always;
+                else if (kind == 13 || kind == -1 || (kind != 14 && kind != 12)) ow.on = false;
+                paint();
+                continue;
+            }
+            if (btn == 1) {   // «Cancelar» da operação em curso
+                bool cancelled = false;
+                for (const Hit& ht : hits)
+                    if (ht.kind == 15 && bx >= ht.x && bx < ht.x + ht.w && by >= ht.y && by < ht.y + ht.h && busy > 0) {
+                        kill(busy, SIGTERM);
+                        cancelled = true;
+                    }
+                if (cancelled) { paint(); continue; }
+            }
             if (menu.open) {   // escolher um item, ou clicar fora para fechar
                 int chosen = -1;
                 for (const Hit& ht : hits)
@@ -1021,8 +1440,12 @@ int run(const std::string& start) {
                         } else if (ht.idx == lastIdx && ev.xbutton.time - lastClick < 400) {
                             openEntry(tb, ht.idx);
                         } else {
+                            // Num item já escolhido entre vários, a seleção só muda se não arrastar.
+                            if (tb.picked.size() > 1 && tb.picked.count(nm)) drag.deferPick = nm;
+                            else tb.picked = {nm};
                             tb.sel = tb.anchor = ht.idx;
-                            tb.picked = {nm};
+                            drag.armed = true;
+                            drag.x0 = drag.x = bx; drag.y0 = drag.y = by;
                         }
                         lastIdx = ht.idx;
                         lastClick = ev.xbutton.time;
@@ -1041,6 +1464,7 @@ int run(const std::string& start) {
         const int n = XLookupString(&ev.xkey, text, sizeof text - 1, &ks, nullptr);
         const bool ctrl = ev.xkey.state & ControlMask, shift = ev.xkey.state & ShiftMask, alt = ev.xkey.state & Mod1Mask;
         if (props.on) { if (ks == XK_Escape || ks == XK_Return || ks == XK_KP_Enter) { props.on = false; paint(); } continue; }
+        if (ow.on) { if (ks == XK_Escape) { ow.on = false; paint(); } continue; }
         if (menu.open) {   // teclado no menu: setas, Enter, Esc
             const int cnt = (int)menu.items.size();
             if (ks == XK_Escape) menu.open = false;
