@@ -259,7 +259,7 @@ void runAction(const std::string& action) {
     std::string buf;
     if (action == "menu") cmd = "/nigor/bin/nigor-menu open";
     else if (action == "terminal") cmd = "/usr/bin/xterm";
-    else if (action == "files") cmd = "/usr/bin/pcmanfm";
+    else if (action == "files") cmd = "/nigor/bin/nigor-files";
     else if (action == "browser") cmd = "/nigor/bin/nigor-browser";
     else if (action == "settings") cmd = "/nigor/bin/nigor-settings";
     else if (action == "monitor") cmd = "/nigor/bin/nigor-monitor";

@@ -1,0 +1,7 @@
+[Desktop Entry]
+# NigorOS: o gestor de ficheiros é o Ficheiros (nigor-files). O PCManFM continua instalado
+# (pode ser aberto pelo terminal: pcmanfm), mas não aparece no menu.
+Type=Application
+Name=PCManFM
+Exec=pcmanfm %U
+NoDisplay=true

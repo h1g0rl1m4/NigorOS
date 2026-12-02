@@ -57,7 +57,7 @@ const Item allItems[] = {
     {"Terminal", "/usr/bin/xterm", 0, 0},
     {"Navegador", "/nigor/bin/nigor-browser", 0, 1},
     {"Calculadora", "/nigor/bin/nigor-calculator", 0, 4},
-    {"Ficheiros", "/usr/bin/pcmanfm", 0, 2},
+    {"Ficheiros", "/nigor/bin/nigor-files", 0, 2},
     {"Editor", "/usr/bin/l3afpad", 0, 3},
     {"Monitor", "/nigor/bin/nigor-monitor", 0, 4},
     {"CyberSafe", "/usr/bin/cybersafe-assistant-linux-lite", 0, 8},

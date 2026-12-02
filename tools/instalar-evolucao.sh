@@ -26,9 +26,12 @@ for s in nigor-index nigor-exe; do
 done
 guarda /nigor/etc/nigor/settings.conf
 install -m 644 "$RAIZ/etc/nigor/settings.conf" /nigor/etc/nigor/settings.conf
-for a in nigor-files nigor-appcenter nigor-exe; do
+# pcmanfm.desktop com NoDisplay: o Ficheiros é o gestor de ficheiros; o PCManFM sai do menu.
+for a in nigor-files nigor-appcenter nigor-exe pcmanfm; do
     install -D -m 644 "$RAIZ/share/applications/$a.desktop" "/usr/local/share/applications/$a.desktop"
 done
+guarda /nigor/etc/nigor/shortcuts.conf
+install -m 644 "$RAIZ/etc/nigor/shortcuts.conf" /nigor/etc/nigor/shortcuts.conf   # Super+E -> Ficheiros
 command -v update-desktop-database >/dev/null && update-desktop-database /usr/local/share/applications || true
 # Fontes, para /nigor poder recompilar.
 for d in bar menu settings files appcenter ui; do
