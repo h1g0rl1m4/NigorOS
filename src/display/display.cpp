@@ -25,6 +25,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 
 #include <algorithm>
@@ -315,6 +316,9 @@ int menu(Display* d) {
     a.override_redirect = True;
     a.background_pixel = col(t.surface);
     a.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | PointerMotionMask;
+    nigor_liquid::Panel glass;   // o vidro do menu Iniciar (lido antes de mapear)
+    glass.open(d, DefaultScreen(d), mon.x + (mon.w - W) / 2, mon.y + (mon.h - H) / 2, W, H, r2);
+    const char* dimHex = glass.on ? glass.g.dim.c_str() : t.textDim;
     const Window win = XCreateWindow(d, root, mon.x + (mon.w - W) / 2, mon.y + (mon.h - H) / 2, W, H, 0,
                                      CopyFromParent, InputOutput, CopyFromParent,
                                      CWOverrideRedirect | CWBackPixel | CWEventMask, &a);
@@ -343,10 +347,12 @@ int menu(Display* d) {
 
     auto paint = [&] {
         const Pixmap buf = XCreatePixmap(d, win, W, H, (unsigned)DefaultDepth(d, DefaultScreen(d)));
-        ember::rounded(d, buf, gc, 0, 0, W, H, 0, col(t.outline));
-        ember::rounded(d, buf, gc, 1, 1, W - 2, H - 2, r2 - 1, col(t.surface));
-        XSetForeground(d, gc, col(t.sheen));
-        XDrawLine(d, buf, gc, r2, 1, W - r2 - 1, 1);
+        if (!glass.paint(d, buf, gc)) {
+            ember::rounded(d, buf, gc, 0, 0, W, H, 0, col(t.outline));
+            ember::rounded(d, buf, gc, 1, 1, W - 2, H - 2, r2 - 1, col(t.surface));
+            XSetForeground(d, gc, col(t.sheen));
+            XDrawLine(d, buf, gc, r2, 1, W - r2 - 1, 1);
+        }
         XSetForeground(d, gc, col(t.text));
         nigor_text::draw(d, buf, gc, title, pad, pad + title.ascent, "Segundo ecrã");
         XSetForeground(d, gc, col(second ? t.textDim : t.error));
@@ -368,7 +374,7 @@ int menu(Display* d) {
             std::string head = kTitles[i];
             if (i == current) head += "  · atual";
             nigor_text::draw(d, buf, gc, body, pad + s2, y + s2 + body.ascent, head);
-            XSetForeground(d, gc, col(t.textDim));
+            XSetForeground(d, gc, col(dimHex));
             const std::string hint = i == 2 ? std::string("O segundo ecrã fica ") + kSideWords[savedSide()] : kHints[i];
             nigor_text::draw(d, buf, gc, small, pad + s2, y + s2 + body.height() + small.ascent, hint);
         }
@@ -490,6 +496,9 @@ int arrange(Display* d, const std::vector<Output>& outs) {
     a.override_redirect = True;
     a.background_pixel = col(t.surface);
     a.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask;
+    nigor_liquid::Panel glass;   // o vidro do menu Iniciar (lido antes de mapear)
+    glass.open(d, DefaultScreen(d), mon.x + (mon.w - W) / 2, mon.y + (mon.h - H) / 2, W, H, r2);
+    const char* dimHex = glass.on ? glass.g.dim.c_str() : t.textDim;
     const Window win = XCreateWindow(d, root, mon.x + (mon.w - W) / 2, mon.y + (mon.h - H) / 2, W, H, 0,
                                      CopyFromParent, InputOutput, CopyFromParent,
                                      CWOverrideRedirect | CWBackPixel | CWEventMask, &a);
@@ -538,19 +547,21 @@ int arrange(Display* d, const std::vector<Output>& outs) {
         XSetForeground(d, gc, col(t.text));
         const int nw = nigor_text::width(d, big, num);
         nigor_text::draw(d, buf, gc, big, x + (w - nw) / 2, y + (h - big.height()) / 2 + big.ascent - small.height() / 2, num);
-        XSetForeground(d, gc, col(t.textDim));
+        XSetForeground(d, gc, col(dimHex));
         const std::string n = nigor_text::fit(d, small, name, w - 2 * s2);
         nigor_text::draw(d, buf, gc, small, x + (w - nigor_text::width(d, small, n)) / 2, y + h - s2 - small.descent, n);
     };
     auto paint = [&] {
         const Pixmap buf = XCreatePixmap(d, win, W, H, (unsigned)DefaultDepth(d, DefaultScreen(d)));
-        ember::rounded(d, buf, gc, 0, 0, W, H, 0, col(t.outline));
-        ember::rounded(d, buf, gc, 1, 1, W - 2, H - 2, r2 - 1, col(t.surface));
-        XSetForeground(d, gc, col(t.sheen));
-        XDrawLine(d, buf, gc, r2, 1, W - r2 - 1, 1);
+        if (!glass.paint(d, buf, gc)) {
+            ember::rounded(d, buf, gc, 0, 0, W, H, 0, col(t.outline));
+            ember::rounded(d, buf, gc, 1, 1, W - 2, H - 2, r2 - 1, col(t.surface));
+            XSetForeground(d, gc, col(t.sheen));
+            XDrawLine(d, buf, gc, r2, 1, W - r2 - 1, 1);
+        }
         XSetForeground(d, gc, col(t.text));
         nigor_text::draw(d, buf, gc, title, pad, pad + title.ascent, "Organizar ecrãs");
-        XSetForeground(d, gc, col(t.textDim));
+        XSetForeground(d, gc, col(dimHex));
         nigor_text::draw(d, buf, gc, small, pad, pad + title.height() + s1 + small.ascent,
                          "Arrasta o ecrã 2 para o lado onde ele está na tua secretária");
         // Área de desenho rebaixada, como um tabuleiro.
@@ -569,7 +580,7 @@ int arrange(Display* d, const std::vector<Output>& outs) {
         screen(buf, bx, by, bw, bh, "2", ext->name + " · " + std::to_string(exW) + "×" + std::to_string(exH),
                true);
         // Onde fica, em palavras (e as setas, para quem não usa o rato).
-        XSetForeground(d, gc, col(t.textDim));
+        XSetForeground(d, gc, col(dimHex));
         const Side shown = dragging ? target() : side;
         nigor_text::draw(d, buf, gc, small, pad, cy0 + canvasH + s4 + small.ascent,
                          std::string("Ecrã 2 ") + kSideWords[shown] + " do ecrã 1  ·  setas mudam o lado  ·  Enter aplica");

@@ -16,6 +16,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
+#include <poll.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -267,21 +269,25 @@ int run(const std::string& start) {
     struct Hit { int x, y, w, h, kind, idx; };   // kind: 0 separador, 1 fechar sep., 2 novo sep., 3 voltar, 4 avançar, 5 acima, 6 lugar, 7 linha
     std::vector<Hit> hits;
 
+    nigor_liquid::WindowGlass glass;   // o vidro do menu Iniciar sobre o papel de parede
     auto paint = [&] {
         Tab& tb = tabs[(size_t)cur];
         hits.clear();
         const Pixmap buf = XCreatePixmap(d, win, (unsigned)W, (unsigned)H, (unsigned)DefaultDepth(d, DefaultScreen(d)));
-        XSetForeground(d, gc, col(t.surface));
-        XFillRectangle(d, buf, gc, 0, 0, (unsigned)W, (unsigned)H);
-        // separadores
-        XSetForeground(d, gc, col(t.bg));
-        XFillRectangle(d, buf, gc, 0, 0, (unsigned)W, (unsigned)tabH);
+        // Com vidro a janela é toda vidro: separadores e barra lateral não têm fundo próprio.
+        const bool glassy = glass.paint(d, buf, gc, W, H);
+        if (!glassy) {
+            XSetForeground(d, gc, col(t.surface));
+            XFillRectangle(d, buf, gc, 0, 0, (unsigned)W, (unsigned)H);
+            XSetForeground(d, gc, col(t.bg));
+            XFillRectangle(d, buf, gc, 0, 0, (unsigned)W, (unsigned)tabH);
+        }
         int x = s2;
         for (int i = 0; i < (int)tabs.size(); ++i) {
             std::string name = tabs[(size_t)i].path == "/" ? "/" : tabs[(size_t)i].path.substr(tabs[(size_t)i].path.find_last_of('/') + 1);
             if (tabs[(size_t)i].path == home) name = "Pasta pessoal";
             const int tw = std::min(200, nigor_text::width(d, small, name) + 2 * s3 + 14);
-            if (i == cur) ember::rounded(d, buf, gc, x, s1, tw, tabH - s1, r1, col(t.surface));
+            if (i == cur) ember::rounded(d, buf, gc, x, s1, tw, tabH - s1, r1, col(glassy ? t.raised : t.surface));
             XSetForeground(d, gc, col(i == cur ? t.text : t.textDim));
             nigor_text::draw(d, buf, gc, small, x + s3, nigor_text::baseline(0, tabH, small) + s1 / 2,
                              nigor_text::fit(d, small, name, tw - 2 * s3 - 14));
@@ -294,7 +300,7 @@ int run(const std::string& start) {
             hits.push_back({x, 0, tw, tabH, 0, i});
             x += tw + s1;
         }
-        XSetForeground(d, gc, col(t.textDim));   // + novo separador
+        XSetForeground(d, gc, col(glass.dim(t.textDim)));   // + novo separador
         XDrawLine(d, buf, gc, x + s2, tabH / 2, x + s2 + 10, tabH / 2);
         XDrawLine(d, buf, gc, x + s2 + 5, tabH / 2 - 5, x + s2 + 5, tabH / 2 + 5);
         hits.push_back({x, 0, 26, tabH, 2, 0});
@@ -333,8 +339,13 @@ int run(const std::string& start) {
 
         // barra lateral
         const int sy0 = tabH + toolH;
-        XSetForeground(d, gc, col(t.bg));
-        XFillRectangle(d, buf, gc, 0, sy0, (unsigned)sideW, (unsigned)(H - sy0));
+        if (!glassy) {
+            XSetForeground(d, gc, col(t.bg));
+            XFillRectangle(d, buf, gc, 0, sy0, (unsigned)sideW, (unsigned)(H - sy0));
+        } else {
+            XSetForeground(d, gc, col(t.outline));
+            XDrawLine(d, buf, gc, sideW - 1, sy0 + s2, sideW - 1, H - s2);
+        }
         for (int i = 0; i < (int)places.size(); ++i) {
             const int y = sy0 + s2 + i * rowH;
             const bool here = tb.path == places[(size_t)i].path;
@@ -353,7 +364,7 @@ int run(const std::string& start) {
         const int lx = sideW, lw = W - sideW, dateW = nigor_text::width(d, small, "00/00/0000 00:00") + 2 * s3,
                   sizeW = nigor_text::width(d, small, "000,0 MB") + 2 * s3;
         const int hy = sy0;
-        XSetForeground(d, gc, col(t.textDim));
+        XSetForeground(d, gc, col(glass.dim(t.textDim)));
         nigor_text::draw(d, buf, gc, small, lx + s3 + 16 + s2, nigor_text::baseline(hy, rowH, small), "Nome");
         nigor_text::draw(d, buf, gc, small, W - dateW - sizeW, nigor_text::baseline(hy, rowH, small), "Tamanho");
         nigor_text::draw(d, buf, gc, small, W - dateW, nigor_text::baseline(hy, rowH, small), "Modificado");
@@ -362,7 +373,7 @@ int run(const std::string& start) {
         ensureVisible(tb);
         const int vr = visibleRows();
         if (!tb.ok || tb.shown.empty()) {
-            XSetForeground(d, gc, col(t.textDim));
+            XSetForeground(d, gc, col(glass.dim(t.textDim)));
             const char* msg = !tb.ok ? "Sem acesso a esta pasta" : !tb.filter.empty() ? "Nada corresponde ao filtro" : "Pasta vazia";
             nigor_text::draw(d, buf, gc, body, lx + s4, listTop() + s4 + body.ascent, msg);
         }
@@ -379,7 +390,7 @@ int run(const std::string& start) {
             XSetForeground(d, gc, col(cut ? t.textDim : t.text));
             nigor_text::draw(d, buf, gc, body, lx + s3 + 16 + s2, nigor_text::baseline(y, rowH, body),
                              nigor_text::fit(d, body, e.name, lw - dateW - sizeW - 16 - 3 * s3));
-            XSetForeground(d, gc, col(t.textDim));
+            XSetForeground(d, gc, col(glass.dim(t.textDim)));
             if (!e.dir) nigor_text::draw(d, buf, gc, small, W - dateW - sizeW, nigor_text::baseline(y, rowH, small), humanSize(e.size));
             char when[32] = "";
             if (e.mtime) std::strftime(when, sizeof when, "%d/%m/%Y %H:%M", std::localtime(&e.mtime));
@@ -390,7 +401,7 @@ int run(const std::string& start) {
         const int fy = H - small.height() - 2 * s2;
         XSetForeground(d, gc, col(t.outline));
         XDrawLine(d, buf, gc, lx, fy, W, fy);
-        XSetForeground(d, gc, col(t.textDim));
+        XSetForeground(d, gc, col(glass.dim(t.textDim)));
         std::string foot = std::to_string(tb.shown.size()) + (tb.shown.size() == 1 ? " item" : " itens");
         if (hidden) foot += " · ocultos visíveis";
         if (!clip.empty()) foot += " · " + std::to_string(clip.size()) + (clipCut ? " para mover" : " para copiar");
@@ -443,12 +454,19 @@ int run(const std::string& start) {
             }
             if (!XPending(d)) { usleep(100000); continue; }
         }
+        if (glass.wait() >= 0 && !XPending(d)) {   // vidro por refazer: espera só até lá
+            pollfd pf{ConnectionNumber(d), POLLIN, 0};
+            poll(&pf, 1, glass.wait());
+            if (glass.due(d, win)) paint();
+            if (!XPending(d)) continue;
+        }
         XEvent ev;
         XNextEvent(d, &ev);
         Tab& tb = tabs[(size_t)cur];
         if (nigor_appearance::changed(d, ev)) { paint(); continue; }
         if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == del) break;
         if (ev.type == ConfigureNotify) {
+            glass.moved();
             if (ev.xconfigure.width != W || ev.xconfigure.height != H) { W = ev.xconfigure.width; H = ev.xconfigure.height; paint(); }
             continue;
         }

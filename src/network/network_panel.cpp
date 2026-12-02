@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "../ui/ember.h"
+#include "../ui/liquid.h"
 #include "ui_client.h"
 #include "ui_instance.h"
 #include "ui_live_client.h"
@@ -161,6 +162,9 @@ private:
     nigor_net_instance::Instance instance_;
 
     unsigned long ink(Color role) const { return colors_[role].pixel; }
+    // O vidro do menu Iniciar sobre o papel de parede (a janela pode ser movida pelo WM).
+    nigor_liquid::Panel glass_;
+    int glassX_ = -1, glassY_ = -1;
 
     // ---------------- primitivas de desenho ----------------
     void paint(Rect r, int radius, Color role) {
@@ -523,7 +527,16 @@ private:
     void draw() {
         plan_.scrollOffset = clampScroll(plan_);
         controls_ = controlsFor(plan_, model_);
-        paint({0, 0, width_, height_}, 0, Color::Background);
+        {
+            int rx = 0, ry = 0;
+            Window child = None;
+            XTranslateCoordinates(display_, window_, RootWindow(display_, screen_), 0, 0, &rx, &ry, &child);
+            if (rx != glassX_ || ry != glassY_ || glass_.w != width_ || glass_.h != height_) {
+                glass_.open(display_, screen_, rx, ry, width_, height_, nigor_appearance::r2, true);
+                glassX_ = rx; glassY_ = ry;
+            }
+        }
+        if (!glass_.paint(display_, pixmap_, gc_)) paint({0, 0, width_, height_}, 0, Color::Background);
         drawHeader();
         drawStatus();
         drawBanner();

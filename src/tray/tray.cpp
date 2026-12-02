@@ -16,6 +16,7 @@
 
 #include "appearance.h"
 #include "ember.h"
+#include "liquid.h"
 #include "mixer_anchor.h"
 #include "text.h"
 
@@ -74,16 +75,19 @@ void publishCount() {
     XFlush(dpy);
 }
 
+nigor_liquid::Panel glass;   // o vidro do menu Iniciar, lido em show() antes de mapear
 void paint() {
     const Grid g = gridFor(static_cast<int>(icons.size()));
     if (!g.width) return;
     const auto& t = nigor_appearance::tokens(nigor_appearance::light());
     const GC gc = XCreateGC(dpy, panel, 0, nullptr);
-    XSetForeground(dpy, gc, ember::color(dpy, t.sheen));
-    XDrawLine(dpy, panel, gc, nigor_appearance::r2, 0, g.width - nigor_appearance::r2 - 1, 0);
+    if (!glass.paint(dpy, panel, gc)) {
+        XSetForeground(dpy, gc, ember::color(dpy, t.sheen));
+        XDrawLine(dpy, panel, gc, nigor_appearance::r2, 0, g.width - nigor_appearance::r2 - 1, 0);
+    }
     if (icons.empty()) {
         static nigor_text::Font font = nigor_text::open(dpy, 13);
-        XSetForeground(dpy, gc, ember::color(dpy, t.textDim));
+        XSetForeground(dpy, gc, ember::color(dpy, glass.on ? glass.g.dim.c_str() : t.textDim));
         const int tw = nigor_text::width(dpy, font, kEmpty);
         nigor_text::draw(dpy, panel, gc, font, (g.width - tw) / 2, nigor_text::baseline(0, g.height, font), kEmpty);
     }
@@ -128,6 +132,7 @@ void show(const mixer_anchor::Anchor& anchor) {
         y = placed->y;
     }
     XMoveWindow(dpy, panel, x, y);
+    glass.open(dpy, DefaultScreen(dpy), x, y, g.width, g.height, nigor_appearance::r2);
     XMapRaised(dpy, panel);
     shown = true;
     entered = false;

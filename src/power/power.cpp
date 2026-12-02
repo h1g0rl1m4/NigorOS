@@ -16,6 +16,7 @@
 
 #include "appearance.h"
 #include "ember.h"
+#include "liquid.h"
 #include "mixer_anchor.h"
 #include "text.h"
 
@@ -255,13 +256,18 @@ int panel(const mixer_anchor::Anchor& anchor) {
     XFreePixmap(dpy, mask);
 
     const GC gc = XCreateGC(dpy, win, 0, nullptr);
+    nigor_liquid::Panel glass;   // o vidro do menu Iniciar (lido antes de mapear)
+    glass.open(dpy, DefaultScreen(dpy), x, y, w, h, r2);
+    const char* dim = glass.on ? glass.g.dim.c_str() : t.textDim;
     auto paint = [&] {
-        ember::rounded(dpy, win, gc, 0, 0, w, h, r2, ember::color(dpy, t.outline));
-        ember::rounded(dpy, win, gc, 1, 1, w - 2, h - 2, r2 - 1, ember::color(dpy, t.surface));
+        if (!glass.paint(dpy, win, gc)) {
+            ember::rounded(dpy, win, gc, 0, 0, w, h, r2, ember::color(dpy, t.outline));
+            ember::rounded(dpy, win, gc, 1, 1, w - 2, h - 2, r2 - 1, ember::color(dpy, t.surface));
+        }
         XSetForeground(dpy, gc, ember::color(dpy, t.text));
         nigor_text::draw(dpy, win, gc, bold, s4, nigor_text::baseline(0, headH, bold), "Baterias");
         if (devs.empty()) {
-            XSetForeground(dpy, gc, ember::color(dpy, t.textDim));
+            XSetForeground(dpy, gc, ember::color(dpy, dim));
             nigor_text::draw(dpy, win, gc, font, s4, nigor_text::baseline(headH, rowH, font),
                              "Nenhum dispositivo com bateria ligado.");
         }
@@ -273,7 +279,7 @@ int panel(const mixer_anchor::Anchor& anchor) {
             nigor_text::draw(dpy, win, gc, font, s4, top + font.ascent,
                              nigor_text::fit(dpy, font, d.name, w - 3 * s4 - tw - 40));
             nigor_text::draw(dpy, win, gc, font, w - s4 - tw, top + font.ascent, pt);
-            XSetForeground(dpy, gc, ember::color(dpy, t.textDim));
+            XSetForeground(dpy, gc, ember::color(dpy, dim));
             nigor_text::draw(dpy, win, gc, small, s4, top + font.height() + s1 + small.ascent, detail(d));
             // Barra de nível, à direita por baixo da percentagem.
             const int bw = 40, bx = w - s4 - bw, by = top + font.height() + s1 + small.height() / 2 - 2;

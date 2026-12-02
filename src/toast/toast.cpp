@@ -11,6 +11,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 
 #include <algorithm>
@@ -74,11 +75,15 @@ int main(int argc, char** argv) {
     XFreePixmap(dpy, mask);
 
     const GC gc = XCreateGC(dpy, win, 0, nullptr);
+    nigor_liquid::Panel glass;   // o vidro do menu Iniciar (lido antes de mapear)
+    glass.open(dpy, DefaultScreen(dpy), x, y, w, h, r2);
     auto paint = [&] {
-        ember::rounded(dpy, win, gc, 0, 0, w, h, r2, ember::color(dpy, t.outline));
-        ember::rounded(dpy, win, gc, 1, 1, w - 2, h - 2, r2 - 1, ember::color(dpy, t.raised));
-        XSetForeground(dpy, gc, ember::color(dpy, t.sheen));
-        XDrawLine(dpy, win, gc, r2, 1, w - r2 - 1, 1);
+        if (!glass.paint(dpy, win, gc)) {
+            ember::rounded(dpy, win, gc, 0, 0, w, h, r2, ember::color(dpy, t.outline));
+            ember::rounded(dpy, win, gc, 1, 1, w - 2, h - 2, r2 - 1, ember::color(dpy, t.raised));
+            XSetForeground(dpy, gc, ember::color(dpy, t.sheen));
+            XDrawLine(dpy, win, gc, r2, 1, w - r2 - 1, 1);
+        }
         // A fita à esquerda: o aviso é sobre algo que acabou de acontecer.
         XSetForeground(dpy, gc, ember::color(dpy, t.accent));
         XFillRectangle(dpy, win, gc, 1, r2, 3, static_cast<unsigned>(h - 2 * r2));

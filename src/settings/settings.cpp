@@ -12,6 +12,8 @@
 #include "ember.h"
 #include "text.h"
 #include "glass.h"
+#include "liquid.h"
+#include <poll.h>
 
 #include <cstdio>
 #include <cerrno>
@@ -491,13 +493,16 @@ bool saveAndApply(const std::string& sec, const std::string& key,
                   const std::string& oldValue);
 bool toastApplyError = false;
 
+nigor_liquid::WindowGlass gGlass;   // o vidro do menu Iniciar sobre o papel de parede
 void drawAll() {
     Pixmap buf = XCreatePixmap(dpy, win, W, H, DefaultDepth(dpy, scr));
-    XSetForeground(dpy, gc, cBg);
-    XFillRectangle(dpy, buf, gc, 0, 0, W, H);
-    // nav
-    XSetForeground(dpy, gc, cSurface);
-    XFillRectangle(dpy, buf, gc, 0, 0, NAVW, H);
+    if (!gGlass.paint(dpy, buf, gc, W, H)) {
+        XSetForeground(dpy, gc, cBg);
+        XFillRectangle(dpy, buf, gc, 0, 0, W, H);
+        // nav
+        XSetForeground(dpy, gc, cSurface);
+        XFillRectangle(dpy, buf, gc, 0, 0, NAVW, H);
+    }
     XSetForeground(dpy,gc,cBorder);
     XDrawLine(dpy,buf,gc,NAVW-1,0,NAVW-1,H);
     int ny = 40;
@@ -1010,9 +1015,19 @@ int main(int argc, char** argv) {
         return 0;
     }
     for (;;) {
+        if (gGlass.wait() >= 0 && !XPending(dpy)) {   // vidro por refazer: espera só até lá
+            pollfd pf{ConnectionNumber(dpy), POLLIN, 0};
+            poll(&pf, 1, gGlass.wait());
+            if (gGlass.due(dpy, win)) {
+                cMuted = hexColor(gGlass.dim(nigor_appearance::tokens(nigor_appearance::light()).textDim), cText);
+                drawAll();
+            }
+            if (!XPending(dpy)) continue;
+        }
         XEvent ev;
         XNextEvent(dpy, &ev);
         if(ev.type==ConfigureNotify && ev.xconfigure.window==win) {
+            gGlass.moved();
             W=std::max(1,ev.xconfigure.width);H=std::max(1,ev.xconfigure.height);scrollRows=0;drawAll();
         }
         if (ev.type == Expose) drawAll();

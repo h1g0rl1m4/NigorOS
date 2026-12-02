@@ -18,6 +18,7 @@
 
 #include "appearance.h"
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 #include "mixer_anchor.h"
 #undef Status
@@ -67,6 +68,7 @@ Display* dpy = nullptr;
 Window win = 0;
 GC gc = 0;
 int W = kWidth, H = 400;
+int winX = 0, winY = 0;
 nigor_text::Font fBody, fSmall, fTitle;
 unsigned long cBg, cSurface, cRaised, cOutline, cSheen, cText, cDim, cAccent, cAccentFill, cError, cWarn;
 Atom aOwner = 0;
@@ -139,6 +141,16 @@ Summary summarize(const std::optional<cs::AsyncPoller::Snapshot>& snap) {
 
 // Desenha (paint) ou só mede; devolve a altura usada. Uma só função para as duas
 // coisas, para a janela ter sempre o tamanho do que desenha.
+// O vidro do menu Iniciar sobre o papel de parede (o painel muda de altura com o estado).
+nigor_liquid::Panel glass;
+int glassW = 0, glassH = 0;
+void ensureGlass() {
+    if (W == glassW && H == glassH) return;
+    glassW = W; glassH = H;
+    glass.open(dpy, DefaultScreen(dpy), winX, winY, W, H, nigor_appearance::r2, true);
+    cDim = ember::color(dpy, glass.on ? glass.g.dim.c_str() : nigor_appearance::tokens(nigor_appearance::light()).textDim);
+}
+
 int render(Drawable d, const std::optional<cs::AsyncPoller::Snapshot>& snap, bool paint) {
     using namespace nigor_appearance;
     const int pad = s4, inner = W - 2 * pad;
@@ -157,7 +169,7 @@ int render(Drawable d, const std::optional<cs::AsyncPoller::Snapshot>& snap, boo
         XDrawLine(dpy, d, gc, x1, y1, x2, y2);
     };
 
-    fill(0, 0, W, 4096, r0, cBg);
+    if (!paint || !glass.paint(dpy, d, gc)) fill(0, 0, W, 4096, r0, cBg);
     // A fita no topo: corpo no acento, fio especular por cima.
     fill(0, 0, W, 3, r0, cAccentFill);
     line(0, 0, W - 1, 0, cAccent);
@@ -324,7 +336,6 @@ int render(Drawable d, const std::optional<cs::AsyncPoller::Snapshot>& snap, boo
     return y;
 }
 
-int winX = 0, winY = 0;
 bool growUp = true;   // painel acima da barra: cresce para cima, a base fica no sítio
 
 void reshape() {
@@ -347,6 +358,7 @@ void draw() {
         XMoveResizeWindow(dpy, win, winX, winY, static_cast<unsigned>(W), static_cast<unsigned>(H));
         reshape();
     }
+    ensureGlass();
     const Pixmap buf = XCreatePixmap(dpy, win, static_cast<unsigned>(W), static_cast<unsigned>(H),
                                      static_cast<unsigned>(DefaultDepth(dpy, DefaultScreen(dpy))));
     render(buf, snap, true);

@@ -13,6 +13,7 @@
 #include <X11/extensions/Xrender.h>
 #include <X11/extensions/shape.h>
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 
 #include <algorithm>
@@ -227,8 +228,15 @@ void drawIcon(Picture dst, const Item& it, int x, int y, int size, Drawable d, G
     XFreePixmap(dpy, pm);
 }
 
-// Painel de laca: contorno, superfície e o fio de luz no topo.
+// O vidro do menu Iniciar (lido antes de mapear a janela).
+nigor_liquid::Panel gGlass;
+void openGlass(int x, int y) {
+    gGlass.open(dpy, scr, x, y, lay.width, lay.height, nigor_appearance::r2);
+    if (gGlass.on) cMuted = ember::color(dpy, gGlass.g.dim.c_str());
+}
+// Painel de laca: contorno, superfície e o fio de luz no topo (ou o vidro líquido).
 void panel(Drawable d, GC gc) {
+    if (gGlass.paint(dpy, d, gc)) return;
     XSetForeground(dpy, gc, cOutline);
     XFillRectangle(dpy, d, gc, 0, 0, lay.width, lay.height);
     ember::rounded(dpy, d, gc, 1, 1, lay.width - 2, lay.height - 2, nigor_appearance::r2 - 1, cPanel);
@@ -457,6 +465,7 @@ int workspaces() {
     sa.override_redirect = True;
     sa.background_pixel = cPanel;
     sa.event_mask = KeyPressMask | ButtonPressMask | ExposureMask;
+    openGlass(mon.x + (mon.w - lay.width) / 2, mon.y + (mon.h - lay.height) / 2);
     Window win = XCreateWindow(dpy, root, mon.x + (mon.w - lay.width) / 2, mon.y + (mon.h - lay.height) / 2,
                                lay.width, lay.height, 0, CopyFromParent, InputOutput, CopyFromParent,
                                CWOverrideRedirect | CWBackPixel | CWEventMask, &sa);
@@ -491,11 +500,7 @@ int workspaces() {
     };
     auto paint = [&](Drawable d) {
         GC gc = XCreateGC(dpy, d, 0, nullptr);
-        XSetForeground(dpy, gc, cOutline);
-        XFillRectangle(dpy, d, gc, 0, 0, lay.width, lay.height);
-        ember::rounded(dpy, d, gc, 1, 1, lay.width - 2, lay.height - 2, nigor_appearance::r2 - 1, cPanel);
-        XSetForeground(dpy, gc, cSheen);
-        XDrawLine(dpy, d, gc, nigor_appearance::r2, 1, lay.width - nigor_appearance::r2 - 1, 1);
+        panel(d, gc);
         for (int i = 0; i < cards; ++i) {
             const Card& c = lay.cards[(size_t)i];
             const bool on = i == sel;
@@ -644,6 +649,7 @@ int main(int argc, char** argv) {
     sa.override_redirect = True;
     sa.background_pixel = cPanel;
     sa.event_mask = KeyPressMask | KeyReleaseMask | ButtonPressMask | ExposureMask;
+    openGlass(sideways ? mon.x + (mon.w - lay.width) / 2 : mon.x + 12, mon.y + (mon.h - lay.height) / 2);
     Window win = XCreateWindow(dpy, root, sideways ? mon.x + (mon.w - lay.width) / 2 : mon.x + 12,
                                mon.y + (mon.h - lay.height) / 2, lay.width, lay.height, 0,
                                CopyFromParent, InputOutput, CopyFromParent,

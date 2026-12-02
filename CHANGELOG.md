@@ -47,6 +47,13 @@ Formato: versões por data; cada entrada diz o que foi **testado** e como.
   a janela ativa e desliza para a nova com uma mola (estica ao andar, passa um pouco e
   assenta em < 1,5 s); um feixe de luz suave segue o ponteiro. Valores da demonstração:
   refração 18, opacidade 0,66, luz no rebordo 1, feixe 1,0.
+- Liquid Glass do menu Iniciar em toda a interface (`nigor_liquid::Panel`/`WindowGlass`):
+  painéis e popups (bateria, bandeja, volume/brilho, avisos, Super+V, notificações, painel
+  do relógio, CyberSafe, rede, Alt+Tab, áreas de trabalho, Super+P, organizar ecrãs, teclado
+  no ecrã, widgets, menu do ambiente de trabalho) e as aplicações (Definições, Ficheiros,
+  Centro de Aplicações, Centro de Segurança). Popups leem o ecrã antes de abrir; janelas
+  que se movem leem o papel de parede e refazem o vidro 150 ms depois de pararem. Fora:
+  molduras do WM, ecrã de login e o misturador de som (binário não reconstruído aqui).
 
 ### Corrigido
 - Xorg a ~97 % de CPU em repouso: o picom passa a usar o backend `glx`

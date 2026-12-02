@@ -16,6 +16,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 
 #include <algorithm>
@@ -254,12 +255,15 @@ int run(std::string query) {
     std::vector<Hit> hits;
     auto rows = [&] { return std::max(1, (H - listY - pad) / rowH); };
 
+    nigor_liquid::WindowGlass glass;   // o vidro do menu Iniciar sobre o papel de parede
     auto paint = [&] {
         std::lock_guard<std::mutex> l(mu);
         hits.clear();
         const Pixmap buf = XCreatePixmap(d, win, (unsigned)W, (unsigned)H, (unsigned)DefaultDepth(d, DefaultScreen(d)));
-        XSetForeground(d, gc, col(t.surface));
-        XFillRectangle(d, buf, gc, 0, 0, (unsigned)W, (unsigned)H);
+        if (!glass.paint(d, buf, gc, W, H)) {
+            XSetForeground(d, gc, col(t.surface));
+            XFillRectangle(d, buf, gc, 0, 0, (unsigned)W, (unsigned)H);
+        }
         XSetForeground(d, gc, col(t.text));
         nigor_text::draw(d, buf, gc, title, pad, pad + title.ascent, "Centro de Aplicações");
         // Atualizar tudo (abre o terminal com o atualizador existente, que mostra o progresso).
@@ -313,7 +317,7 @@ int run(std::string query) {
             ember::rounded(d, buf, gc, bgx, bgy, bgw, small.height() + 2, r1, col(t.sunken));
             XSetForeground(d, gc, col(p.flatpak ? t.accent : t.textDim));
             nigor_text::draw(d, buf, gc, small, bgx + s2, bgy + 1 + small.ascent, badge);
-            XSetForeground(d, gc, col(t.textDim));
+            XSetForeground(d, gc, col(glass.dim(t.textDim)));
             std::string sum = p.summary + (p.version.empty() ? "" : "  ·  " + p.version);
             nigor_text::draw(d, buf, gc, small, tx, y + s2 + bold.height() + s1 + small.ascent, nigor_text::fit(d, small, sum, bx - s4 - tx));
             hits.push_back({pad - s2, y, bx - pad, rowH, 0, i});
@@ -347,7 +351,8 @@ int run(std::string query) {
     for (;;) {
         if (!XPending(d)) {
             pollfd pf{xfd, POLLIN, 0};
-            poll(&pf, 1, 150);
+            poll(&pf, 1, glass.wait() >= 0 ? std::min(150, glass.wait()) : 150);
+            if (glass.due(d, win)) dirty = true;
             if (dirty.exchange(false)) paint();
             if (!XPending(d)) continue;
         }
@@ -356,6 +361,7 @@ int run(std::string query) {
         if (nigor_appearance::changed(d, ev)) { paint(); continue; }
         if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == del) break;
         if (ev.type == ConfigureNotify) {
+            glass.moved();
             if (ev.xconfigure.width != W || ev.xconfigure.height != H) { W = ev.xconfigure.width; H = ev.xconfigure.height; paint(); }
             continue;
         }

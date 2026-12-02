@@ -22,6 +22,7 @@
 #include <X11/Xutil.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -483,5 +484,73 @@ inline void put(Display* d, Drawable dst, GC gc, const Glass& g, Visual* v, int 
     xi->data = nullptr;
     XDestroyImage(xi);
 }
+
+// ---- Painéis: o vidro do menu Iniciar em qualquer janela do NigorOS ----
+// Liga com [appearance] material=liquid, fora do perfil «desempenho» e do alto contraste.
+inline bool wanted() {
+    nigor_appearance::tokens(nigor_appearance::light());   // light() também decide o alto contraste
+    if (nigor_appearance::highContrast()) return false;
+    return nigor_glass::material(nigor_appearance::setting("appearance", "material")) == nigor_glass::Material::Liquid &&
+           nigor_glass::profile(nigor_appearance::setting("appearance", "graphics")) != nigor_glass::Profile::Performance;
+}
+// Uso: open() com a geometria no ecrã ANTES de mapear a janela (lê o que lá está), e no
+// desenho paint() em vez de pintar o fundo sólido. Janelas que o utilizador arrasta
+// (aplicações) usam wallpaperOnly: o papel de parede não muda com o que está por cima.
+struct Panel {
+    Glass g;
+    bool on = false;
+    int w = 0, h = 0;   // tamanho do último open() (com ou sem vidro): quem o chama compara este
+    void open(Display* d, int scr, int x, int y, int w, int h, double radius = 12, bool wallpaperOnly = false) {
+        on = false;
+        this->w = w; this->h = h;
+        if (w <= 0 || h <= 0 || !wanted()) return;
+        Params p = preset(Material::Regular);   // o mesmo material do menu Iniciar
+        p.radius = radius;
+        Image back = wallpaperOnly ? wallpaper(d, scr, x, y, w, h) : screen(d, scr, x, y, w, h);
+        if (back.px.empty()) return;
+        build(g, std::move(back), p, nigor_appearance::tokens(nigor_appearance::light()), false);
+        on = g.ready();
+    }
+    // Pinta o vidro em dst (o buffer da janela). false: sem vidro, o chamador pinta o fundo sólido.
+    bool paint(Display* d, Drawable dst, GC gc, double px = -1e9, double py = -1e9, int x = 0, int y = 0) {
+        if (!on) return false;
+        restore(g);
+        light(g, 1.0, px, py);
+        const int scr = DefaultScreen(d);
+        put(d, dst, gc, g, DefaultVisual(d, scr), DefaultDepth(d, scr), x, y);
+        return true;
+    }
+};
+
+// Janelas de aplicação (movidas e redimensionadas pelo utilizador): o vidro lê o papel de parede
+// e refaz-se 150 ms depois de a janela parar. Uso: moved() em cada ConfigureNotify; wait() como
+// limite de espera do ciclo de eventos (-1 = nada pendente); due() true quando é hora de refazer
+// (então redesenhar); paint() como em Panel. Enquanto se arrasta, o vidro viaja com a janela.
+struct WindowGlass {
+    Panel panel;
+    bool pending = false;
+    std::chrono::steady_clock::time_point at{};
+    void moved() { pending = true; at = std::chrono::steady_clock::now() + std::chrono::milliseconds(150); }
+    int wait() const {
+        if (!pending) return -1;
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(at - std::chrono::steady_clock::now()).count();
+        return (int)std::max<long long>(0, left);
+    }
+    bool due(Display* d, Window win, double radius = 0) {
+        if (!pending || std::chrono::steady_clock::now() < at) return false;
+        pending = false;
+        XWindowAttributes wa{};
+        if (!XGetWindowAttributes(d, win, &wa)) return false;
+        int rx = 0, ry = 0;
+        Window child = None;
+        XTranslateCoordinates(d, win, wa.root, 0, 0, &rx, &ry, &child);
+        panel.open(d, DefaultScreen(d), rx, ry, wa.width, wa.height, radius, true);
+        return true;
+    }
+    bool paint(Display* d, Drawable dst, GC gc, int w, int h) {
+        return panel.on && panel.g.w == w && panel.g.h == h && panel.paint(d, dst, gc);
+    }
+    const char* dim(const char* fallback) const { return panel.on ? panel.g.dim.c_str() : fallback; }
+};
 
 }  // namespace nigor_liquid

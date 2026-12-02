@@ -24,6 +24,7 @@
 
 #include "appearance.h"
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 #include "icon_image.h"
 #undef Status
@@ -261,7 +262,8 @@ class SecurityCenter {
             FD_ZERO(&fds);
             FD_SET(xfd, &fds);
             if (wake_[0] >= 0) FD_SET(wake_[0], &fds);
-            timeval tv{1, 0};
+            const int gw = glass_.wait();
+            timeval tv{gw >= 0 ? 0 : 1, gw >= 0 ? gw * 1000 : 0};
             const int n = select(std::max(xfd, wake_[0]) + 1, &fds, nullptr, nullptr, &tv);
             if (wake_[0] >= 0 && n > 0 && FD_ISSET(wake_[0], &fds)) {
                 char b[64];
@@ -269,6 +271,7 @@ class SecurityCenter {
                 onWake();
             }
             if (n == 0 && busyAny()) dirty_ = true;   // relógio de «A descarregar… 12 s»
+            if (glass_.due(dpy_, win_)) dirty_ = true;
             if (poller_->busy() != polling_) { polling_ = !polling_; dirty_ = true; }
         }
         return 0;
@@ -374,9 +377,13 @@ class SecurityCenter {
                                   logo_.w, logo_.h, 32, 0);
         if (!im) return;
         im->data = static_cast<char*>(std::malloc(static_cast<size_t>(im->bytes_per_line) * logo_.h));
-        const int br = (under >> 16) & 255, bg = (under >> 8) & 255, bb = under & 255;
+        const bool overGlass = glassy_ && glass_.panel.g.ready();
         for (int j = 0; j < logo_.h; ++j)
             for (int i = 0; i < logo_.w; ++i) {
+                // Sobre o vidro, o fundo de cada píxel é o próprio vidro (não uma cor lisa).
+                const unsigned long u = overGlass && x + i < glass_.panel.g.w && y + j < glass_.panel.g.h
+                                            ? glass_.panel.g.pixel(x + i, y + j) : under;
+                const int br = (u >> 16) & 255, bg = (u >> 8) & 255, bb = u & 255;
                 const uint32_t v = logo_.px[j * logo_.w + i];
                 const int a = v >> 24;
                 const auto mix = [a](int fg, int b) { return (fg * a + b * (255 - a)) / 255; };
@@ -434,15 +441,20 @@ class SecurityCenter {
         return w + 2 * nigor_appearance::s5;
     }
 
+    nigor_liquid::WindowGlass glass_;   // o vidro do menu Iniciar sobre o papel de parede
+    bool glassy_ = false;
     void redraw() {
         using namespace nigor_appearance;
         buttons_.clear();
         const Pixmap buf = XCreatePixmap(dpy_, win_, w_, h_, DefaultDepth(dpy_, DefaultScreen(dpy_)));
         d_ = buf;
-        rect(0, 0, w_, h_, c_.bg);
-        // Navegação como nas Definições: superfície à esquerda, fita no separador ativo.
         const int nav = navWidth();
-        rect(0, 0, nav, h_, c_.surface);
+        glassy_ = glass_.paint(dpy_, buf, gc_, w_, h_);
+        if (!glassy_) {
+            rect(0, 0, w_, h_, c_.bg);
+            // Navegação como nas Definições: superfície à esquerda, fita no separador ativo.
+            rect(0, 0, nav, h_, c_.surface);
+        }
         rect(0, 0, w_, 3, c_.accentFill);
         int y = s5;
         if (logo_.ok()) { drawLogo(s5, y, c_.surface); y += logo_.h + s2; }
@@ -473,7 +485,18 @@ class SecurityCenter {
         }
         dy_ = 0;
         // O conteúdo que subiu não pisa a margem de cima; o fim fica alcançável.
-        rect(nav, 0, w_ - nav, s3, c_.bg);
+        if (glassy_) {   // a margem de cima volta a ser vidro (o conteúdo que subiu não a pisa)
+            nigor_liquid::Glass& g = glass_.panel.g;
+            const int scr = DefaultScreen(dpy_);
+            XImage* xi = XCreateImage(dpy_, DefaultVisual(dpy_, scr), (unsigned)DefaultDepth(dpy_, scr), ZPixmap, 0,
+                                      reinterpret_cast<char*>(g.out.data()), (unsigned)g.w, (unsigned)g.h, 32, 0);
+            if (xi) {
+                xi->byte_order = LSBFirst;
+                XPutImage(dpy_, buf, gc_, xi, nav, 0, nav, 0, (unsigned)(w_ - nav), (unsigned)s3);
+                xi->data = nullptr;
+                XDestroyImage(xi);
+            }
+        } else rect(nav, 0, w_ - nav, s3, c_.bg);
         rect(0, 0, w_, 3, c_.accentFill);
         maxScroll_ = std::max(0, bottom_ + s5 - h_);
         if (scroll_ > maxScroll_) { scroll_ = maxScroll_; dirty_ = true; }
@@ -980,6 +1003,7 @@ class SecurityCenter {
         else if (e.type == SelectionClear) quit_ = true;
         else if (e.type == Expose && e.xexpose.count == 0) dirty_ = true;
         else if (e.type == ConfigureNotify) {
+            glass_.moved();
             if (e.xconfigure.width != w_ || e.xconfigure.height != h_) { w_ = e.xconfigure.width; h_ = e.xconfigure.height; dirty_ = true; }
         } else if (e.type == PropertyNotify && nigor_appearance::changed(dpy_, e)) { loadTheme(); dirty_ = true; }
         else if (e.type == ButtonPress && (e.xbutton.button == Button4 || e.xbutton.button == Button5)) {

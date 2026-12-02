@@ -16,6 +16,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 
 #include <algorithm>
@@ -116,6 +117,7 @@ int main(int argc, char** argv) {
         XDestroyWindow(dpy, popup); popup = None; XFlush(dpy);
     };
     const int rowH = small.height() + font.height() + 2 * s2;
+    nigor_liquid::Panel glass;   // o vidro do menu Iniciar (lido em showPopup antes de mapear)
     auto paint = [&] {
         if (!popup) return;
         hits.clear();
@@ -125,8 +127,11 @@ int main(int argc, char** argv) {
             XSetForeground(dpy, gc, ember::color(dpy, c));
             nigor_text::draw(dpy, buf, gc, f, x, top + f.ascent, nigor_text::fit(dpy, f, v, maxW));
         };
-        fill(0, 0, pw, ph, t->outline, r2);
-        fill(1, 1, pw - 2, ph - 2, t->surface, r2 - 1);
+        if (!glass.paint(dpy, buf, gc)) {
+            fill(0, 0, pw, ph, t->outline, r2);
+            fill(1, 1, pw - 2, ph - 2, t->surface, r2 - 1);
+        }
+        const char* dim = glass.on ? glass.g.dim.c_str() : t->textDim;
         int y = s3;
         txt(s4, y, bold, t->text, "Área de transferência", pw);
         if (!hist.empty()) {
@@ -136,12 +141,12 @@ int main(int argc, char** argv) {
             hits.push_back({y - s1, bold.height() + s2, -1});
         }
         y += bold.height() + s3;
-        if (hist.empty()) txt(s4, y, font, t->textDim, "Ainda não copiou texto nesta sessão.", pw - 2 * s4);
+        if (hist.empty()) txt(s4, y, font, dim, "Ainda não copiou texto nesta sessão.", pw - 2 * s4);
         for (int i = 0; i < (int)hist.size() && y + rowH <= ph - s3; ++i) {
-            fill(s3, y, pw - 2 * s3, rowH, i == sel ? t->raised : t->surface, r1);
+            if (i == sel || !glass.on) fill(s3, y, pw - 2 * s3, rowH, i == sel ? t->raised : t->surface, r1);
             if (i == sel) fill(s3, y + s1, 3, rowH - 2 * s1, t->accent);
             const std::string kind = hist[i].find('\n') != std::string::npos ? "texto · várias linhas" : "texto";
-            txt(s4 + 4, y + s2, small, t->textDim, i == 0 && hist[0] == serving ? kind + " · atual" : kind, pw - 2 * s4);
+            txt(s4 + 4, y + s2, small, dim, i == 0 && hist[0] == serving ? kind + " · atual" : kind, pw - 2 * s4);
             txt(s4 + 4, y + s2 + small.height(), font, t->text, preview(hist[i]), pw - 2 * s4 - 8);
             hits.push_back({y, rowH, i});
             y += rowH + s1;
@@ -168,6 +173,7 @@ int main(int argc, char** argv) {
         XSetWindowAttributes a{};
         a.override_redirect = True;
         a.event_mask = ExposureMask | ButtonPressMask | KeyPressMask;
+        glass.open(dpy, DefaultScreen(dpy), x, y, pw, ph, r2);
         popup = XCreateWindow(dpy, root, x, y, pw, ph, 0, CopyFromParent, InputOutput, CopyFromParent, CWOverrideRedirect | CWEventMask, &a);
         XClassHint hint{const_cast<char*>("nigor-clip"), const_cast<char*>("NigorClip")};
         XSetClassHint(dpy, popup, &hint);

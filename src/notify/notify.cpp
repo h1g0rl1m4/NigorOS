@@ -20,6 +20,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 
 #include <algorithm>
@@ -102,6 +103,10 @@ struct Note {
     Clock::time_point shown{}, until{};
     Window win = None;
     int w = 0, h = 0, y = 0;
+    // Vidro do menu Iniciar sobre o papel de parede (as notificações sobem e descem na pilha:
+    // ler o ecrã apanharia as outras). Refeito quando muda de sítio ou de tamanho.
+    nigor_liquid::Panel glass;
+    int glassX = -1, glassY = -1;
 };
 
 constexpr int kDefaultTimeoutMs = 6000;
@@ -287,6 +292,10 @@ struct Server {
             n.y = bottom - n.h;
             bottom = n.y - s2;
             const int x = a.x + a.w - n.w - s3;
+            if (n.glassX != x || n.glassY != n.y || n.glass.w != n.w || n.glass.h != n.h) {
+                n.glass.open(dpy, DefaultScreen(dpy), x, n.y, n.w, n.h, r2, true);
+                n.glassX = x; n.glassY = n.y;
+            }
             if (!n.win) create(n, x);
             else { XMoveResizeWindow(dpy, n.win, x, n.y, n.w, n.h); XMapRaised(dpy, n.win); }
             paint(n);
@@ -321,16 +330,19 @@ struct Server {
         using namespace nigor_appearance;
         if (!n.win) return;
         const Pixmap buf = XCreatePixmap(dpy, n.win, n.w, n.h, DefaultDepth(dpy, DefaultScreen(dpy)));
-        ember::rounded(dpy, buf, gc, 0, 0, n.w, n.h, r2, ember::color(dpy, t->outline));
-        ember::rounded(dpy, buf, gc, 1, 1, n.w - 2, n.h - 2, r2 - 1, ember::color(dpy, t->raised));
-        XSetForeground(dpy, gc, ember::color(dpy, t->sheen));
-        XDrawLine(dpy, buf, gc, r2, 1, n.w - r2 - 1, 1);
+        if (!const_cast<Note&>(n).glass.paint(dpy, buf, gc)) {
+            ember::rounded(dpy, buf, gc, 0, 0, n.w, n.h, r2, ember::color(dpy, t->outline));
+            ember::rounded(dpy, buf, gc, 1, 1, n.w - 2, n.h - 2, r2 - 1, ember::color(dpy, t->raised));
+            XSetForeground(dpy, gc, ember::color(dpy, t->sheen));
+            XDrawLine(dpy, buf, gc, r2, 1, n.w - r2 - 1, 1);
+        }
+        const char* dim = n.glass.on ? n.glass.g.dim.c_str() : t->textDim;
         // A fita: carmesim normal, vermelho de erro nos críticos.
         XSetForeground(dpy, gc, ember::color(dpy, n.urgency >= 2 ? t->error : t->accent));
         XFillRectangle(dpy, buf, gc, 1, r2, 3, n.h - 2 * r2);
         const int x = s4 + 4, text = n.w - 2 * s4 - 4;
         int y = s3;
-        XSetForeground(dpy, gc, ember::color(dpy, t->textDim));
+        XSetForeground(dpy, gc, ember::color(dpy, dim));
         nigor_text::draw(dpy, buf, gc, small, x, y + small.ascent, nigor_text::fit(dpy, small, n.app.empty() ? "Aviso" : n.app, text - 24));
         // ✕
         XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
@@ -344,7 +356,7 @@ struct Server {
         const auto body = wrap(plain(n.body), text, 4,
             [&](const std::string& s) { return nigor_text::width(dpy, font, s); },
             [&](const std::string& s) { return nigor_text::fit(dpy, font, s, text); });
-        XSetForeground(dpy, gc, ember::color(dpy, t->textDim));
+        XSetForeground(dpy, gc, ember::color(dpy, dim));
         for (const auto& line : body) { nigor_text::draw(dpy, buf, gc, font, x, y + font.ascent, line); y += font.height(); }
         bool first = true;   // a primeira ação é a principal (ex.: «Confirmar»)
         for (const auto& b : buttons(n)) {
@@ -414,6 +426,8 @@ struct Server {
         XStoreName(dpy, panel, "NigorOS - painel");
         XClassHint hint{const_cast<char*>("nigor-notify"), const_cast<char*>("NigorPanel")};
         XSetClassHint(dpy, panel, &hint);
+        panelGlass.open(dpy, DefaultScreen(dpy), a.x + a.w - pw - nigor_appearance::s3, a.y + nigor_appearance::s3, pw, ph,
+                        nigor_appearance::r2);
         XMapRaised(dpy, panel);
         // Clicar fora fecha (como no Windows): o painel fica com o rato e o teclado.
         XGrabPointer(dpy, panel, False, ButtonPressMask, GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
@@ -428,6 +442,7 @@ struct Server {
         panel = None;
         XFlush(dpy);
     }
+    nigor_liquid::Panel panelGlass;   // o vidro do menu Iniciar no painel do relógio
     void paintPanel() {
         using namespace nigor_appearance;
         if (!panel) return;
@@ -438,8 +453,11 @@ struct Server {
             XSetForeground(dpy, gc, ember::color(dpy, c));
             nigor_text::draw(dpy, buf, gc, f, x, top + f.ascent, nigor_text::fit(dpy, f, v, maxW));
         };
-        fill(0, 0, pw, ph, t->outline);
-        fill(1, 1, pw - 2, ph - 2, t->surface);
+        if (!panelGlass.paint(dpy, buf, gc)) {
+            fill(0, 0, pw, ph, t->outline);
+            fill(1, 1, pw - 2, ph - 2, t->surface);
+        }
+        const char* dim = panelGlass.on ? panelGlass.g.dim.c_str() : t->textDim;
         const int x0 = s4, cw = pw - 2 * s4;
         int y = s4;
         // Controlos rápidos
@@ -448,7 +466,7 @@ struct Server {
             const int x = x0 + i * (tw + s2);
             fill(x, y, tw, th, on ? t->accentFill : t->raised, r1);
             txt(x + s2, y + s3, font, t->text, name, tw - 2 * s2);
-            txt(x + s2, y + s3 + bold.height(), small, on ? t->text : t->textDim, state, tw - 2 * s2);
+            txt(x + s2, y + s3 + bold.height(), small, on ? t->text : dim, state, tw - 2 * s2);
             hits.push_back({x, y, tw, th, id});
         };
         tile(0, "Wi-Fi", wifi < 0 ? "indisponível" : wifi ? "ligado" : "desligado", wifi == 1, "wifi");
@@ -458,7 +476,7 @@ struct Server {
         auto slider = [&](const std::string& name, int value, const std::string& id) {
             txt(x0, y, font, t->text, name);
             const std::string v = value < 0 ? "—" : std::to_string(value) + "%";
-            txt(x0 + cw - nigor_text::width(dpy, font, v), y, font, t->textDim, v);
+            txt(x0 + cw - nigor_text::width(dpy, font, v), y, font, dim, v);
             y += font.height() + s2;
             fill(x0, y, cw, 6, t->sunken, 3);
             if (value > 0) fill(x0, y, std::max(6, cw * std::min(value, 100) / 100), 6, t->accent, 3);
@@ -483,17 +501,17 @@ struct Server {
         }
         y += bold.height() + s2;
         const time_t now = time(nullptr);
-        if (hist.empty()) txt(x0, y, font, t->textDim, dnd ? "Sem notificações · avisos silenciados" : "Sem notificações");
+        if (hist.empty()) txt(x0, y, font, dim, dnd ? "Sem notificações · avisos silenciados" : "Sem notificações");
         for (const auto& h : hist) {
             const int cardH = s2 + small.height() + bold.height() + font.height() + s2;
             if (y + cardH > calTop - s3) break;
             fill(x0, y, cw, cardH, t->raised, r1);
             if (h.urgency >= 2) fill(x0, y + s1, 3, cardH - 2 * s1, t->error);
             const std::string when = whenText(h.when, now);
-            txt(x0 + s3, y + s2, small, t->textDim, h.app.empty() ? "Aviso" : h.app, cw - 2 * s3 - 60);
-            txt(x0 + cw - s3 - nigor_text::width(dpy, small, when), y + s2, small, t->textDim, when);
+            txt(x0 + s3, y + s2, small, dim, h.app.empty() ? "Aviso" : h.app, cw - 2 * s3 - 60);
+            txt(x0 + cw - s3 - nigor_text::width(dpy, small, when), y + s2, small, dim, when);
             txt(x0 + s3, y + s2 + small.height(), bold, t->text, plain(h.summary), cw - 2 * s3);
-            txt(x0 + s3, y + s2 + small.height() + bold.height(), font, t->textDim, plain(h.body), cw - 2 * s3);
+            txt(x0 + s3, y + s2 + small.height() + bold.height(), font, dim, plain(h.body), cw - 2 * s3);
             y += cardH + s2;
         }
         // Calendário
@@ -502,14 +520,14 @@ struct Server {
         const std::string title = std::string(kMonths[calMonth]) + " de " + std::to_string(calYear);
         txt(x0, y, bold, t->text, title);
         const int bw = 28;
-        txt(x0 + cw - 2 * bw + 8, y, bold, t->textDim, "‹");
-        txt(x0 + cw - bw + 8, y, bold, t->textDim, "›");
+        txt(x0 + cw - 2 * bw + 8, y, bold, dim, "‹");
+        txt(x0 + cw - bw + 8, y, bold, dim, "›");
         hits.push_back({x0 + cw - 2 * bw, y - s1, bw, bold.height() + s2, "prev"});
         hits.push_back({x0 + cw - bw, y - s1, bw, bold.height() + s2, "next"});
         y += bold.height() + s3;
         static const char* wd[] = {"S", "T", "Q", "Q", "S", "S", "D"};
         for (int i = 0; i < 7; ++i)
-            txt(x0 + i * cell + (cell - nigor_text::width(dpy, small, wd[i])) / 2, y, small, t->textDim, wd[i]);
+            txt(x0 + i * cell + (cell - nigor_text::width(dpy, small, wd[i])) / 2, y, small, dim, wd[i]);
         y += small.height() + s2;
         std::tm lt{};
         localtime_r(&now, &lt);
@@ -520,7 +538,7 @@ struct Server {
             if (today) fill(cx + (cell - rowH) / 2, cy - s1 / 2, rowH, rowH, t->accentFill, rowH / 2);
             const std::string n = std::to_string(d);
             txt(cx + (cell - nigor_text::width(dpy, font, n)) / 2, cy + (rowH - font.height()) / 2, font,
-                today ? t->text : (slot % 7 >= 5 ? t->textDim : t->text), n);
+                today ? t->text : (slot % 7 >= 5 ? dim : t->text), n);
         }
         XCopyArea(dpy, buf, panel, gc, 0, 0, pw, ph, 0, 0);
         XFreePixmap(dpy, buf);

@@ -2449,6 +2449,14 @@ int runSelfTest() {
             check(lum(sg.pixel(180, 22)) > lum(sg.base[(size_t)22 * 200 + 180]) && sg.pixel(5, 22) == sg.base[(size_t)22 * 200 + 5],
                   "spotlight: o feixe acende junto ao ponteiro e não chega longe");
         }
+        {   // Janelas de aplicação: o vidro só se refaz 150 ms depois de a janela parar
+            L::WindowGlass wg;
+            const bool idle = wg.wait() == -1;
+            wg.moved();
+            const int first = wg.wait();
+            check(idle && first > 100 && first <= 150 && !wg.due(nullptr, None),
+                  "vidro das janelas: nada pendente parado; depois de mover espera ~150 ms antes de refazer");
+        }
         check(L::rimLight(0.5, 0, -1, true, true) > 0.4 && L::rimLight(3.5, 0, -1, true, true) == 0,
               "dock: fio branco de 2 px em cima, nada a 3,5 px da aresta");
         {   // Dock à largura da barra: desloca, e em ondas largas (linhas vizinhas quase iguais)

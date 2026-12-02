@@ -12,6 +12,7 @@
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 
 #include <algorithm>
@@ -691,7 +692,9 @@ void desktopMenu(int gx, int gy) {
                            "Eliminar", "Organizar ícones"};
     int mw = 160, ih = 24, mh = 6 * ih + 4;
     const unsigned long menuText=cMenuText;
-    Window m = XCreateSimpleWindow(dpy, root, gx, gy, mw, mh, 1, cOutline, cMenuBg);
+    nigor_liquid::Panel glass;   // o vidro do menu Iniciar (lido antes de mapear; sem moldura)
+    glass.open(dpy, DefaultScreen(dpy), gx, gy, mw, mh, nigor_appearance::r1);
+    Window m = XCreateSimpleWindow(dpy, root, gx, gy, mw, mh, glass.on ? 0 : 1, cOutline, cMenuBg);
     XSelectInput(dpy, m, ButtonPressMask | KeyPressMask | ExposureMask);
     XMapRaised(dpy, m);
     XGrabPointer(dpy, m, False, 0, GrabModeAsync, GrabModeAsync, None, None,
@@ -702,7 +705,7 @@ void desktopMenu(int gx, int gy) {
         XEvent ev;
         XNextEvent(dpy, &ev);
         if (ev.type == Expose) {
-            XClearWindow(dpy, m);
+            if (!glass.paint(dpy, m, gc)) XClearWindow(dpy, m);
             for (int i = 0; i < 6; i++)
                 drawStrWin(dpy, gc, m, 8, 6 + i * ih + 16, items[i], menuText);
             XFlush(dpy);

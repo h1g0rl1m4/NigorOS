@@ -14,6 +14,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 
 #include <algorithm>
@@ -120,11 +121,14 @@ int main(int argc, char** argv) {
         if (desktop) { XWindowChanges c{}; c.sibling = desktop; c.stack_mode = Above; XConfigureWindow(dpy, win, CWSibling | CWStackMode, &c); }
         else XLowerWindow(dpy, win);
     };
+    nigor_liquid::Panel glass;   // o vidro do menu Iniciar
     auto place = [&] {
         auto m = nigor_display::primary(dpy);
         // A barra em cima empurra o cartão para baixo dela.
         const bool barTop = setting("taskbar", "position") == "top";
         XMoveWindow(dpy, win, m.x + m.w - W - s5, m.y + s5 + (barTop ? 48 : 0));
+        // Fica sobre o ambiente de trabalho: o vidro lê o papel de parede.
+        glass.open(dpy, DefaultScreen(dpy), m.x + m.w - W - s5, m.y + s5 + (barTop ? 48 : 0), W, H, r2, true);
     };
     std::ifstream stat0("/proc/stat");
     std::string line;
@@ -140,9 +144,11 @@ int main(int argc, char** argv) {
             XSetForeground(dpy, gc, ember::color(dpy, c));
             nigor_text::draw(dpy, buf, gc, f, x, top + f.ascent, v);
         };
-        fill(0, 0, W, H, t->bg);
-        fill(0, 0, W, H, t->outline, r2);
-        fill(1, 1, W - 2, H - 2, t->surface, r2 - 1);
+        if (!glass.paint(dpy, buf, gc)) {
+            fill(0, 0, W, H, t->bg);
+            fill(0, 0, W, H, t->outline, r2);
+            fill(1, 1, W - 2, H - 2, t->surface, r2 - 1);
+        }
         fill(r2, 1, W - 2 * r2, 1, t->sheen);
         const time_t now = time(nullptr);
         std::tm lt{};
@@ -156,11 +162,11 @@ int main(int argc, char** argv) {
         int y = s3;
         txt(s4, y, big, t->text, hm);
         y += big.height();
-        txt(s4, y, font, t->textDim, date);
+        txt(s4, y, font, glass.on ? glass.g.dim.c_str() : t->textDim, date);
         y += font.height() + s4;
         auto bar = [&](const std::string& name, int pct, const std::string& detail) {
             txt(s4, y, small, t->text, name);
-            txt(W - s4 - nigor_text::width(dpy, small, detail), y, small, t->textDim, detail);
+            txt(W - s4 - nigor_text::width(dpy, small, detail), y, small, glass.on ? glass.g.dim.c_str() : t->textDim, detail);
             y += small.height() + s1;
             fill(s4, y, W - 2 * s4, 6, t->sunken, 3);
             if (pct > 0) fill(s4, y, std::max(6, (W - 2 * s4) * std::min(pct, 100) / 100), 6, pct >= 90 ? t->warn : t->accent, 3);

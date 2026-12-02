@@ -15,6 +15,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 
 #include <algorithm>
@@ -92,6 +93,8 @@ int main(int argc, char** argv) {
     XSetWindowAttributes a{};
     a.override_redirect = True;
     a.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask;
+    nigor_liquid::Panel glass;   // o vidro do menu Iniciar (lido antes de mapear)
+    glass.open(dpy, DefaultScreen(dpy), mon.x + (mon.w - W) / 2, mon.y + mon.h - H - 64, W, H, r2);
     const Window win = XCreateWindow(dpy, root, mon.x + (mon.w - W) / 2, mon.y + mon.h - H - 64, W, H, 0, CopyFromParent,
                                      InputOutput, CopyFromParent, CWOverrideRedirect | CWEventMask, &a);
     XStoreName(dpy, win, "Teclado no ecrã");
@@ -109,8 +112,10 @@ int main(int argc, char** argv) {
     auto paint = [&] {
         boxes.clear();
         const Pixmap buf = XCreatePixmap(dpy, win, W, H, DefaultDepth(dpy, DefaultScreen(dpy)));
-        ember::rounded(dpy, buf, gc, 0, 0, W, H, r2, ember::color(dpy, t->outline));
-        ember::rounded(dpy, buf, gc, 1, 1, W - 2, H - 2, r2 - 1, ember::color(dpy, t->surface));
+        if (!glass.paint(dpy, buf, gc)) {
+            ember::rounded(dpy, buf, gc, 0, 0, W, H, r2, ember::color(dpy, t->outline));
+            ember::rounded(dpy, buf, gc, 1, 1, W - 2, H - 2, r2 - 1, ember::color(dpy, t->surface));
+        }
         const auto& rows = layout();
         const int pad = s2, gap = 6, rowH = (H - 2 * pad - gap * ((int)rows.size() - 1)) / (int)rows.size();
         int y = pad;

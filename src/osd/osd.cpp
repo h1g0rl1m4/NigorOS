@@ -12,6 +12,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 
 #include <algorithm>
@@ -181,12 +182,18 @@ int main(int argc, char** argv) {
     const GC gc = XCreateGC(dpy, win, 0, nullptr);
     const unsigned long cOutline = ember::color(dpy, t.outline), cRaised = ember::color(dpy, t.raised),
         cSheen = ember::color(dpy, t.sheen), cAccent = ember::color(dpy, t.accent), cText = ember::color(dpy, t.text),
-        cDim = ember::color(dpy, t.textDim), cSunken = ember::color(dpy, t.sunken);
+        cSunken = ember::color(dpy, t.sunken);
+    unsigned long cDim = ember::color(dpy, t.textDim);
+    nigor_liquid::Panel glass;   // o vidro do menu Iniciar (lido antes de mapear)
+    glass.open(dpy, DefaultScreen(dpy), x, y, w, h, r2);
+    if (glass.on) cDim = ember::color(dpy, glass.g.dim.c_str());
     auto paint = [&] {
-        ember::rounded(dpy, buf, gc, 0, 0, w, h, r2, cOutline);
-        ember::rounded(dpy, buf, gc, 1, 1, w - 2, h - 2, r2 - 1, cRaised);
-        XSetForeground(dpy, gc, cSheen);
-        XDrawLine(dpy, buf, gc, r2, 1, w - r2 - 1, 1);
+        if (!glass.paint(dpy, buf, gc)) {
+            ember::rounded(dpy, buf, gc, 0, 0, w, h, r2, cOutline);
+            ember::rounded(dpy, buf, gc, 1, 1, w - 2, h - 2, r2 - 1, cRaised);
+            XSetForeground(dpy, gc, cSheen);
+            XDrawLine(dpy, buf, gc, r2, 1, w - r2 - 1, 1);
+        }
         const bool off = !st.brightness && st.muted;
         glyph(dpy, buf, gc, st, s4, (h - 20) / 2, off ? cDim : cText, cDim);
         const int railX = s4 + 20 + s3, railW = w - railX - s3 - numW - s4, railH = 6, railY = (h - railH) / 2;
