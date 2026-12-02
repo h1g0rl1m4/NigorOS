@@ -18,6 +18,22 @@ Formato: versões por data; cada entrada diz o que foi **testado** e como.
 - Ecrã de bloqueio novo (PAM inalterado): vidro, mostrar palavra-passe, Caps Lock,
   rede e bateria, partículas.
 - Tokens de movimento globais (normal, reduzido, desligado); animações de janelas no picom.
+- Activity Bar: capa do álbum (PNG e JPEG `file://`, descodificada fora da barra) e botão
+  anterior. Ensaio no Xephyr com um leitor MPRIS de teste: anterior, play/pausa e seguinte
+  chegaram ao leitor. Capas `http(s)` (ex.: Spotify) ainda não se mostram.
+- Index: `nigor-index` indexa toda a pasta pessoal em segundo plano (prioridade mínima;
+  0,13 s para ~44 000 entradas aqui), com pastas excluídas em `[index] exclude=`; o menu
+  lê o índice e ordena os ficheiros mais perto da pasta pessoal primeiro.
+- Ficheiros (`nigor-files`): separadores, barra lateral, filtro ao escrever, ocultos,
+  nova pasta, copiar/cortar/colar em segundo plano, Delete envia para o Lixo (`gio trash`).
+- Centro de Aplicações (`nigor-appcenter`): pesquisa no Arch e no Flathub; instalar e
+  remover do Arch pelo `pkexec` (a palavra-passe é a confirmação); Flatpak só do utilizador.
+  Instalação real não ensaiada (só os argumentos, nos testes).
+- Aplicações Windows (`nigor-exe`): cada `.exe`/`.msi` num prefixo Wine próprio
+  (~690 MB cada); listar e remover para o Lixo. Ensaiado com o Bloco de Notas do Wine.
+- Definições: página «Pesquisa e privacidade»; Aplicações abre o Centro de Aplicações e
+  mostra as aplicações Windows.
+- Arranque gráfico (Plymouth, tema NigorOS) com script de instalação e reversão.
 
 ### Corrigido
 - Xorg a ~97 % de CPU em repouso: o picom passa a usar o backend `glx`
