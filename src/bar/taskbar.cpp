@@ -1012,6 +1012,9 @@ int textW(const std::string& s) {
     return nigor_text::width(dpy, font, s);
 }
 
+// Margem da pílula de vidro à volta da barra (a mesma em build e no desenho).
+int liquidInset() { return std::max(3, barH / 9); }
+
 void refreshBarLayout() {
     const ember::Metrics m = nigor_text::metrics(font);
     BarLayout l{};
@@ -1026,6 +1029,8 @@ void refreshBarLayout() {
     l.cellGap = std::max(3, m.gap / 2);
     l.glyphGap = std::max(4, m.gap + 2);
     l.minHeight = m.textHeight + 2 * std::max(4, m.gap) + 2;
+    // Pílula de vidro: o emblema vive no círculo da ponta esquerda; as células começam depois dele.
+    if (gSurf.liquid && gStartLogo.ok()) l.startW = std::max(l.startW, barH - liquidInset() + 2);
     gBar = l;
     startW = l.startW;
 }
@@ -1312,7 +1317,7 @@ void drawBar() {
         // entra se o texto precisar (a barra tem pouco texto; o menu guarda 0,55 por ter muito).
         nigor_liquid::Params lp = nigor_liquid::preset(nigor_liquid::Material::Regular);
         lp.alphaFloor = 0;
-        lp.inset = std::max(3, barH / 9);
+        lp.inset = liquidInset();
         lp.radius = (barH - 2 * lp.inset) / 2.0;
         lp.bezel = std::min(lp.bezel, lp.radius);
         const int wy = barY + (barPos == "top" ? 0 : screenH - barH);
@@ -1349,7 +1354,13 @@ void drawBar() {
     }
 
     // O emblema assenta diretamente na laca, sem caixa à volta.
-    if (gStartLogo.ok()) {
+    if (gStartLogo.ok() && gLiquid.ready()) {
+        // Centrado no círculo da ponta da pílula, a 62 % do diâmetro: longe da curva e do rebordo.
+        const int in = liquidInset(), d = barH - 2 * in;
+        const int box = std::max(8, d * 62 / 100);
+        const Image fitted = fitToBox(gStartLogo, box);
+        blitIcon(target, fitted, in + (d - box) / 2, in + (d - box) / 2, box, cBg);
+    } else if (gStartLogo.ok()) {
         const int box = std::max(8, sh - 8);
         const Image fitted = fitToBox(gStartLogo, box);
         const int px = pad + 1 + (gBar.startW - 2 * pad - 2 - box) / 2;
