@@ -44,10 +44,15 @@ struct Params {
     double radius = 18;      // raio dos cantos
     double bezel = 10;       // largura da faixa do rebordo (onde vivem as sombras interiores)
     double noiseFreq = 0.05; // feTurbulence baseFrequency (ciclos por píxel)
+    double noiseFreqY = -1;  // baseFrequency vertical (< 0: igual à horizontal)
+    uint32_t seed = 1;       // feTurbulence seed
     double noiseBlur = 2;    // σ do desfoque do ruído
     double noiseScale = 70;  // feDisplacementMap scale (px): desvio máximo = scale / 2
     double blur = 4;         // σ do desfoque final
     double saturation = 1.0; // a receita não satura; fica o botão para quem quiser
+    double preBlur = 0;      // σ do desfoque ANTES de deslocar (backdrop-filter: blur)
+    double veil = 0;         // véu branco por cima do fundo (rgba(255,255,255,veil))
+    bool dock = false;       // rebordo e sombra da receita «dock» (ver rimLight)
     double inset = 0;        // margem à volta do vidro (a barra flutuante)
     double alphaFloor = 0.25;   // opacidade mínima do tom (o material nunca fica mais fino)
 };
@@ -64,6 +69,7 @@ enum class Material {
     Thick,         // alertas, cartão do ecrã de bloqueio
     Control,       // sliders e toggles no estado ativo
     Notification,  // notificações pequenas
+    Dock,          // barra de tarefas: receita do «GlassDock» (ondas largas, véu branco)
 };
 // A receita é a do botão (scale 70); onde há muito texto a distorção é menor.
 inline Params preset(Material m) {
@@ -74,6 +80,14 @@ inline Params preset(Material m) {
         case Material::Thick:        p.noiseScale = 40; p.alphaFloor = 0.75; break;
         case Material::Control:      p.noiseScale = 70; p.alphaFloor = 0.40; p.radius = 12; break;
         case Material::Notification: p.noiseScale = 56; p.alphaFloor = 0.60; break;
+        // GlassDock: blur(3px) do fundo, feTurbulence 0.001/0.005 seed 17, desfoque σ 3,
+        // feDisplacementMap 200 (R, G) e rgba(255,255,255,.25) por cima. O tom escuro só entra
+        // se o texto precisar (alphaFloor 0); o feSpecularLighting da receita não chega ao
+        // resultado (o deslocamento lê o softMap, não o litImage), por isso não se faz.
+        case Material::Dock:
+            p.noiseFreq = 0.001; p.noiseFreqY = 0.005; p.seed = 17; p.noiseBlur = 3; p.noiseScale = 200;
+            p.preBlur = 3; p.blur = 0; p.veil = 0.25; p.alphaFloor = 0; p.dock = true; p.bezel = 4;
+            break;
     }
     return p;
 }
@@ -205,8 +219,9 @@ inline Image displace(const Image& src, const Params& p) {
     Image n{nw, nh, std::vector<uint32_t>((size_t)nw * nh)};
     for (int y = 0; y < nh; ++y)
         for (int x = 0; x < nw; ++x) {
-            const auto c = [&](uint32_t seed) { return (uint32_t)std::lround(noise(2 * x * p.noiseFreq, 2 * y * p.noiseFreq, seed) * 255); };
-            n.px[(size_t)y * nw + x] = c(1) << 16 | c(7);
+            const double fy = p.noiseFreqY < 0 ? p.noiseFreq : p.noiseFreqY;
+            const auto c = [&](uint32_t seed) { return (uint32_t)std::lround(noise(2 * x * p.noiseFreq, 2 * y * fy, seed) * 255); };
+            n.px[(size_t)y * nw + x] = c(p.seed) << 16 | c(p.seed + 6);
         }
     boxBlur(n, blurRadius(p.noiseBlur / 2));
     Image out{src.w, src.h, std::vector<uint32_t>(src.px.size())};
@@ -231,9 +246,12 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
     g.dark = nigor_glass::luminance(g.tint) < 0.4;
     // Sem ARGB a margem à volta do vidro mostra o próprio fundo, nítido (com a sombra exterior).
     const Image raw = argb ? Image{} : behind;
+    boxBlur(behind, blurRadius(p.preBlur));
     behind = displace(behind, p);
     boxBlur(behind, blurRadius(p.blur));   // passo 4
     if (p.saturation != 1.0) saturate(behind, p.saturation);
+    if (p.veil > 0)
+        for (uint32_t& v : behind.px) v = pack(nigor_glass::over({1, 1, 1}, p.veil, rgbOf(v)));
     g.back = std::move(behind);
     // Legibilidade: amostras do fundo tratado em toda a área (grelha de 24x24 no máximo).
     std::vector<Rgb> samples;
@@ -254,7 +272,12 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
                 // Sombra exterior: 0 0 12px rgba(0,0,0,.15) e 0 2px 6px rgba(0,0,0,.08).
                 double ox, oy;
                 const double below = sdf(x + 0.5 - p.inset, y + 0.5 - p.inset - 2, iw, ih, p.radius, ox, oy);
-                const double sh = std::min(1.0, 0.15 * (1 - smooth(0, 12, d)) + 0.08 * (1 - smooth(0, 6, std::max(0.0, below))));
+                double sh = std::min(1.0, 0.15 * (1 - smooth(0, 12, d)) + 0.08 * (1 - smooth(0, 6, std::max(0.0, below))));
+                if (p.dock) {   // 0 6px 6px rgba(0,0,0,.2) e 0 0 20px rgba(0,0,0,.1)
+                    double ox6, oy6;
+                    const double low = sdf(x + 0.5 - p.inset, y + 0.5 - p.inset - 6, iw, ih, p.radius, ox6, oy6);
+                    sh = std::min(1.0, 0.10 * (1 - smooth(0, 20, d)) + 0.20 * (1 - smooth(0, 6, std::max(0.0, low))));
+                }
                 if (argb) g.out[(size_t)y * g.w + x] = (uint32_t)std::lround(sh * 255) << 24;   // preto pré-multiplicado
                 else g.out[(size_t)y * g.w + x] = pack(nigor_glass::over({0, 0, 0}, sh, rgbOf(raw.at(x, y))));
                 continue;
@@ -271,10 +294,15 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
 
 // Quanto acende o rebordo a t px da aresta, com a normal (gx, gy) para fora: a pilha
 // de box-shadow inset do botão (tema escuro; no claro o crescente de cima é forte).
-inline double rimLight(double t, double gx, double gy, bool dark) {
+inline double rimLight(double t, double gx, double gy, bool dark, bool dock = false) {
     const double k = gx + gy;   // > 0 em baixo-direita, < 0 em cima-esquerda
     double a = 0;
     auto add = [&](double v) { a = a + (1 - a) * std::clamp(v, 0.0, 1.0); };
+    if (dock) {   // GlassDock: inset 2px 2px 1px 0 (.5) e inset -1px -1px 1px 1px (.5), sempre a branco
+        add(0.5 * std::clamp(2 * (std::max(0.0, -gx) + std::max(0.0, -gy)) + 0.5 - t, 0.0, 1.0));
+        add(0.5 * std::clamp(1 + std::max(0.0, gx) + std::max(0.0, gy) + 0.5 - t, 0.0, 1.0));
+        return a;
+    }
     add(0.12 * (1 - smooth(3, 9, t)));              // inset 0 0 6px 6px  (.12)
     add(0.06 * (1 - smooth(1, 4, t)));              // inset 0 0 2px 2px  (.06)
     add(0.60 * std::clamp(1.5 - t, 0.0, 1.0));      // inset ±1px ±1px 1px -0.5px (.6): fio de 1 px
@@ -286,10 +314,10 @@ inline double rimLight(double t, double gx, double gy, bool dark) {
 // Pinta o rebordo: as sombras interiores (força `strength`, 1 = normal; a animação de
 // abrir usa-a) e um brilho suave que segue o ponteiro em (px, py).
 inline void light(Glass& g, double strength = 1.0, double px = -1e9, double py = -1e9) {
-    const Rgb ink = g.dark ? Rgb{1, 1, 1} : Rgb{0, 0, 0};
+    const Rgb ink = g.dark || g.p.dock ? Rgb{1, 1, 1} : Rgb{0, 0, 0};
     for (const Glass::Rim& r : g.rim) {
         Rgb c = nigor_glass::over(g.tint, g.alpha, rgbOf(g.back.at(r.x, r.y)));
-        double a = rimLight(r.t, r.gx, r.gy, g.dark) * std::clamp(strength, 0.0, 1.5);
+        double a = rimLight(r.t, r.gx, r.gy, g.dark, g.p.dock) * std::clamp(strength, 0.0, 1.5);
         const double dx = r.x - px, dy = r.y - py, d2 = dx * dx + dy * dy;
         if (d2 < 280.0 * 280.0) a += (1 - a) * 0.35 * (1 - smooth(0, g.p.bezel, r.t)) * std::exp(-d2 / (2.0 * 70.0 * 70.0));
         a = std::clamp(a, 0.0, 1.0);

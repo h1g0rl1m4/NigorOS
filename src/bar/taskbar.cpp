@@ -1304,7 +1304,7 @@ void drawBar() {
     if (gSurf.liquid && (gLiquidStale || gLiquid.w != screenW || gLiquid.h != barH)) {
         // Pílula flutuante: refrata o papel de parede que fica por trás da barra.
         gLiquidStale = false;
-        nigor_liquid::Params lp = nigor_liquid::preset(nigor_liquid::Material::Clear);
+        nigor_liquid::Params lp = nigor_liquid::preset(nigor_liquid::Material::Dock);
         lp.inset = std::max(3, barH / 9);
         lp.radius = (barH - 2 * lp.inset) / 2.0;
         lp.bezel = std::min(lp.bezel, lp.radius);
@@ -2388,14 +2388,29 @@ int runSelfTest() {
                   L::preset(M::Regular).alphaFloor < L::preset(M::Thick).alphaFloor,
               "materiais: Clear mais fino que Regular, Regular mais fino que Thick");
         bool legivel = true;
-        for (M m : {M::Clear, M::Regular, M::Thick, M::Control, M::Notification}) {
+        for (M m : {M::Clear, M::Regular, M::Thick, M::Control, M::Notification, M::Dock}) {
             L::Glass mg;
             L::build(mg, half, L::preset(m), tk, false);
             for (int y = 24; y < mg.h - 24; y += 4)
                 for (int x = 24; x < mg.w - 24; x += 4)
                     legivel = legivel && nigor_glass::contrast(nigor_glass::rgb(tk.text), L::rgbOf(mg.pixel(x, y))) >= 4.5;
         }
-        check(legivel, "materiais: os cinco mantêm o texto >= 4.5:1 sobre branco e preto");
+        check(legivel, "materiais: os seis (com o Dock da barra) mantêm o texto >= 4.5:1 sobre branco e preto");
+        check(L::rimLight(0.5, 0, -1, true, true) > 0.4 && L::rimLight(3.5, 0, -1, true, true) == 0,
+              "dock: fio branco de 2 px em cima, nada a 3,5 px da aresta");
+        {   // Dock à largura da barra: desloca, e em ondas largas (linhas vizinhas quase iguais)
+            const L::Params dp = L::preset(M::Dock);
+            const int W = 1920, H = 40;
+            L::Image stripes{W, H, std::vector<uint32_t>((size_t)W * H)};
+            for (int i = 0; i < W * H; ++i) stripes.px[(size_t)i] = (i % W) / 16 % 2 ? 0xFFFFFFu : 0u;
+            const L::Image dm = L::displace(stripes, dp);
+            int moved = 0, sameRow = 0;
+            for (int x = 0; x < W; ++x) {
+                moved += dm.px[(size_t)20 * W + x] != stripes.px[(size_t)20 * W + x];
+                sameRow += dm.px[(size_t)20 * W + x] == dm.px[(size_t)21 * W + x];
+            }
+            check(moved > W / 10 && sameRow > W * 9 / 10, "dock: o fundo desloca-se em ondas largas (linhas vizinhas quase iguais)");
+        }
         L::light(g);
         const auto lum = [&](int x, int y) { return nigor_glass::luminance(L::rgbOf(g.pixel(x, y))); };
         check(lum(30, 0) > lum(30, 20), "liquid: o fio do rebordo é mais claro que o interior");

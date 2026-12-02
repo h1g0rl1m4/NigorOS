@@ -39,6 +39,9 @@ Formato: versões por data; cada entrada diz o que foi **testado** e como.
   e a pilha de sombras interiores do rebordo, traduzidos para C++ em `src/ui/liquid.h`.
   Substitui o rebordo de Snell. Texto continua >= 4,5:1 (medido). Construir o vidro:
   28 ms no menu (460×640) e 11 ms na barra (1920×44).
+- Barra de tarefas com o material «Dock» (receita do «GlassDock»): fundo desfocado 3 px,
+  ondas largas (feTurbulence 0.001/0.005, seed 17) a deslocar até 200 px, véu branco a
+  25 %, fios brancos no rebordo e sombra 0 6px 6px. Tom escuro só se o texto precisar.
 
 ### Corrigido
 - Xorg a ~97 % de CPU em repouso: o picom passa a usar o backend `glx`
