@@ -86,7 +86,7 @@ inline Params preset(Material m) {
         // resultado (o deslocamento lê o softMap, não o litImage), por isso não se faz.
         case Material::Dock:
             p.noiseFreq = 0.001; p.noiseFreqY = 0.005; p.seed = 17; p.noiseBlur = 3; p.noiseScale = 200;
-            p.preBlur = 3; p.blur = 0; p.veil = 0.25; p.alphaFloor = 0; p.dock = true; p.bezel = 4;
+            p.preBlur = 3; p.blur = 0; p.veil = 0.10; p.alphaFloor = 0; p.dock = true; p.bezel = 4;   // véu 0,10 (receita: 0,25), a pedido: mais transparente
             break;
     }
     return p;
