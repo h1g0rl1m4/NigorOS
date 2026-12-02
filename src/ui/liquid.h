@@ -198,6 +198,7 @@ struct Glass {
     std::string dim;         // texto secundário legível sobre este vidro
     Image back;              // o que está por trás, distorcido pelo ruído e desfocado
     std::vector<uint32_t> out;
+    std::vector<uint32_t> base;   // `out` logo depois de construído: a gota e a luz pintam por cima e repõem
     struct Rim { int x, y; float gx, gy, t, cover; };   // normal para fora e distância à aresta
     std::vector<Rim> rim;    // píxeis do rebordo (os únicos que a luz e a animação mexem)
     bool ready() const { return w > 0 && (int)out.size() == w * h; }
@@ -290,6 +291,7 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
             if (-d < p.bezel) g.rim.push_back({x, y, (float)gx, (float)gy, (float)-d, (float)cover});
             else g.out[(size_t)y * g.w + x] = finish(g, nigor_glass::over(g.tint, g.alpha, rgbOf(g.back.at(x, y))), cover);
         }
+    g.base = g.out;
 }
 
 // Quanto acende o rebordo a t px da aresta, com a normal (gx, gy) para fora: a pilha
@@ -325,6 +327,89 @@ inline void light(Glass& g, double strength = 1.0, double px = -1e9, double py =
         g.out[(size_t)r.y * g.w + r.x] = finish(g, c, r.cover);
     }
 }
+
+// ---- Spotlight: gota líquida e feixe de luz (componente «Liquid Glass Spotlight Navigation») ----
+// Feito a partir da descrição e dos valores da demonstração (o código-fonte não foi lido):
+// uma gota de vidro que desliza e assenta no item atual, e uma luz que segue o ponteiro.
+// Valores da demonstração: refraction 18, glassOpacity 0.66, edgeLight 1, beamStrength 0.8 × 1.25.
+struct Spotlight {
+    double refraction = 18;  // px: quanto a gota puxa o fundo para dentro junto à aresta (lupa)
+    double opacity = 0.66;   // quanto da gota é a imagem refratada (o resto é o vidro da barra)
+    double edge = 1.0;       // luz no rebordo da gota
+    double beam = 1.0;       // força do feixe que segue o ponteiro
+};
+
+// Repõe o vidro sem gota nem luz (antes de light(), drop() e beam() de cada desenho).
+inline void restore(Glass& g) { if (g.base.size() == g.out.size()) g.out = g.base; }
+
+// Gota: uma pílula de vidro em (x, y, w, h) que refrata o fundo como uma lente convexa.
+inline void drop(Glass& g, double x, double y, double w, double h, const Spotlight& s) {
+    if (!g.ready() || w < 2 || h < 2) return;
+    const int x0 = std::max(0, (int)std::floor(x) - 4), x1 = std::min(g.w, (int)std::ceil(x + w) + 4);
+    const int y0 = std::max(0, (int)std::floor(y)), y1 = std::min(g.h, (int)std::ceil(y + h) + 4);
+    const double r = h / 2;
+    for (int py = y0; py < y1; ++py)
+        for (int px = x0; px < x1; ++px) {
+            uint32_t& o = g.out[(size_t)py * g.w + px];
+            if (g.argb && (o >> 24) < 255) continue;   // só dentro do vidro da barra
+            const Rgb under = rgbOf(o & 0xFFFFFFu);
+            double gx, gy;
+            const double d = sdf(px + 0.5 - x, py + 0.5 - y, w, h, r, gx, gy);
+            if (d > 0) {   // sombra curta por baixo da gota (profundidade)
+                double ox, oy;
+                const double below = sdf(px + 0.5 - x, py + 0.5 - y - 2, w, h, r, ox, oy);
+                const double sh = 0.16 * (1 - smooth(0, 4, std::max(0.0, below)));
+                if (sh > 0.003) o = finish(g, nigor_glass::over({0, 0, 0}, sh, under), 1);
+                continue;
+            }
+            const double t = -d, cover = std::clamp(0.5 - d, 0.0, 1.0);
+            // Lupa: junto à aresta o raio vem de mais para dentro (perfil quadrático).
+            const double k = 1 - smooth(0, r, t), sh = s.refraction * k * k;
+            const Rgb lens = nigor_glass::over(g.tint, g.alpha * 0.6, rgbOf(g.back.at((int)std::lround(px - gx * sh), (int)std::lround(py - gy * sh))));
+            Rgb c = nigor_glass::over(lens, s.opacity, under);
+            c = nigor_glass::over({1, 1, 1}, 0.08, c);   // a gota é um pouco mais clara que a barra
+            // Rebordo: fio de luz forte em cima, fraco em baixo, e um brilho interior curto.
+            double a = 0;
+            auto add = [&](double v) { a = a + (1 - a) * std::clamp(v, 0.0, 1.0); };
+            add(s.edge * (gy < 0 ? 0.55 : 0.22) * std::clamp(1.4 - t, 0.0, 1.0));
+            add(s.edge * 0.10 * (1 - smooth(1, 5, t)));
+            c = {c.r + (1 - c.r) * a, c.g + (1 - c.g) * a, c.b + (1 - c.b) * a};
+            o = finish(g, nigor_glass::over(c, cover, under), 1);
+        }
+}
+
+// Feixe: luz branca suave centrada no ponteiro (px), da altura do vidro.
+inline void beam(Glass& g, double px, const Spotlight& s) {
+    if (!g.ready() || px < -1e8 || s.beam <= 0) return;
+    const double sigma = 56;
+    const int x0 = std::max(0, (int)(px - 3 * sigma)), x1 = std::min(g.w, (int)(px + 3 * sigma));
+    for (int y = 0; y < g.h; ++y) {
+        const double vy = 1 - 0.45 * std::abs(y - g.h / 2.0) / (g.h / 2.0);
+        for (int x = x0; x < x1; ++x) {
+            uint32_t& o = g.out[(size_t)y * g.w + x];
+            if (g.argb && (o >> 24) < 255) continue;
+            const double dx = x - px, a = std::min(0.35, 0.13 * s.beam * vy * std::exp(-dx * dx / (2 * sigma * sigma)));
+            if (a < 0.004) continue;
+            o = finish(g, nigor_glass::over({1, 1, 1}, a, rgbOf(o & 0xFFFFFFu)), 1);
+        }
+    }
+}
+
+// Mola da gota: desliza e assenta com um pequeno balanço (subamortecida).
+struct Spring {
+    double x = -1, v = 0;
+    // Avança dt segundos para `target`; devolve true enquanto ainda se mexe.
+    bool step(double target, double dt, double stiffness = 320, double damping = 22) {
+        if (x < 0) { x = target; v = 0; return false; }
+        for (double left = dt; left > 0; left -= 0.004) {   // passos curtos: estável a qualquer dt
+            const double h = std::min(0.004, left);
+            v += (stiffness * (target - x) - damping * v) * h;
+            x += v * h;
+        }
+        if (std::abs(target - x) < 0.3 && std::abs(v) < 4) { x = target; v = 0; return false; }
+        return true;
+    }
+};
 
 // ---- X ----
 // Píxeis de um drawable (TrueColor) para Image.

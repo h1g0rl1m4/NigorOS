@@ -42,6 +42,11 @@ Formato: versões por data; cada entrada diz o que foi **testado** e como.
 - Barra de tarefas com o material «Dock» (receita do «GlassDock»): fundo desfocado 3 px,
   ondas largas (feTurbulence 0.001/0.005, seed 17) a deslocar até 200 px, véu branco a
   25 %, fios brancos no rebordo e sombra 0 6px 6px. Tom escuro só se o texto precisar.
+- Barra «Spotlight» (a partir da descrição do componente Liquid Glass Spotlight Navigation;
+  o código-fonte não foi lido): uma gota de vidro que refrata o fundo como uma lupa fica sob
+  a janela ativa e desliza para a nova com uma mola (estica ao andar, passa um pouco e
+  assenta em < 1,5 s); um feixe de luz suave segue o ponteiro. Valores da demonstração:
+  refração 18, opacidade 0,66, luz no rebordo 1, feixe 1,0.
 
 ### Corrigido
 - Xorg a ~97 % de CPU em repouso: o picom passa a usar o backend `glx`
