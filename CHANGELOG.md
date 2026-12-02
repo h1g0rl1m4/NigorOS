@@ -26,6 +26,12 @@ Formato: versões por data; cada entrada diz o que foi **testado** e como.
   lê o índice e ordena os ficheiros mais perto da pasta pessoal primeiro.
 - Ficheiros (`nigor-files`): separadores, barra lateral, filtro ao escrever, ocultos,
   nova pasta, copiar/cortar/colar em segundo plano, Delete envia para o Lixo (`gio trash`).
+  Depois, como no Windows: seleção múltipla (Ctrl/Shift+clique, Shift+setas, Ctrl+A), menu do
+  clique direito sobre itens e sobre o vazio, mudar o nome no sítio (F2, escolhe o nome sem a
+  extensão), extrair (aqui ou para uma pasta; zip, 7z, tar.*, iso pelo bsdtar, rar pelo unrar),
+  comprimir para ZIP, novo documento de texto, copiar caminho, abrir no terminal e
+  propriedades (Alt+Enter). Ensaiado no Xephyr com o rato: extrair, F2, comprimir dois itens,
+  cortar/colar para uma pasta, propriedades e enviar dois itens para o Lixo.
 - Centro de Aplicações (`nigor-appcenter`): pesquisa no Arch e no Flathub; instalar e
   remover do Arch pelo `pkexec` (a palavra-passe é a confirmação); Flatpak só do utilizador.
   Instalação real não ensaiada (só os argumentos, nos testes).
