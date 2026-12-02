@@ -7,6 +7,9 @@
 #pragma once
 
 #include <systemd/sd-bus.h>
+#include <turbojpeg.h>
+
+#include "icon_image.h"
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +25,7 @@ namespace nigor_mpris {
 
 struct Player {
     std::string bus, status, title, artist;   // status: Playing, Paused, Stopped
+    std::string art;                          // mpris:artUrl (só file:// é lido)
     bool operator==(const Player&) const = default;
 };
 
@@ -38,6 +42,65 @@ inline int pick(const std::vector<Player>& players) {
 }
 inline std::string label(const Player& p) {
     return p.artist.empty() ? p.title : p.title + " · " + p.artist;
+}
+// file:///a%20b.jpg -> /a b.jpg; outro esquema -> "" (shortcut: capas http(s), como as do
+// Spotify, não se descarregam; juntar um descarregador com limite se fizer falta).
+inline std::string artPath(const std::string& url) {
+    if (url.rfind("file://", 0) != 0) return "";
+    std::string out;
+    for (size_t i = 7; i < url.size(); ++i) {
+        if (url[i] == '%' && i + 2 < url.size() && nigor_icon::hexDigit(url[i + 1]) >= 0 && nigor_icon::hexDigit(url[i + 2]) >= 0) {
+            out += (char)(nigor_icon::hexDigit(url[i + 1]) * 16 + nigor_icon::hexDigit(url[i + 2]));
+            i += 2;
+        } else out += url[i];
+    }
+    return out;
+}
+// Cantos arredondados por alfa (raio r), com meia-transição na borda.
+inline void roundCorners(nigor_icon::Image& img, int r) {
+    for (int y = 0; y < img.h; ++y)
+        for (int x = 0; x < img.w; ++x) {
+            const int cx = x < r ? r : x >= img.w - r ? img.w - r - 1 : x;
+            const int cy = y < r ? r : y >= img.h - r ? img.h - r - 1 : y;
+            const double d = std::hypot(x - cx, y - cy) - (r - 0.5);
+            if (d <= 0) continue;
+            uint32_t& p = img.px[(size_t)y * img.w + x];
+            const double keep = std::max(0.0, 1.0 - d);
+            p = ((uint32_t)((p >> 24) * keep) << 24) | (p & 0xffffffu);
+        }
+}
+// Capa: PNG pelo descodificador da casa, JPEG pelo libjpeg-turbo; reduzida a box.
+inline nigor_icon::Image loadCover(const std::string& path, int box) {
+    nigor_icon::Image src;
+    std::vector<unsigned char> data;
+    if (path.empty() || !nigor_icon::readFile(path, data, 16u * 1024u * 1024u) || data.size() < 4) return {};
+    if (data[0] == 0x89 && data[1] == 'P') {
+        if (!nigor_icon::pngDecode(data, src)) return {};
+    } else if (data[0] == 0xff && data[1] == 0xd8) {
+        tjhandle tj = tjInitDecompress();
+        int w = 0, h = 0, sub = 0, cs = 0;
+        if (tj && tjDecompressHeader3(tj, data.data(), (unsigned long)data.size(), &w, &h, &sub, &cs) == 0 &&
+            w > 0 && h > 0 && (size_t)w * h <= 40u * 1024u * 1024u) {
+            std::vector<unsigned char> rgb((size_t)w * h * 3);
+            if (tjDecompress2(tj, data.data(), (unsigned long)data.size(), rgb.data(), w, 0, h, TJPF_RGB, TJFLAG_FASTDCT) == 0) {
+                src.w = w; src.h = h; src.px.resize((size_t)w * h);
+                for (size_t i = 0; i < src.px.size(); ++i)
+                    src.px[i] = 0xff000000u | (uint32_t)rgb[i * 3] << 16 | (uint32_t)rgb[i * 3 + 1] << 8 | rgb[i * 3 + 2];
+            }
+        }
+        if (tj) tjDestroy(tj);
+    }
+    if (!src.ok()) return {};
+    // Recorta ao quadrado central antes de reduzir: as capas não ficam com faixas.
+    const int side = std::min(src.w, src.h), ox = (src.w - side) / 2, oy = (src.h - side) / 2;
+    nigor_icon::Image sq;
+    sq.w = sq.h = side;
+    sq.px.resize((size_t)side * side);
+    for (int y = 0; y < side; ++y)
+        std::copy_n(&src.px[(size_t)(y + oy) * src.w + ox], side, &sq.px[(size_t)y * side]);
+    nigor_icon::Image out = nigor_icon::fitToBox(sq, box);
+    roundCorners(out, std::max(2, box / 5));
+    return out;
 }
 
 // ---- sd-bus ----
@@ -58,6 +121,10 @@ inline bool readMetadata(sd_bus* bus, Player& p) {
             if (key && !std::strcmp(key, "xesam:title") && sd_bus_message_enter_container(m, 'v', "s") > 0) {
                 const char* v = nullptr;
                 if (sd_bus_message_read(m, "s", &v) >= 0 && v) p.title = v;
+                sd_bus_message_exit_container(m);
+            } else if (key && !std::strcmp(key, "mpris:artUrl") && sd_bus_message_enter_container(m, 'v', "s") > 0) {
+                const char* v = nullptr;
+                if (sd_bus_message_read(m, "s", &v) >= 0 && v) p.art = v;
                 sd_bus_message_exit_container(m);
             } else if (key && !std::strcmp(key, "xesam:artist") && sd_bus_message_enter_container(m, 'v', "as") > 0) {
                 char** list = nullptr;
@@ -118,11 +185,13 @@ public:
         worker_.detach();   // vive com o processo; a barra nunca o espera
     }
     // Leitor ativo (bus vazio = nada a tocar). Mudou desde a última chamada?
-    bool take(Player& out) {
+    bool take(Player& out, nigor_icon::Image* cover = nullptr) {
         std::lock_guard<std::mutex> lock(mutex_);
         out = current_;
+        if (cover) *cover = cover_;
         return changed_.exchange(false);
     }
+    void setCoverSize(int px) { coverBox_ = px; }
     void command(const char* method) {
         std::lock_guard<std::mutex> lock(mutex_);
         pending_ = method;
@@ -152,7 +221,12 @@ private:
             const std::vector<Player> players = list(bus);
             const int i = pick(players);
             const Player next = i >= 0 ? players[(size_t)i] : Player{};
+            // A capa descodifica-se aqui, fora da barra, e só quando o endereço muda.
+            nigor_icon::Image cover;
+            const bool newArt = next.art != current_.art;
+            if (newArt) cover = loadCover(artPath(next.art), coverBox_);
             std::lock_guard<std::mutex> lock(mutex_);
+            if (newArt) cover_ = std::move(cover);
             if (!(next == current_)) { current_ = next; changed_ = true; }
         }
     }
@@ -161,6 +235,8 @@ private:
     std::condition_variable wake_;
     std::string pending_;
     Player current_;
+    nigor_icon::Image cover_;
+    std::atomic<int> coverBox_{32};
     std::atomic<bool> changed_{false};
 };
 

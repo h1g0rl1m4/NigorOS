@@ -248,7 +248,7 @@ unsigned long rgbToPixel(uint32_t rgb) {
 // Um XImage reutilizado por tamanho: evita alocar e libertar memória a cada
 // ícone de cada redesenho.
 struct BlitCache { XImage* image=nullptr; uint32_t* buffer=nullptr; int box=0; };
-BlitCache gIconBlit, gVolumeBlit, gNetworkBlit, gSecurityBlit;
+BlitCache gIconBlit, gVolumeBlit, gNetworkBlit, gSecurityBlit, gCoverBlit;
 // Separate caches avoid reallocating when application and volume icon sizes differ.
 void blitFree(BlitCache& cache) {
     if (cache.image) { cache.image->data = nullptr; XDestroyImage(cache.image); cache.image = nullptr; }
@@ -256,7 +256,7 @@ void blitFree(BlitCache& cache) {
     cache.buffer = nullptr;
     cache.box = 0;
 }
-void blitFree() { blitFree(gIconBlit); blitFree(gVolumeBlit); blitFree(gNetworkBlit); blitFree(gSecurityBlit); }
+void blitFree() { blitFree(gIconBlit); blitFree(gVolumeBlit); blitFree(gNetworkBlit); blitFree(gSecurityBlit); blitFree(gCoverBlit); }
 bool blitEnsure(int box, BlitCache& cache) {
     if (cache.image && cache.box == box) return true;
     blitFree(cache);
@@ -750,7 +750,8 @@ HitBox gSpeakerBox{0, 0};
 // Activity Bar: o que está a tocar (MPRIS), ao centro. Clique = play/pausa; ⏭ = seguinte.
 nigor_mpris::Watcher gMedia;
 nigor_mpris::Player gPlaying;
-HitBox gMediaBox{0, 0}, gMediaNextBox{0, 0};
+Image gCover;   // capa do álbum já reduzida e arredondada (vazia sem capa legível)
+HitBox gMediaBox{0, 0}, gMediaNextBox{0, 0}, gMediaPrevBox{0, 0};
 HitBox gWifiBox{0, 0};
 // CyberSafe: o botão só existe quando o cliente oficial e o painel estão instalados.
 // O estado no botão vem do adaptador oficial (cybersafe::AsyncPoller a 60 s, o
@@ -1635,12 +1636,15 @@ void drawBar() {
     }
     // Activity Bar: pílula ao centro com o que está a tocar. Encolhe para caber entre as
     // janelas e as leituras da direita; sem espaço para ~6 letras, não aparece.
-    gMediaBox = gMediaNextBox = {0, 0};
+    gMediaBox = gMediaNextBox = gMediaPrevBox = {0, 0};
     if (!gPlaying.bus.empty()) {
         using namespace nigor_appearance;
         const std::string lab = nigor_mpris::label(gPlaying);
         const int g = std::max(10, font.height() * 3 / 4), ph = std::min(barH - 2 * gBar.cellInset, font.height() + 2 * s2);
-        const int chrome = s3 + g + s2 + s2 + g + s3, py = (barH - ph) / 2;
+        gMedia.setCoverSize(ph - 4);   // a próxima capa já vem neste tamanho
+        const int cover = gCover.ok() ? ph - 4 : 0;   // capa à esquerda, dentro da pílula
+        const int lead = cover ? 2 + cover + s2 : s3;
+        const int chrome = lead + g + s2 + g + s2 + s2 + g + s3, py = (barH - ph) / 2;
         int pw = std::min(chrome + textW(lab), std::max(chrome, screenW / 4));
         int pxl = std::max(x + gBar.cellGap, screenW / 2 - pw / 2);
         pw = std::min(pw, rx - pxl);
@@ -1648,7 +1652,13 @@ void drawBar() {
             ember::rounded(dpy, target, gc, pxl, py, pw, ph, ph / 2, cRaised);
             XSetForeground(dpy, gc, cSheen);
             XDrawLine(dpy, target, gc, pxl + ph / 2, py, pxl + pw - ph / 2, py);
-            const int gx = pxl + s3, gy = py + (ph - g) / 2;
+            if (cover) blitIcon(target, gCover, pxl + 2, py + 2, cover, cRaised, gCoverBlit);
+            const int px0 = pxl + lead, gy = py + (ph - g) / 2;
+            XSetForeground(dpy, gc, cMuted);   // anterior: barra e triângulo
+            XFillRectangle(dpy, target, gc, px0, gy, std::max(2, g / 6), g);
+            XPoint prv[] = {{short(px0 + g), short(gy)}, {short(px0 + g / 3), short(gy + g / 2)}, {short(px0 + g), short(gy + g)}};
+            XFillPolygon(dpy, target, gc, prv, 3, Convex, CoordModeOrigin);
+            const int gx = px0 + g + s2;
             XSetForeground(dpy, gc, cRibbonHi);
             if (gPlaying.status == "Playing") {   // a tocar: mostra pausa
                 XFillRectangle(dpy, target, gc, gx + g / 6, gy, g / 4, g);
@@ -1664,8 +1674,9 @@ void drawBar() {
             XPoint nxt[] = {{short(nx), short(gy)}, {short(nx + g * 2 / 3), short(gy + g / 2)}, {short(nx), short(gy + g)}};
             XFillPolygon(dpy, target, gc, nxt, 3, Convex, CoordModeOrigin);
             XFillRectangle(dpy, target, gc, nx + g * 2 / 3, gy, std::max(2, g / 6), g);
+            gMediaPrevBox = {pxl, gx - s2 / 2 - pxl};
             gMediaNextBox = {nx - s2, pxl + pw - (nx - s2)};
-            gMediaBox = {pxl, gMediaNextBox.x - pxl};
+            gMediaBox = {gMediaPrevBox.x + gMediaPrevBox.w, gMediaNextBox.x - gMediaPrevBox.x - gMediaPrevBox.w};
         }
     }
     XCopyArea(dpy, target, barWin, gc, 0, 0, screenW, barH, 0, 0);
@@ -2373,13 +2384,18 @@ int runSelfTest() {
     }
     {   // Activity Bar: que leitor se mostra
         using nigor_mpris::Player;
-        const std::vector<Player> ps{{"a", "Paused", "Pausado", ""}, {"b", "Playing", "A tocar", "Banda"},
-                                     {"c", "Playing", "", ""}, {"d", "Stopped", "Parado", ""}};
+        const std::vector<Player> ps{{"a", "Paused", "Pausado", "", ""}, {"b", "Playing", "A tocar", "Banda", ""},
+                                     {"c", "Playing", "", "", ""}, {"d", "Stopped", "Parado", "", ""}};
         check(nigor_mpris::pick(ps) == 1, "mpris: a tocar ganha à pausa; sem título não conta");
         check(nigor_mpris::pick({ps[0], ps[3]}) == 0 && nigor_mpris::pick({ps[2], ps[3]}) == -1,
               "mpris: pausa mostra-se; parado ou sem título, nada");
         check(nigor_mpris::label(ps[1]) == "A tocar · Banda" && nigor_mpris::label(ps[0]) == "Pausado",
               "mpris: rótulo título · artista");
+        check(nigor_mpris::artPath("file:///tmp/a%20b.jpg") == "/tmp/a b.jpg" && nigor_mpris::artPath("https://x/y.jpg").empty(),
+              "mpris: capa file:// descodifica %20; http fica de fora");
+        const Image cov = nigor_mpris::loadCover(NIGOR_START_LOGO_PATH, 20);
+        check(cov.ok() && cov.w == 20 && cov.h == 20 && (cov.px[0] >> 24) < 0x40,
+              "mpris: capa quadrada no tamanho pedido, com cantos arredondados");
     }
     printf("SELFTEST checks=%d failures=%d\n", checks, failures);
     return failures ? 1 : 0;
@@ -2623,6 +2639,8 @@ int main(int argc, char** argv) {
                     }
                 if (boxHit(gMediaNextBox, ev.xbutton.x)) {
                     gMedia.command("Next");
+                } else if (boxHit(gMediaPrevBox, ev.xbutton.x)) {
+                    gMedia.command("Previous");
                 } else if (boxHit(gMediaBox, ev.xbutton.x)) {
                     gMedia.command("PlayPause");
                 } else if (ev.xbutton.x < startW) {
@@ -2656,7 +2674,7 @@ int main(int argc, char** argv) {
         }
         audio.tick();
         if (audio.takeChanged()) dirty = true;
-        if (gMedia.take(gPlaying)) dirty = true;
+        if (gMedia.take(gPlaying, &gCover)) dirty = true;
         // Rede no mesmo batimento (audio.wait tem timeout de 500 ms): tick() nunca
         // faz D-Bus nem dorme, e a barra continua a arrancar sem NM.
         network.tick();
