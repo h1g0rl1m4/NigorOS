@@ -280,6 +280,7 @@ void addSettingsPages(std::vector<App>& apps) {
         {"Contas", "utilizador palavra-passe senha password nome conta"},
         {"Aplicações", "instalar remover desinstalar programas abrir com predefinidas omissao"},
         {"Atualizações", "atualizar update pacman sistema"},
+        {"Pesquisa e privacidade", "index indice pesquisa procurar ficheiros excluir pastas privacidade"},
         {"Área de trabalho", "imagem de fundo wallpaper icones grelha"},
         {"Barra de tarefas", "barra posicao ocultar relogio"},
         {"Janelas", "molduras barra de titulo gelatina wobbly alt tab"},

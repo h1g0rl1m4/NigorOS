@@ -306,6 +306,19 @@ void buildPages() {
         pages.push_back(p);
     }
     {
+        // Index: o que a pesquisa do menu lê (bin/nigor-index) e o que fica de fora.
+        Page p{"Pesquisa e privacidade", "Index e pastas excluídas", {}};
+        info(p, "Ficheiros no índice", runOut("n=$(wc -l < \"${XDG_CACHE_HOME:-$HOME/.cache}/nigor/index.txt\" 2>/dev/null) && echo \"$n · atualizado $(date -r \"${XDG_CACHE_HOME:-$HOME/.cache}/nigor/index.txt\" '+%d/%m %H:%M')\""));
+        const std::string ex = runOut("for f in /nigor/etc/nigor/settings.conf \"${XDG_CONFIG_HOME:-$HOME/.config}/nigor/settings.conf\"; do [ -r \"$f\" ] && sed -n '/^\\[index\\]/,/^\\[/{s/^exclude[[:space:]]*=[[:space:]]*//p}' \"$f\"; done | tail -1");
+        info(p, "Pastas excluídas", ex.empty() ? "nenhuma (ocultas e node_modules ficam sempre de fora)" : ex);
+        action(p, "Reconstruir o índice", "lê de novo a pasta pessoal, com prioridade mínima", "Reconstruir", "/nigor/bin/nigor-index");
+        action(p, "Editar pastas excluídas", "uma linha exclude= com caminhos separados por vírgulas", "Editar",
+               "f=\"${XDG_CONFIG_HOME:-$HOME/.config}/nigor/settings.conf\"; mkdir -p \"$(dirname \"$f\")\"; "
+               "grep -q '^\\[index\\]' \"$f\" 2>/dev/null || printf '\\n[index]\\nexclude=~/yay, ~/go\\n' >> \"$f\"; "
+               "xterm -T 'Pastas excluídas da pesquisa' -e nano \"$f\"");
+        pages.push_back(p);
+    }
+    {
         Page p{"Atualizações", "Sistema e aplicações", {}};
         const std::string n = runOut("checkupdates 2>/dev/null | wc -l");
         info(p, "Disponíveis", n == "0" ? "o sistema está atualizado" : n + " pacotes");
