@@ -50,9 +50,13 @@ inline std::string localTime(const std::string& iso) {
 // monitorização desligada; aqui «protegido» exige fullyProtected().
 inline std::string headline(const cs::Status& s) {
     if (cs::fullyProtected(s)) return "Proteção completa";
-    if (s.serviceRunning == false) return "Serviço CyberSafe parado";
+    if (s.serviceRunning == false) return "Proteção inativa";   // serviço parado: nunca «protegido»
     if (s.monitoringEnabled != true) return "Monitorização desligada";
     if (s.protection == cs::ProtectionStatus::Safe) return "Proteção incompleta";
+    // Sem resposta clara do motor: «Estado não verificado» em vez de «Estado desconhecido».
+    if (s.protection != cs::ProtectionStatus::Safe && s.protection != cs::ProtectionStatus::Attention &&
+        s.protection != cs::ProtectionStatus::Critical && s.protection != cs::ProtectionStatus::Degraded)
+        return "Estado não verificado";
     return cs::toText(s.protection);
 }
 

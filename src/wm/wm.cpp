@@ -236,7 +236,7 @@ std::vector<Window> minimized;
 
 Atom aSupporting, aWmName, aClientList, aActive, aClose, aState, aProtocols,
     aDelete, aWindowType, aTypeDock, aTypeDesktop, aTypeUtility, aTypeToolbar,
-    aTypeSplash, aHidden, aUtf8, aTakeFocus, aNetWMState, aMotifHints,
+    aTypeSplash, aHidden, aBarRect = None, aUtf8, aTakeFocus, aNetWMState, aMotifHints,
     aGtkExtents, aMoveResize, aChangeState;
 volatile sig_atomic_t reloadFlag = 0;
 Atom aMaxV, aMaxH;
@@ -361,11 +361,25 @@ bool secondaryBarVisible(nigor_display::Rect monitor) {
     if (p) XFree(p);
     return visible;
 }
+// Altura que a barra principal desenha de facto (_NIGOR_BAR_RECT, publicada
+// pela barra): pode ser maior que [taskbar] height (gBar.minHeight da letra).
+// Sem a propriedade (barra antiga ou ausente) vale a configuração.
+int barReserve() {
+    Atom got; int fmt = 0; unsigned long n = 0, after = 0; unsigned char* p = nullptr;
+    int h = gBarH;
+    if (XGetWindowProperty(dpy, root, aBarRect, 0, 4, False, XA_CARDINAL, &got, &fmt, &n, &after, &p) == Success &&
+        p) {
+        const auto* v = reinterpret_cast<unsigned long*>(p);
+        if (got == XA_CARDINAL && fmt == 32 && n == 4 && v[3] >= 18 && v[3] <= 200) h = (int)v[3];
+        XFree(p);
+    }
+    return h;
+}
 nigor_display::Rect workArea(nigor_display::Rect window) {
     auto area=nigor_display::containing(dpy,window);
     const bool isPrimary=nigor_display::same(area,nigor_display::primary(dpy));
     if((isPrimary && !readBarVisibility()) || (!isPrimary && secondaryBarVisible(area))) {
-        const int reserved=std::min(gBarH,area.h-1);
+        const int reserved=std::min(isPrimary ? barReserve() : gBarH,area.h-1);
         if(gBarTop) area.y+=reserved;
         area.h-=reserved;
     }
@@ -1647,6 +1661,7 @@ int main(int argc, char** argv) {
     aTypeToolbar = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_TOOLBAR", False);
     aTypeSplash = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_SPLASH", False);
     aHidden = XInternAtom(dpy, "_NIGOR_BAR_HIDDEN", False);
+    aBarRect = XInternAtom(dpy, "_NIGOR_BAR_RECT", False);
     aMaxV = XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_VERT", False);
     aMaxH = XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
     aUtf8 = XInternAtom(dpy, "UTF8_STRING", False);
@@ -1721,7 +1736,8 @@ int main(int argc, char** argv) {
         if(ev.type==PropertyNotify && ev.xproperty.window==root &&
            ev.xproperty.atom==XInternAtom(dpy,"_NIGOR_BAR_AUTO_HIDE",False)) onScreenResize();
         if(ev.type==PropertyNotify && ev.xproperty.window==root &&
-           (ev.xproperty.atom==aHidden || isSecondaryBarAtom(ev.xproperty.atom))) onBarVisibility();
+           (ev.xproperty.atom==aHidden || ev.xproperty.atom==aBarRect || isSecondaryBarAtom(ev.xproperty.atom)))
+            onBarVisibility();
         switch (ev.type) {
             case MapRequest: {
                 Window c = ev.xmaprequest.window;

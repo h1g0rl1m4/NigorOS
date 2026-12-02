@@ -92,6 +92,31 @@ inline const Tokens& tokens(bool isLight) {
                              "#E6BDCC","#8F294C","#A51D35","#805500","#FFFFFF"};
     return isLight?day:dark;
 }
+// ---- Movimento: o mesmo ritmo em todo o sistema ----
+// [appearance] motion = normal | reduced | off ("false" = off, por compatibilidade);
+// o perfil gráfico «desempenho» desliga também. Durações (ms) escolhidas dentro do
+// intervalo medido nas demonstrações do LunariaOS (transições de 133 a 650 ms,
+// docs/research/lunariaos/analysis/medicao-animacoes.txt): rápido para abrir e
+// fechar o que se usa muitas vezes, base para painéis, lento só para o que muda o
+// contexto (área de trabalho, vista geral).
+enum class Motion { Normal, Reduced, Off };
+inline Motion motion() {
+    const std::string v = setting("appearance", "motion"), g = setting("appearance", "graphics");
+    if (v == "off" || v == "false" || g == "desempenho") return Motion::Off;
+    if (v == "reduced" || v == "reduzido") return Motion::Reduced;
+    return Motion::Normal;
+}
+constexpr int kMotionFast = 140, kMotionBase = 220, kMotionSlow = 320;   // ms
+// Reduzido: metade do tempo e sem mola; desligado: 0 (salta para o fim).
+inline int motionMs(int ms, Motion m) { return m == Motion::Off ? 0 : m == Motion::Reduced ? ms / 2 : ms; }
+inline double easeOutCubic(double t) { t = t < 0 ? 0 : t > 1 ? 1 : t; return 1 - (1 - t) * (1 - t) * (1 - t); }
+inline double easeInCubic(double t) { t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * t; }
+// Mola amortecida: começa em 1 + amp, oscila e assenta em 1 (a lente do vidro a assentar).
+inline double springSettle(double t, double amp = 1.2) {
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    return 1 + amp * __builtin_exp(-6 * t) * __builtin_cos(10 * t) * (1 - t);
+}
+
 // Escalas partilhadas (px). Raio: reto / controlos / painéis e menus.
 constexpr int r0=0, r1=4, r2=8;
 constexpr int s1=4, s2=8, s3=12, s4=16, s5=24;

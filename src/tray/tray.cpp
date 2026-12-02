@@ -17,6 +17,7 @@
 #include "appearance.h"
 #include "ember.h"
 #include "mixer_anchor.h"
+#include "text.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -32,9 +33,13 @@ constexpr int kIcon = 24, kCell = 32, kMaxColumns = 6;
 
 struct Grid { int columns = 0, rows = 0, width = 0, height = 0; };
 // Grelha de até 6 colunas; margem s2 à volta.
+// Sem ícones o painel abre na mesma, com uma frase (recuperado da execução 6 de
+// 18/11, cujo fonte se perdeu): antes o clique na seta não dava sinal nenhum.
+constexpr const char* kEmpty = "Sem ícones na bandeja";
+constexpr int kEmptyW = 220, kEmptyH = 48;
 Grid gridFor(int count) {
     Grid g;
-    if (count <= 0) return g;
+    if (count <= 0) return {0, 0, kEmptyW, kEmptyH};
     g.columns = std::min(count, kMaxColumns);
     g.rows = (count + kMaxColumns - 1) / kMaxColumns;
     g.width = g.columns * kCell + 2 * nigor_appearance::s2;
@@ -45,7 +50,7 @@ Grid gridFor(int count) {
 int selftest() {
     int failures = 0;
     auto check = [&](bool ok, const char* what) { if (!ok) { ++failures; std::printf("FALHA: %s\n", what); } };
-    check(gridFor(0).width == 0, "sem ícones, sem painel");
+    check(gridFor(0).width == kEmptyW && gridFor(0).columns == 0, "sem ícones: painel com a frase");
     check(gridFor(1).columns == 1 && gridFor(1).rows == 1, "um ícone");
     check(gridFor(6).columns == 6 && gridFor(6).rows == 1, "seis numa linha");
     check(gridFor(7).columns == 6 && gridFor(7).rows == 2, "o sétimo passa à linha seguinte");
@@ -76,6 +81,12 @@ void paint() {
     const GC gc = XCreateGC(dpy, panel, 0, nullptr);
     XSetForeground(dpy, gc, ember::color(dpy, t.sheen));
     XDrawLine(dpy, panel, gc, nigor_appearance::r2, 0, g.width - nigor_appearance::r2 - 1, 0);
+    if (icons.empty()) {
+        static nigor_text::Font font = nigor_text::open(dpy, 13);
+        XSetForeground(dpy, gc, ember::color(dpy, t.textDim));
+        const int tw = nigor_text::width(dpy, font, kEmpty);
+        nigor_text::draw(dpy, panel, gc, font, (g.width - tw) / 2, nigor_text::baseline(0, g.height, font), kEmpty);
+    }
     XFreeGC(dpy, gc);
 }
 

@@ -203,7 +203,7 @@ inline Surface surface(Display* d, int scr, int x = 0, int y = 0, int w = 0, int
         // Vidro líquido: o programa lê o fundo e refrata-o (liquid.h), por isso
         // funciona sem compositor; com compositor, ARGB só pelos cantos suaves.
         s.liquid = true;
-        s.animate = prof == Profile::Premium && setting("appearance", "motion") != "false";
+        s.animate = prof == Profile::Premium && nigor_appearance::motion() != nigor_appearance::Motion::Off;
         XVisualInfo vi{};
         if (composited && XMatchVisualInfo(d, scr, 32, TrueColor, &vi)) {
             s.visual = vi.visual; s.depth = 32; s.argb = true;

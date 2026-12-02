@@ -16,11 +16,16 @@
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <security/pam_appl.h>
+#include <X11/XKBlib.h>
+#include <dirent.h>
+#include <fstream>
+#include <random>
 
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
 #include "text.h"
+#include "liquid.h"
 
 #include <algorithm>
 #include <chrono>
@@ -74,6 +79,41 @@ size_t glyphs(const std::string& pw) {
     return n;
 }
 
+// ---- estado mostrado no ecrã (só leitura de /sys; nada de processos) ----
+std::string readLine(const std::string& path) {
+    std::ifstream f(path);
+    std::string v;
+    std::getline(f, v);
+    return v;
+}
+// "Bateria 80 %" ou "" (sem bateria).
+std::string batteryText() {
+    DIR* d = opendir("/sys/class/power_supply");
+    if (!d) return "";
+    std::string out;
+    while (const dirent* e = readdir(d)) {
+        const std::string base = std::string("/sys/class/power_supply/") + e->d_name;
+        if (readLine(base + "/type") != "Battery" || readLine(base + "/scope") == "Device") continue;
+        const std::string cap = readLine(base + "/capacity");
+        if (!cap.empty()) { out = "Bateria " + cap + " %" + (readLine(base + "/status") == "Charging" ? " a carregar" : ""); break; }
+    }
+    closedir(d);
+    return out;
+}
+// "Ligado à rede" se alguma interface (que não lo) estiver up.
+std::string networkText() {
+    DIR* d = opendir("/sys/class/net");
+    if (!d) return "Sem rede";
+    bool up = false;
+    while (const dirent* e = readdir(d))
+        if (e->d_name[0] != '.' && std::strcmp(e->d_name, "lo") && readLine(std::string("/sys/class/net/") + e->d_name + "/operstate") == "up")
+            up = true;
+    closedir(d);
+    return up ? "Ligado à rede" : "Sem rede";
+}
+// Partículas só nas laterais: nunca por cima do relógio, do cartão nem das dicas.
+bool outsideCenter(int x, int screenW, int halfBand) { return x < screenW / 2 - halfBand || x > screenW / 2 + halfBand; }
+
 // ---- PAM ----
 struct ConvData { const char* password; };
 int conversation(int n, const pam_message** msg, pam_response** resp, void* data) {
@@ -101,6 +141,13 @@ bool authenticate(const std::string& user, const std::string& password) {
     return r == PAM_SUCCESS;
 }
 
+int selftestEcra(int& failures) {
+    auto check = [&](bool ok, const char* what) { std::printf("%s %s\n", ok ? "PASS" : "FAIL", what); failures += !ok; };
+    check(!outsideCenter(960, 1920, 320) && outsideCenter(100, 1920, 320) && outsideCenter(1800, 1920, 320),
+          "partículas fora da faixa central (texto e campo)");
+    check(networkText() == "Ligado à rede" || networkText() == "Sem rede", "estado da rede lido de /sys");
+    return failures;
+}
 int selftest() {
     int fail = 0, total = 0;
     auto check = [&](bool ok, const char* what) { ++total; std::printf("%s %s\n", ok ? "PASS" : "FAIL", what); fail += !ok; };
@@ -119,6 +166,7 @@ int selftest() {
     wipe(campo);
     check(campo.empty(), "palavra-passe apagada");
     check(!authenticate("utilizador-que-nao-existe-nigor", "x"), "PAM recusa utilizador inexistente");
+    { int f = 0; selftestEcra(f); fail += f; total += 2; }
     std::printf("SUMMARY %d PASS %d FAIL\n", total - fail, fail);
     return fail != 0;
 }
@@ -192,10 +240,44 @@ int main(int argc, char** argv) {
     else big = nigor_text::open(dpy, 20, true);
     const GC gc = XCreateGC(dpy, win, 0, nullptr);
     std::string pw, message;
-    bool checking = false;
+    bool checking = false, reveal = false;
+    const int depth = DefaultDepth(dpy, DefaultScreen(dpy));
+    Visual* visual = DefaultVisual(dpy, DefaultScreen(dpy));
+    // Fundo: o papel de parede deste ecrã, desfocado e escurecido (uma vez, ao bloquear).
+    const Pixmap backdrop = XCreatePixmap(dpy, win, mon.w, mon.h, depth);
+    nigor_liquid::Image wall = nigor_liquid::wallpaper(dpy, DefaultScreen(dpy), mon.x, mon.y, mon.w, mon.h);
+    if (wall.px.empty()) {
+        ember::rounded(dpy, backdrop, gc, 0, 0, mon.w, mon.h, 0, ember::color(dpy, t.bg));
+    } else {
+        nigor_liquid::boxBlur(wall, 28);
+        const auto base = nigor_glass::rgb(t.bg);
+        for (uint32_t& px : wall.px) px = nigor_liquid::pack(nigor_glass::over(base, 0.55, nigor_liquid::rgbOf(px)));
+        nigor_liquid::Glass shown;
+        shown.w = wall.w; shown.h = wall.h; shown.out = wall.px;
+        nigor_liquid::put(dpy, backdrop, gc, shown, visual, depth);
+    }
+    // Cartão do utilizador em vidro espesso (Material::Thick) sobre o fundo real.
+    const int cardW = 420, cardH = 236, cardX = (mon.w - cardW) / 2, cardY = mon.h / 2 + 10;
+    nigor_liquid::Glass card;
+    if (!wall.px.empty()) {
+        nigor_liquid::Image under{cardW, cardH, std::vector<uint32_t>((size_t)cardW * cardH)};
+        for (int yy = 0; yy < cardH; ++yy)
+            for (int xx = 0; xx < cardW; ++xx) under.px[(size_t)yy * cardW + xx] = wall.at(cardX + xx, cardY + yy);
+        nigor_liquid::Params cp = nigor_liquid::preset(nigor_liquid::Material::Thick);
+        cp.radius = 22;
+        nigor_liquid::build(card, under, cp, t, false);
+        nigor_liquid::light(card);
+    }
+    const std::string fullName = [&] {
+        std::string g = pwent->pw_gecos ? pwent->pw_gecos : "";
+        g = g.substr(0, g.find(','));
+        return g.empty() ? user : g;
+    }();
+    // Frame composto (fundo + cartão + texto): as partículas restauram a partir dele.
+    const Pixmap frame = XCreatePixmap(dpy, win, mon.w, mon.h, depth);
     auto paint = [&] {
-        const Pixmap buf = XCreatePixmap(dpy, win, mon.w, mon.h, DefaultDepth(dpy, DefaultScreen(dpy)));
-        ember::rounded(dpy, buf, gc, 0, 0, mon.w, mon.h, 0, ember::color(dpy, t.bg));
+        const Pixmap buf = frame;
+        XCopyArea(dpy, backdrop, buf, gc, 0, 0, mon.w, mon.h, 0, 0);
         auto centered = [&](const nigor_text::Font& f, const char* c, const std::string& s, int top) {
             XSetForeground(dpy, gc, ember::color(dpy, c));
             nigor_text::draw(dpy, buf, gc, f, (mon.w - nigor_text::width(dpy, f, s)) / 2, top + f.ascent, s);
@@ -209,32 +291,85 @@ int main(int argc, char** argv) {
         static const char* meses[] = {"janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto",
                                       "setembro", "outubro", "novembro", "dezembro"};
         std::snprintf(date, sizeof date, "%s, %d de %s", dias[lt.tm_wday], lt.tm_mday, meses[lt.tm_mon]);
-        int y = mon.h / 2 - big.height() - 80;
+        int y = cardY - big.height() - font.height() - s5 - 40;
         centered(big, t.text, hm, y);
         y += big.height() + s2;
         centered(font, t.textDim, date, y);
-        y += font.height() + s5 + s4;
-        centered(font, t.text, user, y);
+        // Cartão: vidro espesso (ou laca, sem papel de parede).
+        if (card.ready()) nigor_liquid::put(dpy, buf, gc, card, visual, depth, cardX, cardY);
+        else ember::rounded(dpy, buf, gc, cardX, cardY, cardW, cardH, r2, ember::color(dpy, t.surface));
+        // Avatar: círculo na cor de destaque com a inicial.
+        const int av = 64, ax = (mon.w - av) / 2, ay = cardY + s4;
+        XSetForeground(dpy, gc, ember::color(dpy, t.accentFill));
+        XFillArc(dpy, buf, gc, ax, ay, av, av, 0, 360 * 64);
+        const std::string initial = fullName.substr(0, nigor_text::step(fullName, 0));
+        XSetForeground(dpy, gc, ember::color(dpy, t.text));
+        nigor_text::draw(dpy, buf, gc, big.xft ? font : font, ax + (av - nigor_text::width(dpy, font, initial)) / 2,
+                         ay + (av - font.height()) / 2 + font.ascent, initial);
+        y = ay + av + s3;
+        centered(font, t.text, fullName, y);
         y += font.height() + s3;
         const int bw = 320, bh = font.height() + 2 * s3, bx = (mon.w - bw) / 2;
-        ember::rounded(dpy, buf, gc, bx, y, bw, bh, r1, ember::color(dpy, t.outline));
-        ember::rounded(dpy, buf, gc, bx + 1, y + 1, bw - 2, bh - 2, r1, ember::color(dpy, t.sunken));
-        // A fita: carmesim no campo, como o foco no resto do NigorOS.
-        XSetForeground(dpy, gc, ember::color(dpy, t.accent));
-        XFillRectangle(dpy, buf, gc, bx + 1, y + bh - 3, bw - 2, 2);
+        ember::rounded(dpy, buf, gc, bx, y, bw, bh, bh / 2, ember::color(dpy, t.outline));
+        ember::rounded(dpy, buf, gc, bx + 1, y + 1, bw - 2, bh - 2, bh / 2 - 1, ember::color(dpy, t.sunken));
+        XSetForeground(dpy, gc, ember::color(dpy, t.accent));   // a fita: foco no campo
+        XFillRectangle(dpy, buf, gc, bx + bh / 2, y + bh - 3, bw - bh, 2);
+        // Olho (Tab mostra/esconde): aberto = a mostrar.
+        const int ex = bx + bw - bh / 2 - 10, ey = y + bh / 2;
+        XSetForeground(dpy, gc, ember::color(dpy, reveal ? t.accent : t.textDim));
+        XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
+        XDrawArc(dpy, buf, gc, ex - 9, ey - 6, 18, 12, 0, 360 * 64);
+        XFillArc(dpy, buf, gc, ex - 3, ey - 3, 6, 6, 0, 360 * 64);
+        if (!reveal) XDrawLine(dpy, buf, gc, ex - 9, ey + 7, ex + 9, ey - 7);
+        XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
         const size_t n = std::min<size_t>(glyphs(pw), 24);
         if (checking) centered(small, t.textDim, "A verificar…", y + (bh - small.height()) / 2);
         else if (n == 0) centered(small, t.textDim, "Palavra-passe", y + (bh - small.height()) / 2);
+        else if (reveal) centered(font, t.text, pw, y + (bh - font.height()) / 2);
         else {
             const int dot = 8, gap = 6, w = static_cast<int>(n) * (dot + gap) - gap;
             XSetForeground(dpy, gc, ember::color(dpy, t.text));
             for (size_t i = 0; i < n; ++i) XFillArc(dpy, buf, gc, (mon.w - w) / 2 + static_cast<int>(i) * (dot + gap), y + (bh - dot) / 2, dot, dot, 0, 360 * 64);
         }
         y += bh + s3;
+        unsigned caps = 0;
+        XkbGetIndicatorState(dpy, XkbUseCoreKbd, &caps);
         if (!message.empty()) centered(small, t.error, message, y);
-        centered(small, t.textDim, "Enter desbloqueia · Esc limpa", mon.h - 60);
+        else if (caps & 1) centered(small, t.warn, "Caps Lock ativo", y);
+        // Rodapé: estado real (rede, bateria) e as teclas.
+        std::string status = networkText();
+        if (const std::string bat = batteryText(); !bat.empty()) status += "  ·  " + bat;
+        centered(small, t.textDim, status, mon.h - 86);
+        centered(small, t.textDim, "Enter desbloqueia · Tab mostra a palavra-passe · Esc limpa", mon.h - 60);
         XCopyArea(dpy, buf, win, gc, 0, 0, mon.w, mon.h, mon.x - all.x, mon.y - all.y);
-        XFreePixmap(dpy, buf);
+        XFlush(dpy);
+    };
+    // Partículas Red Velvet: pontos de luz lentos nas laterais (nunca sobre o texto).
+    // Movimento normal = ligadas; reduzido ou desligado = sem partículas.
+    struct Dot { double x, y, vy, phase, r; };
+    std::vector<Dot> dots;
+    const bool particles = motion() == Motion::Normal && !wall.px.empty();
+    std::mt19937 rng(static_cast<unsigned>(time(nullptr)));
+    auto spawn = [&](Dot& d, bool anywhere) {
+        std::uniform_real_distribution<double> ux(0, mon.w), uy(0, mon.h), uv(6, 18), up(0, 6.28), ur(1.2, 2.6);
+        do d.x = ux(rng); while (!outsideCenter((int)d.x, mon.w, cardW / 2 + 40));
+        d.y = anywhere ? uy(rng) : mon.h + 8;
+        d.vy = uv(rng); d.phase = up(rng); d.r = ur(rng);
+    };
+    if (particles) { dots.resize(22); for (Dot& d : dots) spawn(d, true); }
+    const unsigned long glowHi = ember::color(dpy, t.accent), glowLo = ember::color(dpy, t.accentFill);
+    auto tickParticles = [&](double dt) {
+        for (Dot& d : dots) {
+            const int ox = (int)d.x - 4, oy = (int)d.y - 4;
+            XCopyArea(dpy, frame, win, gc, ox, oy, 9, 9, ox + mon.x - all.x, oy + mon.y - all.y);   // apaga o ponto antigo
+            d.y -= d.vy * dt;
+            d.phase += dt * 1.3;
+            if (d.y < -8) spawn(d, false);
+            const double glow = 0.5 + 0.5 * std::sin(d.phase);
+            XSetForeground(dpy, gc, glow > 0.55 ? glowHi : glowLo);
+            const int r = (int)std::lround(d.r * (0.7 + 0.3 * glow));
+            XFillArc(dpy, win, gc, (int)d.x - r + mon.x - all.x, (int)d.y - r + mon.y - all.y, 2 * r, 2 * r, 0, 360 * 64);
+        }
         XFlush(dpy);
     };
     paint();
@@ -251,7 +386,9 @@ int main(int argc, char** argv) {
                 KeySym ks = 0;
                 const int n = XLookupString(&e.xkey, b, sizeof b, &ks, nullptr);
                 message.clear();
+                if (ks == XK_Tab) { reveal = !reveal; paint(); continue; }
                 if (ks == XK_Return || ks == XK_KP_Enter) {
+                    reveal = false;
                     if (pw.empty()) continue;
                     checking = true; paint();
                     const bool ok = authenticate(user, pw);
@@ -259,7 +396,7 @@ int main(int argc, char** argv) {
                     checking = false;
                     if (ok) { locked = false; break; }
                     message = "Palavra-passe incorreta.";
-                } else if (ks == XK_Escape || ((e.xkey.state & ControlMask) && (ks == XK_u || ks == XK_U))) wipe(pw);
+                } else if (ks == XK_Escape || ((e.xkey.state & ControlMask) && (ks == XK_u || ks == XK_U))) { wipe(pw); reveal = false; }
                 else if (ks == XK_BackSpace) backspace(pw);
                 else if (n > 0 && !(e.xkey.state & ControlMask)) {
                     const std::string u = latin1ToUtf8(b, n);
@@ -276,13 +413,21 @@ int main(int argc, char** argv) {
         std::tm lt{};
         localtime_r(&tt, &lt);
         if (lt.tm_min != lastMinute) { lastMinute = lt.tm_min; paint(); }
+        if (particles) {
+            static auto last = std::chrono::steady_clock::now();
+            const auto nowP = std::chrono::steady_clock::now();
+            const double dt = std::chrono::duration<double>(nowP - last).count();
+            if (dt >= 0.066) { last = nowP; tickParticles(dt); }
+        }
         pollfd p{ConnectionNumber(dpy), POLLIN, 0};
-        poll(&p, 1, 250);
+        poll(&p, 1, particles ? 66 : 250);
         while (waitpid(-1, nullptr, WNOHANG) > 0) {}
     }
     wipe(pw);
     XUngrabKeyboard(dpy, CurrentTime);
     XUngrabPointer(dpy, CurrentTime);
+    XFreePixmap(dpy, frame);
+    XFreePixmap(dpy, backdrop);
     XDestroyWindow(dpy, win);
     XCloseDisplay(dpy);
     return 0;

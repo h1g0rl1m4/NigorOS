@@ -3,3 +3,7 @@ nigor-v0.2.4-preview.1 (pacote cybersafe-assistant-nigor 0.2.4-2, commit
 b1f38b134623c7b36273526f1050078a2c07cb36), sha256
 afe3ec775f1cec82d3dee086aaca09861f9735315bbac08fbdc6daaa190f4831.
 Não editar aqui: o código Nigor está em src/security/. Para atualizar, copiar de novo do pacote.
+
+Publicação (2/12/2026): em docs/ o nome pessoal do destinatário foi substituído por
+«responsável do NigorOS» (pedido do responsável). LICENSE (MIT, © 2026 Caio Amorim)
+copiada de /usr/share/licenses/cybersafe-assistant-nigor/LICENSE do pacote instalado.

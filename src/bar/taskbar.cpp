@@ -18,6 +18,7 @@
 // (propriedade, ficheiro do tema ou substituto) — instrumentação de teste,
 // necessária para saber o que a barra escolheu sem inferir dos píxeis.
 #include <X11/Xlib.h>
+#include <X11/keysym.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/Xrender.h>
@@ -783,10 +784,28 @@ std::string readSmallFile(const std::string& path) {
     while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back();
     return v;
 }
+// Uma torre nao tem bateria para mostrar, mesmo que o firmware exponha um BAT*
+// (UPS/UPS USB-C). SMBIOS chassis_type 3..7, 23..25, 28..32, 35 e 36 sao
+// maquinas de secretaria. NIGOR_CHASSIS_TYPE forca o valor (ensaio).
+int chassisType() {
+    const char* env = std::getenv("NIGOR_CHASSIS_TYPE");
+    if (env && *env) return std::atoi(env);
+    return std::atoi(readSmallFile("/sys/class/dmi/id/chassis_type").c_str());
+}
+bool desktopChassis() {
+    switch (chassisType()) {
+        case 3: case 4: case 5: case 6: case 7:
+        case 23: case 24: case 25:
+        case 28: case 29: case 31: case 32:
+        case 35: case 36: return true;
+        default: return false;
+    }
+}
 Battery readBattery() {
     // NIGOR_POWER_SUPPLY: só para ensaio (uma pasta com BAT0/{type,capacity,status}).
     const char* env = std::getenv("NIGOR_POWER_SUPPLY");
     const std::string root = env && *env == '/' ? env : "/sys/class/power_supply";
+    if (!(env && *env == '/') && desktopChassis()) return {};   // torre: sem bateria
     DIR* d = opendir(root.c_str());
     if (!d) return {};
     Battery b;
@@ -872,6 +891,37 @@ void loadSecurityIcon() {
 }
 bool boxHit(const HitBox& b, int x) {
     return b.w > 0 && x >= b.x && x < b.x + b.w;
+}
+
+// O menu Iniciar e override-redirect e nao coopera pelo _NIGOR_BAR_HOLD. Para o
+// toggle procuramos a janela mapeada e mandamos-lhe Escape, que e o caminho de
+// saida que ele ja implementa (o mesmo que a tecla faz).
+bool closeStartMenu() {
+    Window rr = None, pr = None, *children = nullptr;
+    unsigned int count = 0;
+    if (!XQueryTree(dpy, RootWindow(dpy, scr), &rr, &pr, &children, &count)) return false;
+    bool closed = false;
+    for (unsigned int i = 0; i < count && !closed; ++i) {
+        XClassHint hint{};
+        if (!XGetClassHint(dpy, children[i], &hint)) continue;
+        const bool isMenu = hint.res_name && !std::strcmp(hint.res_name, "nigor-menu");
+        if (hint.res_name) XFree(hint.res_name);
+        if (hint.res_class) XFree(hint.res_class);
+        if (!isMenu) continue;
+        XWindowAttributes attrs{};
+        if (!XGetWindowAttributes(dpy, children[i], &attrs)) continue;
+        if (attrs.map_state != IsViewable) continue;
+        XKeyEvent ke{};
+        ke.type = KeyPress; ke.display = dpy; ke.window = children[i];
+        ke.root = RootWindow(dpy, scr); ke.subwindow = None;
+        ke.time = CurrentTime; ke.x = 0; ke.y = 0; ke.x_root = 0; ke.y_root = 0;
+        ke.same_screen = True; ke.keycode = XKeysymToKeycode(dpy, XK_Escape); ke.state = 0;
+        XSendEvent(dpy, children[i], True, KeyPressMask, reinterpret_cast<XEvent*>(&ke));
+        XFlush(dpy);
+        closed = true;
+    }
+    if (children) XFree(children);
+    return closed;
 }
 
 void launchDetached(const char* path, const char* argv0) {
@@ -1253,11 +1303,10 @@ void drawBar() {
     if (gSurf.liquid && (gLiquidStale || gLiquid.w != screenW || gLiquid.h != barH)) {
         // Pílula flutuante: refrata o papel de parede que fica por trás da barra.
         gLiquidStale = false;
-        nigor_liquid::Params lp;
+        nigor_liquid::Params lp = nigor_liquid::preset(nigor_liquid::Material::Clear);
         lp.inset = std::max(3, barH / 9);
         lp.radius = (barH - 2 * lp.inset) / 2.0;
-        lp.bezel = std::min(14.0, lp.radius);
-        lp.thickness = 12;
+        lp.bezel = std::min(lp.bezel, lp.radius);
         const int wy = barY + (barPos == "top" ? 0 : screenH - barH);
         nigor_liquid::Image back = nigor_liquid::wallpaper(dpy, scr, barX, wy, screenW, barH);
         if (back.px.empty()) back = {screenW, barH, std::vector<uint32_t>((size_t)screenW * barH, pixelToRgb(cBg))};
@@ -1562,7 +1611,7 @@ void drawBar() {
     }
     // Seta da bandeja: um chevron para cima, do tamanho de meio ícone.
     gTrayBox = {0, 0};
-    if (gTrayCount > 0) {
+    if (gTrayCount > 0 || access(NIGOR_TRAY_EXECUTABLE, X_OK) == 0) {
         const int aw = wifiW / 2, cx = rx - aw / 2, cy = barH / 2;
         gTrayBox = {rx - aw - 4, aw + 8};
         XSetForeground(dpy, gc, cText);
@@ -1635,6 +1684,80 @@ void setAutoHidden(bool hidden) {
     updateBarGeometry();
 }
 
+// Popups ancorados na barra (menu Iniciar, painel de som/rede) impedem o
+// auto-hide. Duas fontes: o contrato _NIGOR_BAR_HOLD (menus que cooperam) e a
+// classe X11 das janelas mapeadas (cobre o menu instalado, cujo fonte nao temos).
+Atom aHold = None;
+// Pedido externo de "mostra a barra" (tecla Windows com a barra escondida).
+Atom aShowRequest = None;
+bool holdWindowGone = false;
+int holdProbeError(Display*, XErrorEvent* ev) {
+    if (ev->error_code == BadWindow) holdWindowGone = true;
+    return 0;
+}
+
+// O menu Iniciar aberto (seleção _NIGOR_MENU_S0 com dono; ver a máquina de estados
+// em src/menu/menu.cpp). Um menu morto perde a seleção sozinho: nunca fica preso.
+Atom aMenuSel = None, aMenuState = None;
+bool menuOpen() { return aMenuSel != None && XGetSelectionOwner(dpy, aMenuSel) != None; }
+
+bool popupHoldActive() {
+    if (menuOpen()) return true;
+    if (aHold == None) return false;
+    Atom got; int fmt; unsigned long n = 0, after = 0; unsigned char* p = nullptr;
+    Window holder = None;
+    if (XGetWindowProperty(dpy, RootWindow(dpy, scr), aHold, 0, 1, False, XA_WINDOW,
+                           &got, &fmt, &n, &after, &p) != Success) return false;
+    if (p) {
+        if (got == XA_WINDOW && fmt == 32 && n == 1) holder = *reinterpret_cast<Window*>(p);
+        XFree(p);
+    }
+    if (holder == None) return false;
+    XWindowAttributes attrs{};
+    holdWindowGone = false;
+    XErrorHandler prev = XSetErrorHandler(holdProbeError);
+    const bool alive = XGetWindowAttributes(dpy, holder, &attrs) != 0;
+    XSetErrorHandler(prev);
+    if (!alive || holdWindowGone) {
+        XDeleteProperty(dpy, RootWindow(dpy, scr), aHold);
+        return false;
+    }
+    return attrs.map_state == IsViewable;
+}
+
+Window listWin = 0;   // lista de janelas agrupadas (aberta pelo botão de um grupo)
+// Qualquer popup override-redirect visível encostado à barra (menu, som, rede,
+// bandeja, relógio, bateria, CyberSafe...) conta como "rato na barra". Recuperado
+// da execução 6 de 18/11, cujo fonte se perdeu: só o binário em ~/.local/bin o tinha.
+bool popupWindowMapped() {
+    Window rr = None, pr = None, *children = nullptr;
+    unsigned int count = 0;
+    if (!XQueryTree(dpy, RootWindow(dpy, scr), &rr, &pr, &children, &count)) return false;
+    bool found = false;
+    const int barTop = barY + (barPos == "top" ? 0 : screenH - barH);
+    for (unsigned int i = 0; i < count && !found; ++i) {
+        const Window w = children[i];
+        if (w == barWin || w == tipWin || w == listWin) continue;   // as da própria barra
+        XWindowAttributes attrs{};
+        holdWindowGone = false;
+        XErrorHandler prev = XSetErrorHandler(holdProbeError);
+        const bool got = XGetWindowAttributes(dpy, w, &attrs) != 0;
+        XSetErrorHandler(prev);
+        // Uma janela solta (ou gerida pelo WM, como o painel de rede antigo) não
+        // pode travar o auto-hide para sempre: só popups override-redirect.
+        if (!got || holdWindowGone || attrs.map_state != IsViewable || !attrs.override_redirect) continue;
+        // Os anéis invisíveis de redimensionamento do WM (InputOnly) de uma janela maximizada
+        // passam uns px por baixo da barra: não são popups. Nem o é nada com mais de 3/4 da altura.
+        if (attrs.c_class == InputOnly || attrs.height > screenH * 3 / 4) continue;
+        const int left = attrs.x, right = attrs.x + attrs.width, top = attrs.y, bottom = attrs.y + attrs.height;
+        if (right <= barX || left >= barX + screenW) continue;   // tem de se sobrepor à barra na horizontal
+        found = barPos == "top" ? (top >= barTop + barH - 8 && top <= barTop + barH + 48)
+                                : (bottom <= barTop + 8 && bottom >= barTop - 48);
+    }
+    if (children) XFree(children);
+    return found;
+}
+
 void updateAutoHide() {
     if (probeMode) return;
     if (!autoHide) {
@@ -1662,6 +1785,10 @@ void updateAutoHide() {
         autoHideAwayTiming = true;
         autoHideAwaySince = now;
     } else if (now - autoHideAwaySince >= std::chrono::milliseconds(150)) {
+        const bool held = popupHoldActive() || popupWindowMapped();
+        if (getenv("NIGOR_BAR_DEBUG_HOLD"))
+            fprintf(stderr, "hold: %s\n", held ? "suppress" : "hide");
+        if (held) return;
         setAutoHidden(true);
     }
 }
@@ -1767,6 +1894,14 @@ void updateBarGeometry() {
         XChangeProperty(dpy, barWin, aStrut, XA_CARDINAL, 32, PropModeReplace,
                         (unsigned char*)simple, 4);
     }
+    if (!probeMode && !gSecondary) {
+        // Geometria real da barra (recuperado de 18/11): a altura desenhada é
+        // >= gBar.minHeight da tipografia, por isso quem ancora popups (menu) e o
+        // WM (área útil) leem-na daqui em vez do settings.conf.
+        long rect[4] = {barX, hidden ? rootH : y, screenW, barH};
+        XChangeProperty(dpy, RootWindow(dpy, scr), XInternAtom(dpy, "_NIGOR_BAR_RECT", False), XA_CARDINAL, 32,
+                        PropModeReplace, reinterpret_cast<unsigned char*>(rect), 4);
+    }
     if (hidden || probeMode) {
         // Sem barra visível não há botão sob o rato: a pré-visualização sai do ecrã.
         updateTooltip(-2);
@@ -1778,7 +1913,7 @@ void restoreOrFocusWindow(Window w);
 
 // Lista das janelas de um grupo, acima do botão. Enquanto está aberta agarra o
 // ponteiro: um clique numa linha escolhe a janela, um clique fora fecha.
-Window listWin = 0;
+// listWin: declarada antes do popupWindowMapped
 std::vector<Window> listWins;
 int listHover = -1, listRowH = 0, listW = 0;
 void closeGroupList() {
@@ -2176,6 +2311,16 @@ int runSelfTest() {
         int fresh = 100;
         check(batteryAlert(parseBattery("3", "Discharging"), fresh) == 5, "bateria: abaixo de 5 % avisa o 5 %");
     }
+    {   // Bateria só em portáteis (recuperado de 18/11): torres não mostram BAT* de UPS
+        setenv("NIGOR_CHASSIS_TYPE", "3", 1);
+        const bool tower3 = desktopChassis();
+        setenv("NIGOR_CHASSIS_TYPE", "7", 1);
+        const bool tower7 = desktopChassis();
+        setenv("NIGOR_CHASSIS_TYPE", "10", 1);
+        const bool laptop = !desktopChassis();
+        unsetenv("NIGOR_CHASSIS_TYPE");
+        check(tower3 && tower7 && laptop, "bateria: chassis 3 e 7 = secretária, 10 = portátil");
+    }
     {   // Liquid Glass (liquid.h): física do rebordo, geometria e legibilidade
         namespace L = nigor_liquid;
         const L::Params p;
@@ -2208,6 +2353,19 @@ int runSelfTest() {
         L::Glass a;
         L::build(a, half, p, tk, true);
         check((a.pixel(0, 0) >> 24) == 0 && (a.pixel(60, 40) >> 24) == 255, "liquid ARGB: canto transparente, centro opaco");
+        using M = L::Material;
+        check(L::preset(M::Clear).alphaFloor < L::preset(M::Regular).alphaFloor &&
+                  L::preset(M::Regular).alphaFloor < L::preset(M::Thick).alphaFloor,
+              "materiais: Clear mais fino que Regular, Regular mais fino que Thick");
+        bool legivel = true;
+        for (M m : {M::Clear, M::Regular, M::Thick, M::Control, M::Notification}) {
+            L::Glass mg;
+            L::build(mg, half, L::preset(m), tk, false);
+            for (int y = 24; y < mg.h - 24; y += 4)
+                for (int x = 24; x < mg.w - 24; x += 4)
+                    legivel = legivel && nigor_glass::contrast(nigor_glass::rgb(tk.text), L::rgbOf(mg.pixel(x, y))) >= 4.5;
+        }
+        check(legivel, "materiais: os cinco mantêm o texto >= 4.5:1 sobre branco e preto");
         L::light(g);
         // Luz a -60° (cima-esquerda): a aresta de cima-esquerda brilha mais que a de baixo-direita.
         const auto lum = [&](int x, int y) { return nigor_glass::luminance(L::rgbOf(g.pixel(x, y))); };
@@ -2286,6 +2444,10 @@ int main(int argc, char** argv) {
     }
     aHidden = XInternAtom(dpy, gSecondary ? nigor_display::barHiddenName({gMonX, gMonY, 1, 1}).c_str()
                                           : "_NIGOR_BAR_HIDDEN", False);
+    aHold = XInternAtom(dpy, "_NIGOR_BAR_HOLD", False);
+    aMenuSel = XInternAtom(dpy, "_NIGOR_MENU_S0", False);
+    aMenuState = XInternAtom(dpy, "_NIGOR_MENU_STATE", False);
+    aShowRequest = XInternAtom(dpy, "_NIGOR_BAR_SHOW", False);
     const auto initial = barMonitor();
     screenW=initial.w; screenH=initial.h; barX=initial.x; barY=initial.y;
     randrBase=nigor_display::subscribe(dpy);
@@ -2366,6 +2528,22 @@ int main(int argc, char** argv) {
                 ev.xproperty.window == RootWindow(dpy, scr) &&
                 ev.xproperty.atom == aHidden)
                 updateBarGeometry();
+            // Um popup que reserva a barra (menu aberto pela tecla Windows com a barra
+            // escondida) também a mostra: o nigor-hotkeys instalado não sabe pedir.
+            if (ev.type == PropertyNotify && ev.xproperty.window == RootWindow(dpy, scr) &&
+                (ev.xproperty.atom == aHold || ev.xproperty.atom == aMenuState) &&
+                ev.xproperty.state == PropertyNewValue && autoHide && barHidden() && popupHoldActive()) {
+                autoHideAwayTiming = false;
+                setAutoHidden(false);
+                dirty = true;
+            }
+            if (ev.type == PropertyNotify &&
+                ev.xproperty.window == RootWindow(dpy, scr) &&
+                ev.xproperty.atom == aShowRequest) {
+                autoHideAwayTiming = false;
+                setAutoHidden(false);
+                dirty = true;
+            }
             if (ev.type == PropertyNotify && ev.xproperty.window == RootWindow(dpy, scr) &&
                 (ev.xproperty.atom == aCurDesktop || ev.xproperty.atom == aNumDesktops))
                 dirty = true;
@@ -2448,8 +2626,9 @@ int main(int argc, char** argv) {
                 } else if (boxHit(gMediaBox, ev.xbutton.x)) {
                     gMedia.command("PlayPause");
                 } else if (ev.xbutton.x < startW) {
-                    // lançar menu (mesmo mecanismo do hotkey super)
-                    launchDetached("/nigor/bin/nigor-menu", "nigor-menu");
+                    // Emblema: abre o menu; se ja estiver aberto, fecha-o (toggle).
+                    if (!closeStartMenu())
+                        launchDetached("/nigor/bin/nigor-menu", "nigor-menu");
                 } else if (boxHit(gSpeakerBox, ev.xbutton.x)) {
                     // som: painel de volume, como no ELF original
                     launchAnchoredMixer();

@@ -52,7 +52,44 @@ struct Params {
     double specular = 0.95;  // intensidade da luz no rebordo
     double lightDeg = -60;   // direção da luz (graus; -90 = de cima)
     double inset = 0;        // margem à volta do vidro (a barra flutuante)
+    double alphaFloor = 0.25;   // opacidade mínima do tom (o material nunca fica mais fino)
 };
+
+// ---- Materiais com nome: o mesmo vidro em todo o sistema ----
+// Segue as regras da Apple (HIG «Materials»): vidro só na camada funcional
+// (barras, menus, painéis por cima do conteúdo); a camada de conteúdo
+// (Definições, explorador, terminal, editor) fica sólida. «Regular» para texto
+// abundante (mais opaco); «Clear» para pouco texto sobre conteúdo rico (mais
+// fino, com escurecimento quando o fundo é claro — aqui medido, não fixo em 35 %).
+enum class Material {
+    Clear,         // barra de tarefas, Activity Bar
+    Regular,       // menu Iniciar, controlos rápidos, centro de notificações, menus de contexto
+    Thick,         // alertas, cartão do ecrã de bloqueio
+    Control,       // sliders e toggles no estado ativo
+    Notification,  // notificações pequenas
+};
+inline Params preset(Material m) {
+    Params p;
+    switch (m) {
+        case Material::Clear:
+            p.blur = 10; p.saturation = 1.45; p.thickness = 12; p.bezel = 14; p.specular = 0.85; p.alphaFloor = 0.25;
+            break;
+        case Material::Regular:
+            p.blur = 14; p.saturation = 1.35; p.thickness = 22; p.bezel = 20; p.specular = 0.95; p.alphaFloor = 0.55;
+            break;
+        case Material::Thick:
+            p.blur = 18; p.saturation = 1.2; p.thickness = 16; p.bezel = 16; p.specular = 0.7; p.alphaFloor = 0.75;
+            break;
+        case Material::Control:
+            p.blur = 6; p.saturation = 1.5; p.thickness = 8; p.bezel = 8; p.specular = 1.0; p.alphaFloor = 0.40;
+            p.radius = 12;
+            break;
+        case Material::Notification:
+            p.blur = 12; p.saturation = 1.35; p.thickness = 14; p.bezel = 14; p.specular = 0.8; p.alphaFloor = 0.60;
+            break;
+    }
+    return p;
+}
 
 // ---- puro (testado) ----
 inline double profile(double x) {
@@ -171,7 +208,7 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
     const int sx = std::max(1, g.w / 24), sy = std::max(1, g.h / 24);
     for (int y = 0; y < g.h; y += sy)
         for (int x = 0; x < g.w; x += sx) samples.push_back(rgbOf(g.back.at(x, y)));
-    g.alpha = std::max(0.25, nigor_glass::minAlpha(g.tint, {nigor_glass::rgb(t.text)}, samples));
+    g.alpha = std::max(p.alphaFloor, nigor_glass::minAlpha(g.tint, {nigor_glass::rgb(t.text)}, samples));
     g.dim = nigor_glass::legibleDim(t, g.alpha, samples);
     g.out.assign((size_t)g.w * g.h, 0);
     g.rim.clear();

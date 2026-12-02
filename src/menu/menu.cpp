@@ -766,11 +766,107 @@ void draw() {
     XFlush(dpy);
 }
 
+// ---- máquina de estados do menu: CLOSED → OPENING → OPEN → CLOSING → CLOSED ----
+// Uma só instância: quem tem a seleção _NIGOR_MENU_S0 é o menu aberto. Uma segunda
+// instância (tecla Windows de novo, emblema, repetição) pede-lhe para fechar e sai:
+// é isso que faz o toggle sem temporizadores. O estado é publicado na raiz em
+// _NIGOR_MENU_STATE (1 OPENING, 2 OPEN, 3 CLOSING); sem dono da seleção é CLOSED,
+// mesmo que um menu morto tenha deixado a propriedade (a barra confia na seleção).
+enum MenuState { kClosed = 0, kOpening = 1, kOpen = 2, kClosing = 3 };
+Atom aMenuSel = None, aMenuToggle = None, aMenuState = None;
+Window selWin = None;
+int winX = 0, winY = 0;   // posição final do menu (para a animação de fecho)
+void setMenuState(MenuState st) {
+    if (st == kClosed) XDeleteProperty(dpy, root, aMenuState);
+    else {
+        const unsigned long v = st;
+        XChangeProperty(dpy, root, aMenuState, XA_CARDINAL, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char*>(&v), 1);
+    }
+    XFlush(dpy);
+}
+// true = este processo é o menu; false = havia um aberto e já lhe foi pedido que fechasse.
+bool claimMenu() {
+    aMenuSel = XInternAtom(dpy, "_NIGOR_MENU_S0", False);
+    aMenuToggle = XInternAtom(dpy, "_NIGOR_MENU_TOGGLE", False);
+    aMenuState = XInternAtom(dpy, "_NIGOR_MENU_STATE", False);
+    if (const Window owner = XGetSelectionOwner(dpy, aMenuSel); owner != None) {
+        XEvent e{};
+        e.xclient.type = ClientMessage;
+        e.xclient.window = owner;
+        e.xclient.message_type = aMenuToggle;
+        e.xclient.format = 32;
+        XSendEvent(dpy, owner, False, NoEventMask, &e);
+        XFlush(dpy);
+        return false;
+    }
+    selWin = XCreateSimpleWindow(dpy, root, -1, -1, 1, 1, 0, 0, 0);
+    XSelectInput(dpy, selWin, PropertyChangeMask);
+    XSetSelectionOwner(dpy, aMenuSel, selWin, CurrentTime);
+    if (XGetSelectionOwner(dpy, aMenuSel) != selWin) return false;   // outro ganhou a corrida
+    setMenuState(kOpening);
+    return true;
+}
+
+// ---- estado partilhado com a barra (recuperado de 18/11) ----
+Window previousActive = None;   // janela ativa antes de abrir o menu
+Window readWindowProp(Window w, const char* name) {
+    Atom got; int fmt = 0; unsigned long n = 0, after = 0; unsigned char* p = nullptr;
+    Window v = None;
+    if (XGetWindowProperty(dpy, w, XInternAtom(dpy, name, False), 0, 1, False, XA_WINDOW, &got, &fmt, &n,
+                           &after, &p) == Success && p) {
+        if (got == XA_WINDOW && fmt == 32 && n == 1) v = *reinterpret_cast<Window*>(p);
+        XFree(p);
+    }
+    return v;
+}
+// Altura real da barra (_NIGOR_BAR_RECT): pode ser maior que a do settings.conf
+// (gBar.minHeight da tipografia); ancorar pela config punha o menu sobre a barra.
+int barEffectiveHeight(int configured) {
+    Atom got; int fmt = 0; unsigned long n = 0, after = 0; unsigned char* p = nullptr;
+    int height = configured;
+    if (XGetWindowProperty(dpy, root, XInternAtom(dpy, "_NIGOR_BAR_RECT", False), 0, 4, False, XA_CARDINAL, &got,
+                           &fmt, &n, &after, &p) == Success && p) {
+        const auto* v = reinterpret_cast<unsigned long*>(p);
+        if (got == XA_CARDINAL && fmt == 32 && n == 4 && v[3] >= 18 && v[3] <= 200) height = (int)v[3];
+        XFree(p);
+    }
+    return height;
+}
+void draw();
+// Fechar sem abrir nada: CLOSING (desce e a lente perde força), devolve o foco à
+// janela que estava ativa e CLOSED. Com o movimento desligado é imediato.
+int closeMenu() {
+    setMenuState(kClosing);
+    const int ms = nigor_appearance::motionMs(nigor_appearance::kMotionFast, nigor_appearance::motion());
+    if (ms > 0 && win && !probe) {
+        using clock = std::chrono::steady_clock;
+        const auto start = clock::now();
+        for (;;) {
+            const auto f0 = clock::now();
+            const double t = std::chrono::duration<double, std::milli>(f0 - start).count() / ms;
+            if (t >= 1) break;
+            const double e = nigor_appearance::easeInCubic(t);
+            lensStrength = 1 - 0.6 * e;
+            XMoveWindow(dpy, win, winX, winY + (int)std::lround(24 * e));
+            draw();
+            XSync(dpy, False);
+            const double used = std::chrono::duration<double, std::milli>(clock::now() - f0).count();
+            if (used < 16) usleep((useconds_t)((16 - used) * 1000));
+        }
+        XUnmapWindow(dpy, win);
+    }
+    if (previousActive != None && previousActive != win) XSetInputFocus(dpy, previousActive, RevertToPointerRoot, CurrentTime);
+    setMenuState(kClosed);
+    return 0;
+}
+
 // ---- ações ----
 void launch(const App& a) {
     if (probe) { std::fprintf(stderr, "probe: abriria '%s'\n", a.name.c_str()); std::exit(0); }
     // Sem esperar: o programa fica independente do menu (que sai a seguir).
     std::string cmd = a.terminal ? "xterm -e " + a.exec : a.exec;
+    setMenuState(kClosed);   // abrir uma aplicação fecha o menu (sem animação: a app já vem)
     if (fork() == 0) {
         setsid();
         execl("/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr);
@@ -912,6 +1008,7 @@ int main(int argc, char** argv) {
     if (!dpy) { std::fprintf(stderr, "nigor-menu: sem X\n"); return 1; }
     scr = DefaultScreen(dpy);
     root = RootWindow(dpy, scr);
+    if (!probe && !claimMenu()) return 0;   // já havia um menu: pediu-lhe para fechar (toggle)
     nigor_icon::gColorDisplay = dpy;
     XSetErrorHandler(xError);
     aScreenshotRegistry = XInternAtom(dpy, screenshot_shortcuts::registry, False);
@@ -944,6 +1041,8 @@ int main(int argc, char** argv) {
 
     int barH = std::atoi(cfg("height").c_str());
     if (barH <= 0) barH = 30;
+    barH = barEffectiveHeight(barH);
+    previousActive = readWindowProp(root, "_NET_ACTIVE_WINDOW");
     const auto place = [&](int& x, int& y) {
         const auto m = nigor_display::primary(dpy);
         mw = std::min(460 + 2 * (px - 13) * 8, m.w - 16);
@@ -953,8 +1052,9 @@ int main(int argc, char** argv) {
     };
     int x = 0, y = 0;
     place(x, y);
+    winX = x; winY = y;
     // Liquid Glass: lê o ecrã por trás do menu antes de o abrir e refrata-o.
-    nigor_liquid::Params lens;
+    nigor_liquid::Params lens = nigor_liquid::preset(nigor_liquid::Material::Regular);
     double buildMs = 0;
     if (surf.liquid) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -991,12 +1091,21 @@ int main(int argc, char** argv) {
     // Abertura (perfil premium): sobe 24 px em 260 ms e a lente entra com mais
     // força e assenta como uma mola. Sem fade por _NET_WM_WINDOW_OPACITY: com o
     // picom, mudá-la a cada frame parou o Xorg 1,2 s (medido).
-    const bool animateOpen = surf.animate && liquid.ready();
+    const auto motion = nigor_appearance::motion();
+    const bool reducedMotion = motion == nigor_appearance::Motion::Reduced;
+    const double openMs = nigor_appearance::motionMs(nigor_appearance::kMotionBase, motion);
+    const bool animateOpen = surf.animate && liquid.ready() && openMs > 0;
     if (animateOpen) {
         XMoveWindow(dpy, win, x, y + 24);
         draw();   // aquece: ícones lidos do disco antes do 1.º frame, não durante a animação
     }
     XMapRaised(dpy, win);
+    // Enquanto o menu existir a barra não se esconde (a barra valida e limpa a reserva).
+    {
+        const unsigned long self = win;
+        XChangeProperty(dpy, root, XInternAtom(dpy, "_NIGOR_BAR_HOLD", False), XA_WINDOW, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char*>(&self), 1);
+    }
     if (!probe && !grabMenu()) {
         std::fprintf(stderr, "nigor-menu: nao foi possivel capturar teclado/rato\n");
         return 1;
@@ -1008,10 +1117,10 @@ int main(int argc, char** argv) {
         const auto start = clock::now();
         for (;;) {
             const auto f0 = clock::now();
-            const double t = std::chrono::duration<double, std::milli>(f0 - start).count() / 260.0;
+            const double t = std::chrono::duration<double, std::milli>(f0 - start).count() / openMs;
             if (t >= 1) break;
-            const double e = 1 - std::pow(1 - t, 3);   // ease-out cúbico
-            lensStrength = 1 + 1.2 * std::exp(-6 * t) * std::cos(10 * t);
+            const double e = nigor_appearance::easeOutCubic(t);
+            lensStrength = reducedMotion ? 1.0 : nigor_appearance::springSettle(t);
             XMoveWindow(dpy, win, x, y + (int)std::lround(24 * (1 - e)));
             draw();
             XSync(dpy, False);
@@ -1023,6 +1132,7 @@ int main(int argc, char** argv) {
         lensStrength = 1;
         XMoveWindow(dpy, win, x, y);
     }
+    setMenuState(kOpen);
     const auto d0 = std::chrono::steady_clock::now();
     draw();
     XSync(dpy, False);
@@ -1055,6 +1165,8 @@ int main(int argc, char** argv) {
     for (;;) {
         XEvent ev;
         XNextEvent(dpy, &ev);
+        if (ev.type == ClientMessage && ev.xclient.message_type == aMenuToggle) return closeMenu();
+        if (ev.type == SelectionClear && ev.xselectionclear.selection == aMenuSel) return 0;
         if (nigor_display::changed(dpy, ev, randrBase)) {
             // shortcut: o vidro líquido foi medido para a posição antiga; com outro ecrã o menu
             // passa a sólido até reabrir (reler o fundo exigiria esconder a janela).
@@ -1096,8 +1208,10 @@ int main(int argc, char** argv) {
                 draw();
                 continue;
             }
+            // A tecla Windows fecha (o menu agarra o teclado: o nigor-hotkeys não a vê).
+            if (ks == XK_Super_L || ks == XK_Super_R) return closeMenu();
             if (ks == XK_Escape) {
-                if (query.empty()) return 0;
+                if (query.empty()) return closeMenu();
                 setQuery("");
             } else if (ks == XK_Return || ks == XK_KP_Enter) activateTarget(sel);
             else if (ks == XK_Up) move(0, -1);
@@ -1138,7 +1252,7 @@ int main(int argc, char** argv) {
                 draw();
                 continue;
             }
-            if (lx < 0 || ly < 0 || lx >= mw || ly >= mh) return 0;   // clique fora fecha
+            if (lx < 0 || ly < 0 || lx >= mw || ly >= mh) return closeMenu();   // clique fora fecha
             const Hit* h = hitAt(lx, ly);
             if (!h) continue;
             if (h->target >= 0 && !confirmKind) activateTarget(h->target);

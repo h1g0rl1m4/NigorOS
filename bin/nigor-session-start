@@ -161,7 +161,12 @@ fi
 # para um jogo em ecrã inteiro ir direto ao ecrã sem passar pelo compositor.
 PICOM_CONF=/nigor/etc/nigor/picom.conf
 [ -f "$PICOM_CONF" ] || PICOM_CONF=/etc/xdg/picom.conf
-picom -b --config "$PICOM_CONF" --backend xrender --vsync --no-fading-openclose 2>/dev/null || picom -b --no-vsync 2>/dev/null || true
+# Backend glx (composição na GPU). Medido a 2/12: com xrender o Xorg ficava a
+# ~97 % de CPU em repouso (a composição corria no servidor X); com glx, Xorg ~4 %
+# e picom ~3 %. Se a GPU não arrancar o glx, volta ao xrender como antes.
+picom -b --config "$PICOM_CONF" --backend glx --vsync --no-fading-openclose 2>/dev/null ||
+    picom -b --config "$PICOM_CONF" --backend xrender --vsync --no-fading-openclose 2>/dev/null ||
+    picom -b --no-vsync 2>/dev/null || true
 
 # 0.9. Pastas de utilizador (Documents, Music, ...) antes de qualquer app: sem elas o Flatpak
 #      não liga xdg-documents ao disco e apps como o CurseForge perdem o que instalam.

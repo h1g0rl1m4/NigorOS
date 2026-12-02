@@ -125,7 +125,7 @@ Summary summarize(const std::optional<cs::AsyncPoller::Snapshot>& snap) {
             case cs::ErrorKind::NotInstalled:
                 return {"CyberSafe não está instalado", snap->error.message, Tone::Bad};
             case cs::ErrorKind::Timeout:
-                return {"O CyberSafe não respondeu a tempo", "O estado é desconhecido: não se assume proteção.", Tone::Bad};
+                return {"Estado não verificado", "O CyberSafe não respondeu a tempo: não se assume proteção.", Tone::Bad};
             case cs::ErrorKind::IncompatibleVersion:
             case cs::ErrorKind::InvalidResponse:
                 return {"Versão do CyberSafe incompatível", snap->error.message, Tone::Bad};
@@ -588,7 +588,7 @@ int selftest() {
     check(summarize(offline).tone == Tone::Bad && summarize(offline).title == "Serviço CyberSafe sem resposta",
           "serviço sem resposta");
     const cs::Result<cs::Status> late{std::nullopt, {cs::ErrorKind::Timeout, "x"}};
-    check(summarize(late).title == "O CyberSafe não respondeu a tempo", "timeout identificado");
+    check(summarize(late).title == "Estado não verificado", "timeout identificado");
     check(summarize(std::nullopt).tone == Tone::Neutral, "antes da primeira leitura");
     check(sec::offline(offline) && !sec::offline(late), "desligado ≠ sem resposta a tempo");
     {

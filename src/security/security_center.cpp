@@ -492,7 +492,7 @@ class SecurityCenter {
         if (s.ok()) return false;
         int y = nigor_appearance::s5;
         const bool missing = s.error.kind == ErrorKind::NotInstalled;
-        text(x0, y, missing ? "CyberSafe não instalado" : s.error.kind == ErrorKind::Timeout ? "O CyberSafe não respondeu a tempo"
+        text(x0, y, missing ? "CyberSafe não instalado" : s.error.kind == ErrorKind::Timeout ? "Estado não verificado: o CyberSafe não respondeu a tempo"
                     : s.error.kind == ErrorKind::IncompatibleVersion ? "Versão do CyberSafe incompatível" : "Serviço CyberSafe indisponível",
              c_.crit, title_, cw);
         y += title_.height() + nigor_appearance::s2;

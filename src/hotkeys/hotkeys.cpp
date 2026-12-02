@@ -280,6 +280,61 @@ void runAction(const std::string& action) {
     }
 }
 
+// Toggle do menu Iniciar, como a tecla Windows: procura o menu mapeado e
+// manda-lhe Escape; se nao existir, garante que a barra esta visivel e abre-o.
+Window findMappedMenu() {
+    Window rr = None, pr = None, *children = nullptr;
+    unsigned int count = 0;
+    if (!XQueryTree(dpy, root, &rr, &pr, &children, &count)) return None;
+    Window found = None;
+    for (unsigned int i = 0; i < count && found == None; ++i) {
+        XClassHint hint{};
+        if (!XGetClassHint(dpy, children[i], &hint)) continue;
+        const bool isMenu = hint.res_name && !strcmp(hint.res_name, "nigor-menu");
+        if (hint.res_name) XFree(hint.res_name);
+        if (hint.res_class) XFree(hint.res_class);
+        if (!isMenu) continue;
+        XWindowAttributes attrs{};
+        if (XGetWindowAttributes(dpy, children[i], &attrs) && attrs.map_state == IsViewable)
+            found = children[i];
+    }
+    if (children) XFree(children);
+    return found;
+}
+
+void setShowRequest(unsigned long v) {
+    const Atom a = XInternAtom(dpy, "_NIGOR_BAR_SHOW", False);
+    XChangeProperty(dpy, root, a, XA_CARDINAL, 32, PropModeReplace,
+                    reinterpret_cast<unsigned char*>(&v), 1);
+    XFlush(dpy);
+}
+
+void revealBar() {
+    const Atom a = XInternAtom(dpy, "_NIGOR_BAR_SHOW", False);
+    unsigned long v = 1;
+    XChangeProperty(dpy, root, a, XA_CARDINAL, 32, PropModeReplace,
+                    reinterpret_cast<unsigned char*>(&v), 1);
+    XFlush(dpy);
+}
+
+void toggleStartMenu() {
+    if (const Window menu = findMappedMenu()) {
+        XKeyEvent ke{};
+        ke.type = KeyPress; ke.display = dpy; ke.window = menu; ke.root = root;
+        ke.subwindow = None; ke.time = CurrentTime;
+        ke.x = ke.y = ke.x_root = ke.y_root = 0;
+        ke.same_screen = True;
+        ke.keycode = XKeysymToKeycode(dpy, XK_Escape);
+        ke.state = 0;
+        XSendEvent(dpy, menu, True, KeyPressMask, reinterpret_cast<XEvent*>(&ke));
+        setShowRequest(0);   // fecha o menu: a barra pode voltar a esconder-se
+        XFlush(dpy);
+        return;
+    }
+    revealBar();   // sem barra visivel, o menu abria sozinho
+    runAction("menu");
+}
+
 int readPidFile() {
     FILE* f = fopen("/tmp/nigor-hotkeys.pid", "r");
     if (!f) return -1;
@@ -377,8 +432,8 @@ int main(int argc, char** argv) {
             if (superPressed && ev.xkey.keycode == superLc) {
                 superPressed = false;
                 if (!superConsumed) {
-                    fprintf(stderr, "nigor-hotkeys: super sozinho → menu\n");
-                    runAction("menu");
+                    fprintf(stderr, "nigor-hotkeys: super sozinho → toggle menu\n");
+                    toggleStartMenu();
                 } else {
                     fprintf(stderr, "nigor-hotkeys: super sozinho ignorado (premido com mais teclas)\n");
                 }
