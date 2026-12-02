@@ -1,19 +1,18 @@
-// liquid.h — Liquid Glass do NigorOS: refração real do que está por trás.
+// liquid.h — Liquid Glass do NigorOS: o fundo distorcido como por vidro líquido.
 //
 // Não é transparência: a superfície lê os píxeis que tem por trás (o papel de
-// parede, ou o ecrã antes de abrir), desfoca-os, satura-os e pinta-os como uma
-// lâmina de vidro com rebordo curvo:
-//   - perfil do rebordo: squircle convexo h(x) = (1 - (1-x)^4)^(1/4), x de 0 (aresta) a 1;
-//   - refração: um raio vertical entra pela superfície com inclinação h'(x) e dobra
-//     pela lei de Snell (n = 1.5); o desvio lateral é espessura * tan(θ1 - θ2),
-//     sempre para dentro (um rebordo convexo mantém os raios dentro do vidro);
-//   - franja cromática: vermelho e azul refratam com ±chroma da distância;
-//   - luz especular no rebordo virada para a luz (e um reflexo mais fraco do
-//     lado oposto), mais um brilho que segue o ponteiro;
-//   - tom: o menor alfa do tom que mantém o texto a >= 4.5:1 sobre o fundo
-//     desfocado que lá está de facto (glass.h, minAlpha).
-// Referências da técnica: kube.io (Liquid Glass in the browser), aave.com
-// (Building glass for the web). Código próprio; nada copiado.
+// parede, ou o ecrã antes de abrir) e trata-os com a mesma receita do filtro SVG
+// «container-glass» do botão Liquid Glass (React/Tailwind) que serve de referência:
+//   1. feTurbulence fractalNoise, baseFrequency 0.05, 1 oitava  -> ruído (noise)
+//   2. feGaussianBlur σ 2 sobre o ruído                           -> ruído suave
+//   3. feDisplacementMap scale 70, canais R (x) e B (y)           -> o fundo «escorre»
+//   4. feGaussianBlur σ 4 sobre o resultado                       -> vidro
+// e o rebordo é a pilha de sombras interiores (box-shadow inset) do mesmo botão,
+// no tema escuro a branco e no claro a preto: fio de 1 px em toda a volta,
+// brilho interior de 6 px, crescente forte em baixo-direita e fraco em cima-esquerda,
+// mais a sombra exterior (0 2px 6px e 0 0 12px) quando há margem transparente.
+// O tom por cima é o menor alfa que mantém o texto a >= 4.5:1 sobre o fundo real
+// (glass.h, minAlpha): a receita da web não tem texto por cima; aqui tem.
 #pragma once
 
 #include "glass.h"
@@ -43,14 +42,12 @@ struct Image {   // 0x00RRGGBB, linha a linha
 
 struct Params {
     double radius = 18;      // raio dos cantos
-    double bezel = 20;       // largura do rebordo curvo
-    double thickness = 22;   // espessura do vidro (px): quanto o rebordo desvia
-    double ior = 1.5;        // índice de refração (vidro)
-    double chroma = 0.12;    // franja cromática (fração do desvio)
-    double blur = 10;        // raio do desfoque do fundo
-    double saturation = 1.45;
-    double specular = 0.95;  // intensidade da luz no rebordo
-    double lightDeg = -60;   // direção da luz (graus; -90 = de cima)
+    double bezel = 10;       // largura da faixa do rebordo (onde vivem as sombras interiores)
+    double noiseFreq = 0.05; // feTurbulence baseFrequency (ciclos por píxel)
+    double noiseBlur = 2;    // σ do desfoque do ruído
+    double noiseScale = 70;  // feDisplacementMap scale (px): desvio máximo = scale / 2
+    double blur = 4;         // σ do desfoque final
+    double saturation = 1.0; // a receita não satura; fica o botão para quem quiser
     double inset = 0;        // margem à volta do vidro (a barra flutuante)
     double alphaFloor = 0.25;   // opacidade mínima do tom (o material nunca fica mais fino)
 };
@@ -68,47 +65,51 @@ enum class Material {
     Control,       // sliders e toggles no estado ativo
     Notification,  // notificações pequenas
 };
+// A receita é a do botão (scale 70); onde há muito texto a distorção é menor.
 inline Params preset(Material m) {
     Params p;
     switch (m) {
-        case Material::Clear:
-            p.blur = 10; p.saturation = 1.45; p.thickness = 12; p.bezel = 14; p.specular = 0.85; p.alphaFloor = 0.25;
-            break;
-        case Material::Regular:
-            p.blur = 14; p.saturation = 1.35; p.thickness = 22; p.bezel = 20; p.specular = 0.95; p.alphaFloor = 0.55;
-            break;
-        case Material::Thick:
-            p.blur = 18; p.saturation = 1.2; p.thickness = 16; p.bezel = 16; p.specular = 0.7; p.alphaFloor = 0.75;
-            break;
-        case Material::Control:
-            p.blur = 6; p.saturation = 1.5; p.thickness = 8; p.bezel = 8; p.specular = 1.0; p.alphaFloor = 0.40;
-            p.radius = 12;
-            break;
-        case Material::Notification:
-            p.blur = 12; p.saturation = 1.35; p.thickness = 14; p.bezel = 14; p.specular = 0.8; p.alphaFloor = 0.60;
-            break;
+        case Material::Clear:        p.noiseScale = 70; p.alphaFloor = 0.25; break;
+        case Material::Regular:      p.noiseScale = 56; p.alphaFloor = 0.55; break;
+        case Material::Thick:        p.noiseScale = 40; p.alphaFloor = 0.75; break;
+        case Material::Control:      p.noiseScale = 70; p.alphaFloor = 0.40; p.radius = 12; break;
+        case Material::Notification: p.noiseScale = 56; p.alphaFloor = 0.60; break;
     }
     return p;
 }
 
 // ---- puro (testado) ----
-inline double profile(double x) {
-    x = std::clamp(x, 0.0, 1.0);
-    return std::pow(1.0 - std::pow(1.0 - x, 4.0), 0.25);
+// Ruído de gradiente (Perlin) em [0, 1], como o fractalNoise do feTurbulence com
+// uma oitava: (n + 1) / 2. `seed` separa os canais (R e B são ruídos diferentes).
+inline double noise(double x, double y, uint32_t seed) {
+    auto hash = [seed](int i, int j) {
+        uint32_t h = (uint32_t)i * 374761393u + (uint32_t)j * 668265263u + seed * 2246822519u;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        return h ^ (h >> 16);
+    };
+    static const auto dirs = [] {   // 1024 direções: cos e sin calculados uma vez
+        std::vector<std::pair<double, double>> v(1024);
+        for (int k = 0; k < 1024; ++k) v[(size_t)k] = {std::cos(k * 2 * M_PI / 1024), std::sin(k * 2 * M_PI / 1024)};
+        return v;
+    }();
+    auto grad = [&](int i, int j, double dx, double dy) {
+        const auto& g = dirs[hash(i, j) & 1023];
+        return g.first * dx + g.second * dy;
+    };
+    auto fade = [](double t) { return t * t * t * (t * (t * 6 - 15) + 10); };
+    const int i = (int)std::floor(x), j = (int)std::floor(y);
+    const double fx = x - i, fy = y - j, u = fade(fx), v = fade(fy);
+    const double n0 = grad(i, j, fx, fy) + u * (grad(i + 1, j, fx - 1, fy) - grad(i, j, fx, fy));
+    const double n1 = grad(i, j + 1, fx, fy - 1) + u * (grad(i + 1, j + 1, fx - 1, fy - 1) - grad(i, j + 1, fx, fy - 1));
+    return std::clamp((n0 + v * (n1 - n0)) * 0.7071 + 0.5, 0.0, 1.0);   // ±√½ -> [0, 1]
 }
-// Inclinação do rebordo em px/px no ponto t (px a partir da aresta, para dentro).
-inline double slope(double t, const Params& p) {
-    const double x = t / p.bezel, e = 1e-3;
-    const double a = std::max(0.0, x - e), b = std::min(1.0, x + e);
-    return (profile(b) - profile(a)) / (b - a) * p.thickness / p.bezel;
+// σ gaussiano -> raio do boxBlur (3 caixas de largura w: σ² = (w² - 1) / 4).
+inline int blurRadius(double sigma) { return sigma <= 0 ? 0 : (int)std::lround((std::sqrt(4 * sigma * sigma + 1) - 1) / 2 * 1.7); }
+inline double smooth(double a, double b, double x) {
+    const double t = std::clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3 - 2 * t);
 }
-// Desvio lateral (px, para dentro) de um raio vertical a t px da aresta.
-inline double shift(double t, const Params& p) {
-    if (t >= p.bezel || t < 0) return 0;
-    const double th1 = std::atan(slope(std::max(t, 0.25), p));
-    const double th2 = std::asin(std::sin(th1) / p.ior);
-    return p.thickness * std::tan(th1 - th2);
-}
+
 // Distância com sinal a um retângulo de cantos redondos (negativa dentro) e a
 // direção para fora (gx, gy) no ponto mais próximo da aresta.
 inline double sdf(double x, double y, double w, double h, double r, double& gx, double& gy) {
@@ -176,13 +177,14 @@ inline void saturate(Image& img, double s) {
 struct Glass {
     int w = 0, h = 0;
     bool argb = false;       // píxeis ARGB pré-multiplicados (cantos suaves) ou 0RGB
+    bool dark = true;        // tema escuro: o rebordo acende a branco; no claro, a preto
     Params p;
     Rgb tint;
-    double alpha = 0.5;      // alfa do tom sobre o fundo desfocado (legibilidade medida)
+    double alpha = 0.5;      // alfa do tom sobre o fundo distorcido (legibilidade medida)
     std::string dim;         // texto secundário legível sobre este vidro
-    Image back;              // o que está por trás, desfocado e saturado
+    Image back;              // o que está por trás, distorcido pelo ruído e desfocado
     std::vector<uint32_t> out;
-    struct Rim { int x, y; float gx, gy, t, cover, shift, edge; };   // shift e edge pré-calculados
+    struct Rim { int x, y; float gx, gy, t, cover; };   // normal para fora e distância à aresta
     std::vector<Rim> rim;    // píxeis do rebordo (os únicos que a luz e a animação mexem)
     bool ready() const { return w > 0 && (int)out.size() == w * h; }
     uint32_t pixel(int x, int y) const { return out[(size_t)y * w + x]; }
@@ -194,16 +196,46 @@ inline uint32_t finish(const Glass& g, Rgb c, double cover) {
     return q(1.0) << 24 | q(c.r) << 16 | q(c.g) << 8 | q(c.b);
 }
 
+// Passos 1 a 3 do filtro: ruído em R e B, desfocado, e o fundo deslocado por ele
+// (feDisplacementMap: P'(x, y) = P(x + scale·(R - ½), y + scale·(B - ½))).
+inline Image displace(const Image& src, const Params& p) {
+    // O ruído (suave: período de ~20 px) gera-se e desfoca-se a meia resolução — um quarto do
+    // custo — e lê-se com interpolação bilinear; o desfoque final σ 4 esconde a diferença.
+    const int nw = (src.w + 1) / 2 + 1, nh = (src.h + 1) / 2 + 1;
+    Image n{nw, nh, std::vector<uint32_t>((size_t)nw * nh)};
+    for (int y = 0; y < nh; ++y)
+        for (int x = 0; x < nw; ++x) {
+            const auto c = [&](uint32_t seed) { return (uint32_t)std::lround(noise(2 * x * p.noiseFreq, 2 * y * p.noiseFreq, seed) * 255); };
+            n.px[(size_t)y * nw + x] = c(1) << 16 | c(7);
+        }
+    boxBlur(n, blurRadius(p.noiseBlur / 2));
+    Image out{src.w, src.h, std::vector<uint32_t>(src.px.size())};
+    for (int y = 0; y < src.h; ++y)
+        for (int x = 0; x < src.w; ++x) {
+            const int i = x / 2, j = y / 2;
+            const double fx = (x & 1) * 0.5, fy = (y & 1) * 0.5;
+            auto chan = [&](int sh) {
+                auto v = [&](int a, int b) { return (double)((n.at(a, b) >> sh) & 255); };
+                return ((v(i, j) * (1 - fx) + v(i + 1, j) * fx) * (1 - fy) + (v(i, j + 1) * (1 - fx) + v(i + 1, j + 1) * fx) * fy) / 255.0;
+            };
+            const double dx = p.noiseScale * (chan(16) - 0.5), dy = p.noiseScale * (chan(0) - 0.5);
+            out.px[(size_t)y * src.w + x] = src.at((int)std::lround(x + dx), (int)std::lround(y + dy));
+        }
+    return out;
+}
+
 // Constrói o vidro sobre `behind` (mesmo tamanho). Mede a legibilidade no fundo real.
 inline void build(Glass& g, Image behind, const Params& p, const nigor_appearance::Tokens& t, bool argb) {
     g.w = behind.w; g.h = behind.h; g.p = p; g.argb = argb;
     g.tint = nigor_glass::rgb(t.bg);
-    // Sem ARGB a margem à volta do vidro mostra o próprio fundo, nítido.
+    g.dark = nigor_glass::luminance(g.tint) < 0.4;
+    // Sem ARGB a margem à volta do vidro mostra o próprio fundo, nítido (com a sombra exterior).
     const Image raw = argb ? Image{} : behind;
-    boxBlur(behind, (int)p.blur);
-    saturate(behind, p.saturation);
+    behind = displace(behind, p);
+    boxBlur(behind, blurRadius(p.blur));   // passo 4
+    if (p.saturation != 1.0) saturate(behind, p.saturation);
     g.back = std::move(behind);
-    // Legibilidade: amostras do fundo desfocado em toda a área (grelha de 24x24 no máximo).
+    // Legibilidade: amostras do fundo tratado em toda a área (grelha de 24x24 no máximo).
     std::vector<Rgb> samples;
     const int sx = std::max(1, g.w / 24), sy = std::max(1, g.h / 24);
     for (int y = 0; y < g.h; y += sy)
@@ -212,47 +244,56 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
     g.dim = nigor_glass::legibleDim(t, g.alpha, samples);
     g.out.assign((size_t)g.w * g.h, 0);
     g.rim.clear();
+    const double iw = g.w - 2 * p.inset, ih = g.h - 2 * p.inset;
     for (int y = 0; y < g.h; ++y)
         for (int x = 0; x < g.w; ++x) {
             double gx, gy;
-            const double d = sdf(x + 0.5 - p.inset, y + 0.5 - p.inset, g.w - 2 * p.inset, g.h - 2 * p.inset,
-                                 p.radius, gx, gy);
+            const double d = sdf(x + 0.5 - p.inset, y + 0.5 - p.inset, iw, ih, p.radius, gx, gy);
             const double cover = std::clamp(0.5 - d, 0.0, 1.0);
-            if (cover <= 0) { if (!argb) g.out[(size_t)y * g.w + x] = raw.at(x, y); continue; }
+            if (cover <= 0) {
+                // Sombra exterior: 0 0 12px rgba(0,0,0,.15) e 0 2px 6px rgba(0,0,0,.08).
+                double ox, oy;
+                const double below = sdf(x + 0.5 - p.inset, y + 0.5 - p.inset - 2, iw, ih, p.radius, ox, oy);
+                const double sh = std::min(1.0, 0.15 * (1 - smooth(0, 12, d)) + 0.08 * (1 - smooth(0, 6, std::max(0.0, below))));
+                if (argb) g.out[(size_t)y * g.w + x] = (uint32_t)std::lround(sh * 255) << 24;   // preto pré-multiplicado
+                else g.out[(size_t)y * g.w + x] = pack(nigor_glass::over({0, 0, 0}, sh, rgbOf(raw.at(x, y))));
+                continue;
+            }
             if (!argb && cover < 1) {   // aresta suave sem ARGB: mistura com o fundo nítido
                 const Rgb glass = nigor_glass::over(g.tint, g.alpha, rgbOf(g.back.at(x, y)));
                 g.out[(size_t)y * g.w + x] = pack(nigor_glass::over(glass, cover, rgbOf(raw.at(x, y))));
                 continue;
             }
-            if (-d < p.bezel)
-                g.rim.push_back({x, y, (float)gx, (float)gy, (float)-d, (float)cover, (float)shift(-d, p),
-                                 (float)std::pow(1.0 + d / p.bezel, 2.0)});
-            else g.out[(size_t)y * g.w + x] =
-                     finish(g, nigor_glass::over(g.tint, g.alpha, rgbOf(g.back.at(x, y))), cover);
+            if (-d < p.bezel) g.rim.push_back({x, y, (float)gx, (float)gy, (float)-d, (float)cover});
+            else g.out[(size_t)y * g.w + x] = finish(g, nigor_glass::over(g.tint, g.alpha, rgbOf(g.back.at(x, y))), cover);
         }
 }
 
-// Pinta o rebordo: refração (força `strength`, 1 = normal), franja, luz fixa e
-// o brilho do ponteiro em (px, py) (fora do vidro = sem brilho).
+// Quanto acende o rebordo a t px da aresta, com a normal (gx, gy) para fora: a pilha
+// de box-shadow inset do botão (tema escuro; no claro o crescente de cima é forte).
+inline double rimLight(double t, double gx, double gy, bool dark) {
+    const double k = gx + gy;   // > 0 em baixo-direita, < 0 em cima-esquerda
+    double a = 0;
+    auto add = [&](double v) { a = a + (1 - a) * std::clamp(v, 0.0, 1.0); };
+    add(0.12 * (1 - smooth(3, 9, t)));              // inset 0 0 6px 6px  (.12)
+    add(0.06 * (1 - smooth(1, 4, t)));              // inset 0 0 2px 2px  (.06)
+    add(0.60 * std::clamp(1.5 - t, 0.0, 1.0));      // inset ±1px ±1px 1px -0.5px (.6): fio de 1 px
+    add(0.85 * std::clamp(3 * k - 3.0 - t, 0.0, 1.0));                  // inset -3px -3px ... (.85)
+    add((dark ? 0.09 : 0.9) * std::clamp(-3 * k - 3.0 - t, 0.0, 1.0));  // inset 3px 3px ...
+    return a;
+}
+
+// Pinta o rebordo: as sombras interiores (força `strength`, 1 = normal; a animação de
+// abrir usa-a) e um brilho suave que segue o ponteiro em (px, py).
 inline void light(Glass& g, double strength = 1.0, double px = -1e9, double py = -1e9) {
-    const double lx = std::cos(g.p.lightDeg * M_PI / 180), ly = std::sin(g.p.lightDeg * M_PI / 180);
+    const Rgb ink = g.dark ? Rgb{1, 1, 1} : Rgb{0, 0, 0};
     for (const Glass::Rim& r : g.rim) {
-        const double s = r.shift * strength;
-        auto sample = [&](double k) { return g.back.at((int)std::lround(r.x - r.gx * s * k), (int)std::lround(r.y - r.gy * s * k)); };
-        const uint32_t mid = sample(1.0);
-        const uint32_t red = sample(1.0 + g.p.chroma), blue = sample(1.0 - g.p.chroma);
-        Rgb c{((red >> 16) & 255) / 255.0, ((mid >> 8) & 255) / 255.0, (blue & 255) / 255.0};
-        c = nigor_glass::over(g.tint, g.alpha, c);
-        const double edge = r.edge;   // (1 - t/bezel)^2: mais luz junto à aresta
-        const double facing = r.gx * lx + r.gy * ly;
-        const double f = std::max(0.0, facing), b = std::max(0.0, -facing);
-        double spec = g.p.specular * edge * (f * f * f + 0.35 * b * b * b);
-        spec += 0.18 * edge;   // aresta sempre um pouco acesa (Fresnel)
-        const double dx = r.x - px, dy = r.y - py;
-        const double d2 = dx * dx + dy * dy;
-        if (d2 < 280.0 * 280.0) spec += 0.55 * edge * std::exp(-d2 / (2.0 * 70.0 * 70.0));
-        spec = std::min(1.0, spec);
-        c = {c.r + (1 - c.r) * spec, c.g + (1 - c.g) * spec, c.b + (1 - c.b) * spec};
+        Rgb c = nigor_glass::over(g.tint, g.alpha, rgbOf(g.back.at(r.x, r.y)));
+        double a = rimLight(r.t, r.gx, r.gy, g.dark) * std::clamp(strength, 0.0, 1.5);
+        const double dx = r.x - px, dy = r.y - py, d2 = dx * dx + dy * dy;
+        if (d2 < 280.0 * 280.0) a += (1 - a) * 0.35 * (1 - smooth(0, g.p.bezel, r.t)) * std::exp(-d2 / (2.0 * 70.0 * 70.0));
+        a = std::clamp(a, 0.0, 1.0);
+        c = {c.r + (ink.r - c.r) * a, c.g + (ink.g - c.g) * a, c.b + (ink.b - c.b) * a};
         g.out[(size_t)r.y * g.w + r.x] = finish(g, c, r.cover);
     }
 }

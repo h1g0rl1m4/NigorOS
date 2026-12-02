@@ -2335,11 +2335,29 @@ int runSelfTest() {
     {   // Liquid Glass (liquid.h): física do rebordo, geometria e legibilidade
         namespace L = nigor_liquid;
         const L::Params p;
-        const double edge0 = L::shift(0, p), mid = L::shift(p.bezel / 2, p), end = L::shift(p.bezel, p);
-        const double expected = p.thickness * std::tan(M_PI / 2 - std::asin(1 / p.ior));   // raio rasante, Snell
-        // A ¼ px da aresta o raio ainda não é rasante: o desvio fica abaixo do limite de Snell, mas perto.
-        check(edge0 <= expected && edge0 > 0.75 * expected, "liquid: desvio na aresta perto de espessura·tan(90°-asin(1/n))");
-        check(edge0 > mid && mid > 0 && end == 0, "liquid: o desvio cai da aresta para dentro e é 0 no fim do rebordo");
+        bool range = true;
+        double lo = 1, hi = 0;
+        for (int i = 0; i < 4000; ++i) {
+            const double v = L::noise(i * 0.137, i * 0.091, 1);
+            range = range && v >= 0 && v <= 1;
+            lo = std::min(lo, v); hi = std::max(hi, v);
+        }
+        check(range && lo < 0.3 && hi > 0.7 && L::noise(3.3, 4.4, 1) == L::noise(3.3, 4.4, 1) &&
+                  L::noise(3.3, 4.4, 1) != L::noise(3.3, 4.4, 7),
+              "liquid: ruído em [0,1], com amplitude, repetível, canais R e B diferentes");
+        L::Image stripes{80, 40, std::vector<uint32_t>(3200)};
+        for (int i = 0; i < 3200; ++i) stripes.px[(size_t)i] = (i % 80) / 8 % 2 ? 0xFFFFFFu : 0u;
+        const L::Image moved = L::displace(stripes, p);
+        int changed = 0;
+        for (size_t i = 0; i < moved.px.size(); ++i) changed += moved.px[i] != stripes.px[i];
+        check(changed > 400, "liquid: o deslocamento (scale 70) mexe o fundo");
+        L::Image still{80, 40, std::vector<uint32_t>(3200, 0x336699u)};
+        check(L::displace(still, p).px == still.px, "liquid: fundo liso continua liso depois de deslocado");
+        check(L::rimLight(0, 0, 1, true) > L::rimLight(5, 0, 1, true) && L::rimLight(5, 0, 1, true) > L::rimLight(9.5, 0, 1, true),
+              "liquid: o rebordo acende junto à aresta e apaga-se para dentro");
+        check(L::rimLight(0, 0.7071, 0.7071, true) > L::rimLight(0, -0.7071, -0.7071, true),
+              "liquid (escuro): baixo-direita mais acesa que cima-esquerda, como no botão");
+        check(L::blurRadius(4) > L::blurRadius(2) && L::blurRadius(0) == 0, "liquid: σ 4 desfoca mais que σ 2");
         double gx, gy;
         check(L::sdf(50, 30, 100, 60, 10, gx, gy) < 0 && L::sdf(0.5, 0.5, 100, 60, 10, gx, gy) > 0,
               "liquid: centro dentro, canto arredondado fora");
@@ -2363,7 +2381,8 @@ int runSelfTest() {
         check(worst >= 4.5, "liquid: texto >= 4.5:1 sobre o vidro medido (fundo branco e preto)");
         L::Glass a;
         L::build(a, half, p, tk, true);
-        check((a.pixel(0, 0) >> 24) == 0 && (a.pixel(60, 40) >> 24) == 255, "liquid ARGB: canto transparente, centro opaco");
+        check((a.pixel(0, 0) >> 24) < 80 && (a.pixel(0, 0) & 0xFFFFFFu) == 0 && (a.pixel(60, 40) >> 24) == 255,
+              "liquid ARGB: canto só com a sombra exterior (preto translúcido), centro opaco");
         using M = L::Material;
         check(L::preset(M::Clear).alphaFloor < L::preset(M::Regular).alphaFloor &&
                   L::preset(M::Regular).alphaFloor < L::preset(M::Thick).alphaFloor,
@@ -2378,9 +2397,8 @@ int runSelfTest() {
         }
         check(legivel, "materiais: os cinco mantêm o texto >= 4.5:1 sobre branco e preto");
         L::light(g);
-        // Luz a -60° (cima-esquerda): a aresta de cima-esquerda brilha mais que a de baixo-direita.
         const auto lum = [&](int x, int y) { return nigor_glass::luminance(L::rgbOf(g.pixel(x, y))); };
-        check(lum(60, 1) > lum(60, g.h - 2), "liquid: o rebordo virado para a luz brilha mais");
+        check(lum(30, 0) > lum(30, 20), "liquid: o fio do rebordo é mais claro que o interior");
     }
     {   // Activity Bar: que leitor se mostra
         using nigor_mpris::Player;

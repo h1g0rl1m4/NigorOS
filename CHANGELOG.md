@@ -34,6 +34,11 @@ Formato: versões por data; cada entrada diz o que foi **testado** e como.
 - Definições: página «Pesquisa e privacidade»; Aplicações abre o Centro de Aplicações e
   mostra as aplicações Windows.
 - Arranque gráfico (Plymouth, tema NigorOS) com script de instalação e reversão.
+- Liquid Glass refeito com a receita do botão «Liquid Glass» (React/Tailwind) de referência:
+  o filtro SVG (feTurbulence 0.05 → desfoque σ 2 → feDisplacementMap 70 → desfoque σ 4)
+  e a pilha de sombras interiores do rebordo, traduzidos para C++ em `src/ui/liquid.h`.
+  Substitui o rebordo de Snell. Texto continua >= 4,5:1 (medido). Construir o vidro:
+  28 ms no menu (460×640) e 11 ms na barra (1920×44).
 
 ### Corrigido
 - Xorg a ~97 % de CPU em repouso: o picom passa a usar o backend `glx`
