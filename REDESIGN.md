@@ -483,3 +483,17 @@ Num Xorg com glamor o custo será outro; não foi medido na sessão real.
 
 Instalar: `bin/nigor-bar`, `bin/nigor-settings`, `etc/nigor/picom.conf`,
 `etc/nigor/settings.conf`, e reiniciar o picom.
+
+## Fase 10 — menu Iniciar e pesquisa (Super+Espaço) em vidro
+
+`src/menu/menu.cpp`: a janela usa `nigor_glass::surface` (o Adaptive mede o
+papel de parede no canto onde o menu abre); o fundo e o rodapé passam a ser o
+vidro com o tom e o alfa da barra; os ícones compõem-se com alfa. Cartões,
+campo de pesquisa e botões continuam opacos (`raised`/`sunken`).
+
+A pesquisa universal já existia e está ligada a Super+Espaço em
+`etc/nigor/shortcuts.conf` (`super+space=menu`): aplicações, páginas das
+Definições e ficheiros da pasta pessoal (a partir de 2 letras, no máximo 8).
+O texto do campo passou a dizê-lo. Não há calculadora nem pesquisa na web.
+
+Ensaio: Xephyr com picom, `nigor-menu --probe`, Frosted e Solid lado a lado.

@@ -17,6 +17,7 @@
 #include <X11/extensions/shape.h>
 #include "ember.h"
 #include "text.h"
+#include "glass.h"
 #include "icon_image.h"
 #include "screenshot_shortcuts.h"
 
@@ -522,6 +523,7 @@ int mw = 460, mh = 600;
 nigor_text::Font fBody, fSmall, fTitle;
 struct Pal { unsigned long bg, surface, raised, sunken, outline, text, dim, accentFill, accent, error, sheen; } c{};
 const nigor_appearance::Tokens* tk = nullptr;
+nigor_glass::Surface surf;   // vidro quando o material e o compositor o permitem
 std::string accentHex;
 
 // Alvos navegáveis pelo teclado: fixados (sem pesquisa) e depois a lista.
@@ -541,30 +543,33 @@ std::vector<Hit> hits;
 constexpr int kCols = 4;
 int listTop = 0, listRows = 0, rowH = 0, tileH = 0;
 
-uint32_t rgbOf(const char* hex) { return (uint32_t)std::strtoul(hex + 1, nullptr, 16); }
-
-// Ícone ARGB sobre a cor de fundo, escrito por XPutPixel (o visual é TrueColor).
-void blit(Drawable d, const Image& img, int x, int y, uint32_t bg) {
-    Visual* v = DefaultVisual(dpy, scr);
-    XImage* xi = XCreateImage(dpy, v, (unsigned)DefaultDepth(dpy, scr), ZPixmap, 0, nullptr,
+// Ícone ARGB sobre o píxel de fundo, escrito por XPutPixel (o visual é TrueColor).
+// Em vidro o fundo é pré-multiplicado e o alfa também se compõe.
+void blit(Drawable d, const Image& img, int x, int y, unsigned long bgPixel) {
+    Visual* v = surf.visual;
+    XImage* xi = XCreateImage(dpy, v, (unsigned)surf.depth, ZPixmap, 0, nullptr,
                               (unsigned)img.w, (unsigned)img.h, 32, 0);
     if (!xi) return;
     xi->data = (char*)std::malloc((size_t)xi->bytes_per_line * (size_t)img.h);
     if (!xi->data) { XDestroyImage(xi); return; }
     auto shift = [](unsigned long m) { int s = 0; while (m && !(m & 1)) { m >>= 1; ++s; } return s; };
     const int rs = shift(v->red_mask), gs = shift(v->green_mask), bs = shift(v->blue_mask);
+    auto chan = [&](unsigned long m) { return (uint32_t)((bgPixel & m) >> shift(m)) & 255u; };
+    const uint32_t bg = chan(v->red_mask) << 16 | chan(v->green_mask) << 8 | chan(v->blue_mask);
+    const uint32_t bgA = surf.argb ? (uint32_t)(bgPixel >> 24) & 255u : 255u;
     for (int yy = 0; yy < img.h; ++yy)
         for (int xx = 0; xx < img.w; ++xx) {
             const uint32_t p = img.px[(size_t)yy * img.w + xx], a = p >> 24;
             auto mix = [&](int sh) { return (((p >> sh) & 255u) * a + ((bg >> sh) & 255u) * (255u - a)) / 255u; };
-            XPutPixel(xi, xx, yy, ((unsigned long)mix(16) << rs) | ((unsigned long)mix(8) << gs) | ((unsigned long)mix(0) << bs));
+            const unsigned long outA = surf.argb ? (unsigned long)(a + bgA * (255u - a) / 255u) << 24 : 0;
+            XPutPixel(xi, xx, yy, outA | ((unsigned long)mix(16) << rs) | ((unsigned long)mix(8) << gs) | ((unsigned long)mix(0) << bs));
         }
     XPutImage(dpy, d, gc, xi, 0, 0, x, y, (unsigned)img.w, (unsigned)img.h);
     XDestroyImage(xi);
 }
 
 // Ícone de uma aplicação numa caixa `box`: o do tema (PNG/XPM) ou o glifo geométrico.
-void appIcon(Drawable d, App& a, int x, int y, int box, unsigned long ink, uint32_t bg) {
+void appIcon(Drawable d, App& a, int x, int y, int box, unsigned long ink, unsigned long bg) {
     if (a.glyph < 0 && !a.imgTried) {
         a.imgTried = true;
         Image src;
@@ -583,7 +588,7 @@ void text(Drawable d, int x, int top, const std::string& s, unsigned long ink, c
 void draw() {
     using namespace nigor_appearance;
     hits.clear();
-    const Pixmap buf = XCreatePixmap(dpy, win, (unsigned)mw, (unsigned)mh, (unsigned)DefaultDepth(dpy, scr));
+    const Pixmap buf = XCreatePixmap(dpy, win, (unsigned)mw, (unsigned)mh, (unsigned)surf.depth);
     ember::rounded(dpy, buf, gc, 0, 0, mw, mh, 0, c.outline);
     ember::rounded(dpy, buf, gc, 1, 1, mw - 2, mh - 2, r2 - 1, c.surface);
     // A fita no topo, como nos painéis da barra.
@@ -671,7 +676,7 @@ void draw() {
         XDrawLine(dpy, buf, gc, gx + 9, gy + 9, gx + 13, gy + 13);
         XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
         const int tx = gx + 14 + s3, tw = inner - (tx - pad) - s3;
-        if (query.empty()) text(buf, tx, y + s3, "Pesquisar aplicações", c.dim, fBody, tw);
+        if (query.empty()) text(buf, tx, y + s3, "Pesquisar aplicações, definições e ficheiros", c.dim, fBody, tw);
         else {
             // mostra o fim do texto se não couber
             std::string shown = query;
@@ -699,7 +704,7 @@ void draw() {
                 if (on) ember::rounded(dpy, buf, gc, tx2 + 2, ty, tileW - 4, tileH - s1, r1, c.raised);
                 const int bx = tx2 + (tileW - 36) / 2;
                 ember::rounded(dpy, buf, gc, bx, ty + s2, 36, 36, r1, on ? c.outline : c.raised);
-                appIcon(buf, apps[(size_t)i], bx, ty + s2, 36, on ? c.accent : c.text, rgbOf(tk->raised));
+                appIcon(buf, apps[(size_t)i], bx, ty + s2, 36, on ? c.accent : c.text, c.raised);
                 const std::string label = nigor_text::fit(dpy, fSmall, apps[(size_t)i].name, tileW - s2);
                 text(buf, tx2 + (tileW - nigor_text::width(dpy, fSmall, label)) / 2, ty + s2 + 36 + s1, label,
                      on ? c.text : c.dim, fSmall, tileW);
@@ -727,7 +732,7 @@ void draw() {
                 ember::rounded(dpy, buf, gc, pad - s1, ry, inner + 2 * s1, rowH - 2, r1, c.raised);
                 ember::rounded(dpy, buf, gc, pad - s1, ry + s1, 3, rowH - 2 - 2 * s1, 0, c.accentFill);
             }
-            appIcon(buf, a, pad + s2, ry + (rowH - 2 - 24) / 2, 24, c.text, rgbOf(on ? tk->raised : tk->surface));
+            appIcon(buf, a, pad + s2, ry + (rowH - 2 - 24) / 2, 24, c.text, on ? c.raised : c.surface);
             text(buf, pad + s2 + 24 + s3, ry + (rowH - 2 - fBody.height()) / 2, a.name, c.text, fBody,
                  inner - 24 - 2 * s3 - (a.generic.empty() ? 0 : inner / 3));
             if (!a.generic.empty() && a.generic != a.name)
@@ -906,10 +911,16 @@ int main(int argc, char** argv) {
     if (!fBody || !fSmall || !fTitle) { std::fprintf(stderr, "nigor-menu: sem fonte\n"); return 1; }
     tk = &nigor_appearance::tokens(nigor_appearance::light());
     accentHex = cfg("accent_color");
-    auto col = [](const char* hex) { return ember::color(dpy, hex); };
+    {   // o menu assenta sobre a barra, no canto: é aí que o Adaptive mede o papel de parede
+        const auto m = nigor_display::primary(dpy);
+        surf = nigor_glass::surface(dpy, scr, m.x, m.y + m.h / 3, 520, m.h * 2 / 3);
+        nigor_text::target(surf.visual, surf.cmap);
+    }
+    auto col = [](const char* hex) { return surf.argb ? surf.pixel(dpy, hex) : ember::color(dpy, hex); };
     c = {col(tk->bg), col(tk->surface), col(tk->raised), col(tk->sunken), col(tk->outline), col(tk->text),
          col(tk->textDim), col(accentHex.empty() ? tk->accentFill : accentHex.c_str()), col(tk->accent),
          col(tk->error), col(tk->sheen)};
+    if (surf.argb) c.surface = c.bg = surf.pixel(dpy, tk->bg, surf.alpha);   // o vidro tem o tom e o alfa da barra
 
     for (const Item& it : items) pinnedCount += it.cmd && it.kind == 0;
     apps = loadApps(pinnedCount);
@@ -935,8 +946,8 @@ int main(int argc, char** argv) {
     swa.background_pixel = c.surface;
     swa.override_redirect = True;
     swa.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | PointerMotionMask;
-    win = XCreateWindow(dpy, root, x, y, (unsigned)mw, (unsigned)mh, 0, DefaultDepth(dpy, scr), InputOutput,
-                        DefaultVisual(dpy, scr), CWBackPixel | CWOverrideRedirect | CWEventMask, &swa);
+    win = nigor_glass::create(dpy, root, x, y, mw, mh, surf, swa, CWBackPixel | CWOverrideRedirect | CWEventMask);
+    nigor_glass::mark(dpy, win, surf);
     XClassHint ch{const_cast<char*>("nigor-menu"), const_cast<char*>("Nigor-menu")};
     XSetClassHint(dpy, win, &ch);
     XStoreName(dpy, win, "NigorOS Menu");
