@@ -294,7 +294,7 @@ void buildPages() {
         action(p, "Gerir aplicações", "procurar, instalar e remover", "Abrir", "/nigor/bin/nigor-appcenter");
         // Programas Windows: cada .exe num prefixo Wine próprio (bin/nigor-exe).
         if (access("/usr/bin/wine", X_OK) == 0) {
-            const std::string w = runOut("/nigor/bin/nigor-exe --listar 2>/dev/null | grep -c '\t'");
+            const std::string w = runOut("ls -d \"${XDG_DATA_HOME:-$HOME/.local/share}\"/nigor/wine/*/ 2>/dev/null | wc -l");
             info(p, "Aplicações Windows", (w.empty() || w == "0" ? std::string("nenhuma") : w) + " · abrir um .exe instala-o num ambiente só dele");
             action(p, "Remover aplicação Windows", "o ambiente vai para o Lixo (recuperável)", "Gerir",
                    "xterm -T 'Aplicações Windows' -e sh -c '/nigor/bin/nigor-exe --listar; printf \"\\nNome a remover (vazio = nada): \"; "
