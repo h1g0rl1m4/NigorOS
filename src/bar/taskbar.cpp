@@ -27,6 +27,7 @@
 #include "text.h"
 #include "glass.h"
 #include "mpris.h"
+#include "liquid.h"
 #include "audio_client.h"
 #include "mixer_anchor.h"
 #include "volume_flow_icons.h"
@@ -107,6 +108,11 @@ int screenW = 0, screenH = 0, barX = 0, barY = 0, rootH = 0, randrBase = -1;
 // vidro ARGB quando o material e o compositor o permitem, senão a clássica.
 nigor_glass::Surface gSurf;
 std::string gTint;   // tom do vidro (token bg), para o rebordo especular
+// Liquid Glass da barra: pílula flutuante que refrata o papel de parede (liquid.h).
+nigor_liquid::Glass gLiquid;
+bool gLiquidStale = true;              // papel de parede, tamanho ou tema mudaram
+double gPointerX = -1e9, gPointerY = -1e9;   // brilho do rebordo junto ao ponteiro
+Drawable gBarTarget = None;   // o pixmap da barra a ser desenhado (o vidro só está por trás dele)
 unsigned long cBg, cRaised, cOutline, cSheen, cText, cMuted, cRibbon, cRibbonHi, cError, cWarn;
 Atom aType, aTypeDock, aStrut, aStrutPartial, aHidden, aClientList, aActive,
      aWmName, aNetWmName, aUtf8, aSupported, aNetWmIcon, aCells;
@@ -269,11 +275,14 @@ bool blitEnsure(int box, BlitCache& cache) {
 // ícone não levar um quadrado opaco à volta.
 void blitIcon(Drawable dst, const Image& glyph, int x, int y, int box, unsigned long bgPixel, BlitCache& cache=gIconBlit) {
     if (!glyph.ok() || !gVis.trueColor || !blitEnsure(box,cache)) return;
-    const uint32_t bgRgb = pixelToRgb(bgPixel);
-    const unsigned bgA = gSurf.argb ? (unsigned)(bgPixel >> 24) & 0xffu : 255u;
-    for (size_t i = 0; i < (size_t)box * (size_t)box; ++i) cache.buffer[i] = (uint32_t)bgPixel;
+    // Sobre o vidro líquido o fundo muda píxel a píxel: lê-se do próprio vidro.
+    const bool overGlass = gLiquid.ready() && bgPixel == cBg && dst == gBarTarget;
+    auto bgAt = [&](int px, int py) -> unsigned long {
+        return overGlass && px >= 0 && py >= 0 && px < gLiquid.w && py < gLiquid.h ? gLiquid.pixel(px, py) : bgPixel;
+    };
+    for (int j = 0; j < box; ++j)
+        for (int i = 0; i < box; ++i) cache.buffer[(size_t)j * box + i] = (uint32_t)bgAt(x + i, y + j);
     const int ox = x + (box - glyph.w) / 2, oy = y + (box - glyph.h) / 2;
-    const unsigned bgR = (bgRgb >> 16) & 0xffu, bgG = (bgRgb >> 8) & 0xffu, bgB = bgRgb & 0xffu;
     for (int gy = 0; gy < glyph.h; ++gy) {
         const int py = oy + gy;
         if (py < y || py >= y + box) continue;
@@ -283,23 +292,17 @@ void blitIcon(Drawable dst, const Image& glyph, int x, int y, int box, unsigned 
             const uint32_t p = glyph.px[(size_t)gy * glyph.w + gx];
             const unsigned a = p >> 24;
             if (!a) continue;
-            uint32_t rgb = p & 0xffffffu;
-            if (gSurf.argb) {   // pré-multiplicado: ícone sobre o vidro
-                const unsigned outA = a + bgA * (255u - a) / 255u;
-                auto mix = [&](unsigned src, unsigned bg) { return (src * a + bg * (255u - a) + 127u) / 255u; };
-                cache.buffer[(size_t)(py - y) * (size_t)box + (size_t)(px - x)] =
-                    (outA << 24) | (mix((p >> 16) & 0xffu, (bgRgb >> 16) & 0xffu) << 16) |
-                    (mix((p >> 8) & 0xffu, (bgRgb >> 8) & 0xffu) << 8) | mix(p & 0xffu, bgRgb & 0xffu);
+            const unsigned long bp = bgAt(px, py);
+            const uint32_t bgRgb = pixelToRgb(bp);
+            auto mix = [&](unsigned src, unsigned bg) { return (src * a + bg * (255u - a) + 127u) / 255u; };
+            const uint32_t rgb = mix((p >> 16) & 0xffu, (bgRgb >> 16) & 0xffu) << 16 |
+                                 mix((p >> 8) & 0xffu, (bgRgb >> 8) & 0xffu) << 8 | mix(p & 0xffu, bgRgb & 0xffu);
+            if (gSurf.argb) {   // pré-multiplicado: ícone sobre o vidro, o alfa também se compõe
+                const unsigned bgA = (unsigned)(bp >> 24) & 0xffu, outA = a + bgA * (255u - a) / 255u;
+                cache.buffer[(size_t)(py - y) * (size_t)box + (size_t)(px - x)] = (outA << 24) | rgb;
                 continue;
             }
-            if (a != 255) {
-                const unsigned sr = (p >> 16) & 0xffu, sg = (p >> 8) & 0xffu, sb = p & 0xffu;
-                rgb = (((sr * a + bgR * (255u - a) + 127u) / 255u) << 16) |
-                      (((sg * a + bgG * (255u - a) + 127u) / 255u) << 8) |
-                       ((sb * a + bgB * (255u - a) + 127u) / 255u);
-            }
-            cache.buffer[(size_t)(py - y) * (size_t)box + (size_t)(px - x)] =
-                (uint32_t)(rgbToPixel(rgb) | (gSurf.argb ? 0xff000000ul : 0));
+            cache.buffer[(size_t)(py - y) * (size_t)box + (size_t)(px - x)] = (uint32_t)rgbToPixel(rgb);
         }
     }
     XPutImage(dpy, dst, gc, cache.image, 0, 0, x, y, (unsigned)box, (unsigned)box);
@@ -1246,11 +1249,32 @@ void drawBar() {
     // copiado de uma vez. Sem isto, o XClearWindow e o reenchimento davam um
     // flash visível sempre que a barra redesenhava.
     const Drawable target = XCreatePixmap(dpy, barWin, screenW, barH, (unsigned)gSurf.depth);
+    gBarTarget = target;
+    if (gSurf.liquid && (gLiquidStale || gLiquid.w != screenW || gLiquid.h != barH)) {
+        // Pílula flutuante: refrata o papel de parede que fica por trás da barra.
+        gLiquidStale = false;
+        nigor_liquid::Params lp;
+        lp.inset = std::max(3, barH / 9);
+        lp.radius = (barH - 2 * lp.inset) / 2.0;
+        lp.bezel = std::min(14.0, lp.radius);
+        lp.thickness = 12;
+        const int wy = barY + (barPos == "top" ? 0 : screenH - barH);
+        nigor_liquid::Image back = nigor_liquid::wallpaper(dpy, scr, barX, wy, screenW, barH);
+        if (back.px.empty()) back = {screenW, barH, std::vector<uint32_t>((size_t)screenW * barH, pixelToRgb(cBg))};
+        nigor_liquid::build(gLiquid, std::move(back), lp, nigor_appearance::tokens(nigor_appearance::light()), gSurf.argb);
+        cMuted = hexColor(gLiquid.dim.c_str(), cText);
+    }
+    if (gLiquid.ready()) {   // Liquid Glass: rebordo com luz e o brilho que segue o ponteiro
+        nigor_liquid::light(gLiquid, 1.0, gPointerX, gPointerY);
+        nigor_liquid::put(dpy, target, gc, gLiquid, gSurf.visual, gSurf.depth);
+    } else {
     // fundo
     XSetForeground(dpy, gc, cBg);
     XFillRectangle(dpy, target, gc, 0, 0, screenW, barH);
+    }
     // Lábio da laca: contorno e, logo abaixo, o fio de luz que vem de cima.
-    if (gSurf.argb) {   // vidro: luz no rebordo, a apagar-se para dentro da barra
+    if (gLiquid.ready()) {
+    } else if (gSurf.argb) {   // vidro: luz no rebordo, a apagar-se para dentro da barra
         if (barPos == "top") nigor_glass::rim(dpy, target, gc, gSurf, gTint.c_str(), 0, barH - 1, screenW, 1);
         else nigor_glass::rim(dpy, target, gc, gSurf, gTint.c_str(), 0, 0, screenW, std::max(4, barH / 7));
     } else {
@@ -1350,7 +1374,9 @@ void drawBar() {
         nigor_text::draw(dpy, target, gc, font, x, nigor_text::baseline(0, barH, font), where);
         x += textW(where) + gBar.cellGap * 2;
     }
-    const int inset = gBar.cellInset, cellCh = barH - 2 * inset;
+    // Na pílula de vidro as células ficam dentro dela, longe do rebordo.
+    const int inset = gLiquid.ready() ? std::max(gBar.cellInset, (int)gLiquid.p.inset + 3) : gBar.cellInset,
+              cellCh = barH - 2 * inset;
     const int iconPx = std::max(8, cellCh - 2 * std::max(2, gBar.cellGap / 2));
     std::vector<std::string> appKeys;
     for (const Window w : clients) {
@@ -1376,7 +1402,11 @@ void drawBar() {
             XDrawLine(dpy, target, gc, x + nigor_appearance::r1, inset,
                       x + cw - nigor_appearance::r1 - 1, inset);
         }
-        if (active) {
+        if (active && gLiquid.ready()) {
+            // Na pílula: um traço curto e redondo sob o ícone, dentro do vidro.
+            const int lw = std::max(8, cw / 3), ly = barH - (int)gLiquid.p.inset - 5;
+            ember::rounded(dpy, target, gc, x + (cw - lw) / 2, ly, lw, 3, 1, cRibbonHi);
+        } else if (active) {
             // A fita: 3 px na base da barra, corpo no acento e fio especular por cima.
             const int rx0 = x + nigor_appearance::s1, rw = std::max(1, cw - 2 * nigor_appearance::s1);
             XSetForeground(dpy, gc, cRibbon);
@@ -1897,6 +1927,7 @@ nigor_glass::Surface barSurface() {
 
 void reloadBarConfig() {
     loadConfig();
+    gLiquidStale = true;
     {
         const nigor_glass::Surface next = barSurface();
         if (next.argb != gSurf.argb) {
@@ -2145,6 +2176,43 @@ int runSelfTest() {
         int fresh = 100;
         check(batteryAlert(parseBattery("3", "Discharging"), fresh) == 5, "bateria: abaixo de 5 % avisa o 5 %");
     }
+    {   // Liquid Glass (liquid.h): física do rebordo, geometria e legibilidade
+        namespace L = nigor_liquid;
+        const L::Params p;
+        const double edge0 = L::shift(0, p), mid = L::shift(p.bezel / 2, p), end = L::shift(p.bezel, p);
+        const double expected = p.thickness * std::tan(M_PI / 2 - std::asin(1 / p.ior));   // raio rasante, Snell
+        // A ¼ px da aresta o raio ainda não é rasante: o desvio fica abaixo do limite de Snell, mas perto.
+        check(edge0 <= expected && edge0 > 0.75 * expected, "liquid: desvio na aresta perto de espessura·tan(90°-asin(1/n))");
+        check(edge0 > mid && mid > 0 && end == 0, "liquid: o desvio cai da aresta para dentro e é 0 no fim do rebordo");
+        double gx, gy;
+        check(L::sdf(50, 30, 100, 60, 10, gx, gy) < 0 && L::sdf(0.5, 0.5, 100, 60, 10, gx, gy) > 0,
+              "liquid: centro dentro, canto arredondado fora");
+        L::sdf(99, 30, 100, 60, 10, gx, gy);
+        check(gx == 1 && gy == 0, "liquid: na aresta direita a normal aponta para fora (+x)");
+        L::Image flat{40, 30, std::vector<uint32_t>(1200, 0x336699u)};
+        L::boxBlur(flat, 6);
+        check(std::all_of(flat.px.begin(), flat.px.end(), [](uint32_t v) { return v == 0x336699u; }),
+              "liquid: o desfoque não muda uma imagem lisa");
+        // Fundo meio branco meio preto: o texto continua legível em todo o vidro.
+        const auto& tk = nigor_appearance::tokens(false);
+        L::Image half{120, 80, std::vector<uint32_t>(9600)};
+        for (int i = 0; i < 9600; ++i) half.px[(size_t)i] = (i % 120) < 60 ? 0xFFFFFFu : 0x000000u;
+        L::Glass g;
+        L::build(g, half, p, tk, false);
+        double worst = 99;
+        for (int y = (int)p.bezel; y < g.h - (int)p.bezel; ++y)
+            for (int x = (int)p.bezel; x < g.w - (int)p.bezel; ++x)
+                worst = std::min(worst, nigor_glass::contrast(nigor_glass::rgb(tk.text), L::rgbOf(g.pixel(x, y))));
+        printf("      liquid: alfa %.2f, pior contraste do texto %.2f\n", g.alpha, worst);
+        check(worst >= 4.5, "liquid: texto >= 4.5:1 sobre o vidro medido (fundo branco e preto)");
+        L::Glass a;
+        L::build(a, half, p, tk, true);
+        check((a.pixel(0, 0) >> 24) == 0 && (a.pixel(60, 40) >> 24) == 255, "liquid ARGB: canto transparente, centro opaco");
+        L::light(g);
+        // Luz a -60° (cima-esquerda): a aresta de cima-esquerda brilha mais que a de baixo-direita.
+        const auto lum = [&](int x, int y) { return nigor_glass::luminance(L::rgbOf(g.pixel(x, y))); };
+        check(lum(60, 1) > lum(60, g.h - 2), "liquid: o rebordo virado para a luz brilha mais");
+    }
     {   // Activity Bar: que leitor se mostra
         using nigor_mpris::Player;
         const std::vector<Player> ps{{"a", "Paused", "Pausado", ""}, {"b", "Playing", "A tocar", "Banda"},
@@ -2311,6 +2379,25 @@ int main(int argc, char** argv) {
                 // A aplicação mudou o próprio ícone: refazer só esta entrada, sem
                 // tocar nas restantes.
                 invalidateWindowIcon(ev.xproperty.window);
+                dirty = true;
+            }
+            if (ev.type == PropertyNotify && ev.xproperty.window == RootWindow(dpy, scr) &&
+                ev.xproperty.atom == XInternAtom(dpy, "_XROOTPMAP_ID", False) && gSurf.liquid) {
+                gLiquidStale = true;   // papel de parede novo: refratar o novo
+                dirty = true;
+            }
+            if (ev.type == MotionNotify && ev.xmotion.window == barWin && gSurf.animate && gLiquid.ready()) {
+                static auto last = std::chrono::steady_clock::time_point{};
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last >= std::chrono::milliseconds(33)) {   // brilho do rebordo: ≤ 30 por segundo
+                    last = now;
+                    gPointerX = ev.xmotion.x;
+                    gPointerY = ev.xmotion.y;
+                    dirty = true;
+                }
+            }
+            if (ev.type == LeaveNotify && ev.xcrossing.window == barWin && gPointerX > -1e8) {
+                gPointerX = gPointerY = -1e9;
                 dirty = true;
             }
             if (ev.type == MotionNotify && ev.xmotion.window == barWin) {

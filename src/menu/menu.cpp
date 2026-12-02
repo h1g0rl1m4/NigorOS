@@ -18,6 +18,7 @@
 #include "ember.h"
 #include "text.h"
 #include "glass.h"
+#include "liquid.h"
 #include "icon_image.h"
 #include "screenshot_shortcuts.h"
 
@@ -36,6 +37,8 @@
 #include <string>
 #include <sys/vfs.h>
 #include <unistd.h>
+#include <chrono>
+#include <cmath>
 #include <vector>
 
 namespace {
@@ -524,6 +527,8 @@ nigor_text::Font fBody, fSmall, fTitle;
 struct Pal { unsigned long bg, surface, raised, sunken, outline, text, dim, accentFill, accent, error, sheen; } c{};
 const nigor_appearance::Tokens* tk = nullptr;
 nigor_glass::Surface surf;   // vidro quando o material e o compositor o permitem
+nigor_liquid::Glass liquid;  // Liquid Glass: o fundo refratado (só com surf.liquid)
+double lensStrength = 1.0, pointerX = -1e9, pointerY = -1e9;   // animação e brilho do ponteiro
 std::string accentHex;
 
 // Alvos navegáveis pelo teclado: fixados (sem pesquisa) e depois a lista.
@@ -554,11 +559,15 @@ void blit(Drawable d, const Image& img, int x, int y, unsigned long bgPixel) {
     if (!xi->data) { XDestroyImage(xi); return; }
     auto shift = [](unsigned long m) { int s = 0; while (m && !(m & 1)) { m >>= 1; ++s; } return s; };
     const int rs = shift(v->red_mask), gs = shift(v->green_mask), bs = shift(v->blue_mask);
-    auto chan = [&](unsigned long m) { return (uint32_t)((bgPixel & m) >> shift(m)) & 255u; };
-    const uint32_t bg = chan(v->red_mask) << 16 | chan(v->green_mask) << 8 | chan(v->blue_mask);
-    const uint32_t bgA = surf.argb ? (uint32_t)(bgPixel >> 24) & 255u : 255u;
+    // Sobre o vidro líquido o fundo muda píxel a píxel: lê-se do próprio vidro.
+    const bool overGlass = liquid.ready() && bgPixel == c.surface;
     for (int yy = 0; yy < img.h; ++yy)
         for (int xx = 0; xx < img.w; ++xx) {
+            const unsigned long bp = overGlass && x + xx >= 0 && y + yy >= 0 && x + xx < liquid.w && y + yy < liquid.h
+                                         ? liquid.pixel(x + xx, y + yy) : bgPixel;
+            const uint32_t bg = (uint32_t)((bp >> rs) & 255u) << 16 | (uint32_t)((bp >> gs) & 255u) << 8 |
+                                (uint32_t)((bp >> bs) & 255u);
+            const uint32_t bgA = surf.argb ? (uint32_t)(bp >> 24) & 255u : 255u;
             const uint32_t p = img.px[(size_t)yy * img.w + xx], a = p >> 24;
             auto mix = [&](int sh) { return (((p >> sh) & 255u) * a + ((bg >> sh) & 255u) * (255u - a)) / 255u; };
             const unsigned long outA = surf.argb ? (unsigned long)(a + bgA * (255u - a) / 255u) << 24 : 0;
@@ -589,21 +598,26 @@ void draw() {
     using namespace nigor_appearance;
     hits.clear();
     const Pixmap buf = XCreatePixmap(dpy, win, (unsigned)mw, (unsigned)mh, (unsigned)surf.depth);
-    ember::rounded(dpy, buf, gc, 0, 0, mw, mh, 0, c.outline);
-    ember::rounded(dpy, buf, gc, 1, 1, mw - 2, mh - 2, r2 - 1, c.surface);
-    // A fita no topo, como nos painéis da barra.
-    ember::rounded(dpy, buf, gc, 0, 0, mw, 3, 0, c.accentFill);
-    XSetForeground(dpy, gc, c.accent);
-    XDrawLine(dpy, buf, gc, 0, 0, mw - 1, 0);
-    nigor_glass::rim(dpy, buf, gc, surf, tk->bg, 1, 3, mw - 2, s3);   // vidro: luz logo abaixo da fita
+    if (liquid.ready()) {   // Liquid Glass: o fundo refratado, com a luz e o brilho do ponteiro
+        nigor_liquid::light(liquid, lensStrength, pointerX, pointerY);
+        nigor_liquid::put(dpy, buf, gc, liquid, surf.visual, surf.depth);
+    } else {
+        ember::rounded(dpy, buf, gc, 0, 0, mw, mh, 0, c.outline);
+        ember::rounded(dpy, buf, gc, 1, 1, mw - 2, mh - 2, r2 - 1, c.surface);
+        // A fita no topo, como nos painéis da barra.
+        ember::rounded(dpy, buf, gc, 0, 0, mw, 3, 0, c.accentFill);
+        XSetForeground(dpy, gc, c.accent);
+        XDrawLine(dpy, buf, gc, 0, 0, mw - 1, 0);
+        nigor_glass::rim(dpy, buf, gc, surf, tk->bg, 1, 3, mw - 2, s3);   // vidro: luz logo abaixo da fita
+    }
     const int pad = s4, inner = mw - 2 * pad;
 
     // rodapé: utilizador e energia
     const int footH = fBody.height() + 2 * s4;
     const int footY = mh - footH;
-    ember::rounded(dpy, buf, gc, 1, footY, mw - 2, footH - 1, 0, c.bg);
+    if (!liquid.ready()) ember::rounded(dpy, buf, gc, 1, footY, mw - 2, footH - 1, 0, c.bg);
     XSetForeground(dpy, gc, c.outline);
-    XDrawLine(dpy, buf, gc, 1, footY, mw - 2, footY);
+    XDrawLine(dpy, buf, gc, liquid.ready() ? s4 : 1, footY, mw - (liquid.ready() ? s4 : 2), footY);
     {
         const passwd* pw = getpwuid(getuid());
         std::string user = pw && pw->pw_gecos && *pw->pw_gecos ? pw->pw_gecos : pw ? pw->pw_name : "utilizador";
@@ -939,12 +953,21 @@ int main(int argc, char** argv) {
     };
     int x = 0, y = 0;
     place(x, y);
+    // Liquid Glass: lê o ecrã por trás do menu antes de o abrir e refrata-o.
+    nigor_liquid::Params lens;
+    double buildMs = 0;
+    if (surf.liquid) {
+        const auto t0 = std::chrono::steady_clock::now();
+        nigor_liquid::build(liquid, nigor_liquid::screen(dpy, scr, x, y, mw, mh), lens, *tk, surf.argb);
+        buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (liquid.ready()) c.dim = col(liquid.dim.c_str());   // texto secundário legível neste fundo
+    }
     const int randrBase = nigor_display::subscribe(dpy);
     XWindowAttributes rootAttrs{};
     XGetWindowAttributes(dpy, root, &rootAttrs);
     XSelectInput(dpy, root, rootAttrs.your_event_mask | StructureNotifyMask);
     XSetWindowAttributes swa{};
-    swa.background_pixel = c.surface;
+    swa.background_pixel = liquid.ready() && surf.argb ? 0 : c.surface;
     swa.override_redirect = True;
     swa.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | PointerMotionMask;
     win = nigor_glass::create(dpy, root, x, y, mw, mh, surf, swa, CWBackPixel | CWOverrideRedirect | CWEventMask);
@@ -953,26 +976,69 @@ int main(int argc, char** argv) {
     XSetClassHint(dpy, win, &ch);
     XStoreName(dpy, win, "NigorOS Menu");
     gc = XCreateGC(dpy, win, 0, nullptr);
-    auto reshape = [&] {   // cantos dos painéis (r2)
+    auto reshape = [&] {   // cantos dos painéis (r2); o vidro líquido em ARGB já traz os cantos no alfa
+        if (liquid.ready() && surf.argb) return;
         const Pixmap mask = XCreatePixmap(dpy, win, (unsigned)mw, (unsigned)mh, 1);
         const GC mgc = XCreateGC(dpy, mask, 0, nullptr);
         XSetForeground(dpy, mgc, 0);
         XFillRectangle(dpy, mask, mgc, 0, 0, (unsigned)mw, (unsigned)mh);
-        ember::rounded(dpy, mask, mgc, 0, 0, mw, mh, nigor_appearance::r2, 1);
+        ember::rounded(dpy, mask, mgc, 0, 0, mw, mh, liquid.ready() ? (int)lens.radius : nigor_appearance::r2, 1);
         XShapeCombineMask(dpy, win, ShapeBounding, 0, 0, mask, ShapeSet);
         XFreeGC(dpy, mgc);
         XFreePixmap(dpy, mask);
     };
     reshape();
+    // Abertura (perfil premium): sobe 24 px em 260 ms e a lente entra com mais
+    // força e assenta como uma mola. Sem fade por _NET_WM_WINDOW_OPACITY: com o
+    // picom, mudá-la a cada frame parou o Xorg 1,2 s (medido).
+    const bool animateOpen = surf.animate && liquid.ready();
+    if (animateOpen) {
+        XMoveWindow(dpy, win, x, y + 24);
+        draw();   // aquece: ícones lidos do disco antes do 1.º frame, não durante a animação
+    }
     XMapRaised(dpy, win);
     if (!probe && !grabMenu()) {
         std::fprintf(stderr, "nigor-menu: nao foi possivel capturar teclado/rato\n");
         return 1;
     }
+    int frames = 0;
+    double worstFrame = 0;
+    if (animateOpen) {
+        using clock = std::chrono::steady_clock;
+        const auto start = clock::now();
+        for (;;) {
+            const auto f0 = clock::now();
+            const double t = std::chrono::duration<double, std::milli>(f0 - start).count() / 260.0;
+            if (t >= 1) break;
+            const double e = 1 - std::pow(1 - t, 3);   // ease-out cúbico
+            lensStrength = 1 + 1.2 * std::exp(-6 * t) * std::cos(10 * t);
+            XMoveWindow(dpy, win, x, y + (int)std::lround(24 * (1 - e)));
+            draw();
+            XSync(dpy, False);
+            const double ms = std::chrono::duration<double, std::milli>(clock::now() - f0).count();
+            worstFrame = std::max(worstFrame, ms);
+            ++frames;
+            if (ms < 16) usleep((useconds_t)((16 - ms) * 1000));
+        }
+        lensStrength = 1;
+        XMoveWindow(dpy, win, x, y);
+    }
+    const auto d0 = std::chrono::steady_clock::now();
     draw();
+    XSync(dpy, False);
+    const double drawMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d0).count();
     if (probe) {
         std::printf("probe: menu mapeado %dx%d com %d fixados e %zu aplicações\n", mw, mh, pinnedCount,
                     apps.size() - (size_t)pinnedCount);
+        // Segundo desenho, já com os ícones em memória: o custo de cada redesenho.
+        const auto d1 = std::chrono::steady_clock::now();
+        draw();
+        XSync(dpy, False);
+        const double redrawMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d1).count();
+        std::printf("probe: 1.º desenho após mapear %.1f ms, redesenho %.1f ms\n", drawMs, redrawMs);
+        if (surf.liquid)
+            std::printf("probe: liquid %s, construir %.1f ms, desenhar %.1f ms, abertura %d frames (pior %.1f ms)\n",
+                        surf.argb ? "argb" : "opaco", buildMs, drawMs, frames, worstFrame);
         XFlush(dpy);
         usleep(getenv("NIGOR_MENU_PROBE_MS") ? 1000 * std::atoi(getenv("NIGOR_MENU_PROBE_MS")) : 400000);
         return 0;
@@ -990,6 +1056,9 @@ int main(int argc, char** argv) {
         XEvent ev;
         XNextEvent(dpy, &ev);
         if (nigor_display::changed(dpy, ev, randrBase)) {
+            // shortcut: o vidro líquido foi medido para a posição antiga; com outro ecrã o menu
+            // passa a sólido até reabrir (reler o fundo exigiria esconder a janela).
+            liquid = {};
             place(x, y);
             XMoveResizeWindow(dpy, win, x, y, (unsigned)mw, (unsigned)mh);
             reshape();
@@ -1053,7 +1122,13 @@ int main(int argc, char** argv) {
             int lx = 0, ly = 0;
             local(ev.xmotion.x_root, ev.xmotion.y_root, lx, ly);
             const Hit* h = hitAt(lx, ly);
+            if (surf.animate && liquid.ready()) { pointerX = lx; pointerY = ly; }
             if (h && h->target >= 0 && h->target != sel) { sel = h->target; draw(); }
+            else if (surf.animate && liquid.ready()) {   // o brilho do rebordo segue o ponteiro (≤ 60 por segundo)
+                static auto last = std::chrono::steady_clock::time_point{};
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last >= std::chrono::milliseconds(16)) { last = now; draw(); }
+            }
         } else if (ev.type == ButtonPress) {
             int lx = 0, ly = 0;
             local(ev.xbutton.x_root, ev.xbutton.y_root, lx, ly);

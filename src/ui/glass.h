@@ -26,13 +26,13 @@
 
 namespace nigor_glass {
 
-enum class Material { Frosted, Clear, Adaptive, Solid };
+enum class Material { Liquid, Frosted, Clear, Adaptive, Solid };
 enum class Profile { Premium, Balanced, Performance };
 
 // Valores de [appearance] material / graphics. Desconhecido = o valor por omissão.
 inline Material material(const std::string& v) {
     return v == "clear" ? Material::Clear : v == "adaptive" ? Material::Adaptive
-         : v == "solid" ? Material::Solid : Material::Frosted;
+         : v == "solid" ? Material::Solid : v == "frosted" ? Material::Frosted : Material::Liquid;
 }
 inline Profile profile(const std::string& v) {
     return v == "equilibrado" ? Profile::Balanced : v == "desempenho" ? Profile::Performance
@@ -109,7 +109,8 @@ inline std::string legibleDim(const nigor_appearance::Tokens& t, double alpha,
 // superfície (só o Adaptive as usa; vazio = qualquer fundo).
 inline Spec spec(Material m, Profile p, const nigor_appearance::Tokens& t,
                  const std::vector<Rgb>& behind = {}) {
-    if (p == Profile::Performance || m == Material::Solid) return {};
+    // Liquid pinta o próprio vidro (liquid.h): para o compositor é opaco.
+    if (p == Profile::Performance || m == Material::Solid || m == Material::Liquid) return {};
     // O alfa segue o texto principal; o secundário ajusta a cor (legibleDim) em vez
     // de tornar o vidro opaco.
     const bool measured = m == Material::Adaptive && !behind.empty();
@@ -138,6 +139,8 @@ struct Surface {
     bool argb = false;
     double alpha = 1.0;
     bool blur = false;
+    bool liquid = false;   // Liquid Glass: o programa refrata o fundo (liquid.h)
+    bool animate = false;  // perfil premium: animações e luz que segue o ponteiro
     std::string dim;   // texto secundário legível (vazio = textDim do tema)
     // Píxel para esta superfície; em ARGB, pré-multiplicado com o alfa dado.
     unsigned long pixel(Display* d, const char* hex, double a = 1.0) const {
@@ -192,10 +195,25 @@ inline Surface surface(Display* d, int scr, int x = 0, int y = 0, int w = 0, int
     s.cmap = DefaultColormap(d, scr);
     s.depth = DefaultDepth(d, scr);
     const Tokens& t = tokens(light());   // light() também decide o alto contraste
-    if (highContrast() || !compositor(d, scr)) return s;
+    if (highContrast()) return s;
     const Material m = material(setting("appearance", "material"));
+    const Profile prof = profile(setting("appearance", "graphics"));
+    const bool composited = compositor(d, scr);
+    if (m == Material::Liquid && prof != Profile::Performance) {
+        // Vidro líquido: o programa lê o fundo e refrata-o (liquid.h), por isso
+        // funciona sem compositor; com compositor, ARGB só pelos cantos suaves.
+        s.liquid = true;
+        s.animate = prof == Profile::Premium && setting("appearance", "motion") != "false";
+        XVisualInfo vi{};
+        if (composited && XMatchVisualInfo(d, scr, 32, TrueColor, &vi)) {
+            s.visual = vi.visual; s.depth = 32; s.argb = true;
+            s.cmap = XCreateColormap(d, RootWindow(d, scr), vi.visual, AllocNone);
+        }
+        return s;
+    }
+    if (!composited) return s;
     const std::vector<Rgb> behind = m == Material::Adaptive ? wallpaperUnder(d, scr, x, y, w, h) : std::vector<Rgb>{};
-    const Spec sp = spec(m, profile(setting("appearance", "graphics")), t, behind);
+    const Spec sp = spec(m, prof, t, behind);
     XVisualInfo vi{};
     if (sp.alpha >= 1.0 || !XMatchVisualInfo(d, scr, 32, TrueColor, &vi)) return s;
     s.visual = vi.visual;
@@ -241,7 +259,7 @@ inline Window create(Display* d, Window parent, int x, int y, int w, int h, cons
 }
 // Marca a janela para o compositor: 2 = vidro desfocado, 1 = só translúcido, 0 = sólido.
 inline void mark(Display* d, Window w, const Surface& s) {
-    const unsigned long v = !s.argb ? 0 : s.blur ? 2 : 1;
+    const unsigned long v = s.liquid ? 3 : !s.argb ? 0 : s.blur ? 2 : 1;
     XChangeProperty(d, w, XInternAtom(d, "_NIGOR_GLASS", False), XA_CARDINAL, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char*>(&v), 1);
 }

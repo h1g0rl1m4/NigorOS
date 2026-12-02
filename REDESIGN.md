@@ -553,3 +553,57 @@ Ferramentas de ensaio: `tools/ensaio-vidro.sh`, `tools/medir-vidro.sh`,
 `tools/raiz.c` (fundo do root com `_XROOTPMAP_ID`; no Xephyr o feh não a
 publica) e `tools/leitor-mpris.py` (leitor MPRIS de ensaio).
 Capturas: `capturas/vidro2-frosted-clear.png`.
+
+## Fase 13 — Liquid Glass com refração real
+
+Pesquisa: técnicas de kube.io («Liquid Glass in the browser») e aave.com
+(«Building glass for the web»): perfil de rebordo squircle, lei de Snell,
+franja cromática e luz especular dependente da normal. Do LunariaOS vi a
+imagem de apresentação do repositório (barra flutuante arredondada, cartões e
+janelas de cantos grandes). O próprio site avisa que as pré-visualizações são
+simuladas.
+
+Novo `src/ui/liquid.h` (`nigor_liquid`). Não é transparência: o programa lê
+os píxeis que estão por trás da superfície e pinta-os como uma lâmina de vidro.
+
+- **Fundo:** o menu copia o ecrã (`XCopyArea` com `IncludeInferiors`) antes de
+  se mapear; com o picom, vêm também as janelas. A barra usa o papel de parede
+  (`_XROOTPMAP_ID`) e refaz-se quando ele muda.
+- **Desfoque:** 3 caixas separáveis (≈ gaussiano, raio 10) e saturação × 1,45.
+- **Refração:** perfil do rebordo h(x) = (1 − (1 − x)⁴)^¼. Um raio vertical
+  dobra pela lei de Snell (n = 1,5) e desvia-se espessura·tan(θ₁ − θ₂) para
+  dentro (espessura 22 px, rebordo 20 px). A franja cromática desloca o vermelho
+  e o azul ±12 % do desvio.
+- **Luz:** especular no rebordo virado para a luz (−60°), com reflexo a 35 %
+  no lado oposto, aresta sempre acesa (Fresnel 0,18) e um brilho gaussiano
+  (σ = 70 px) que segue o ponteiro no perfil premium.
+- **Legibilidade:** o tom tem o menor alfa (mínimo 0,25) que mantém o texto
+  a ≥ 4,5:1 sobre as cores que lá estão de facto (amostras do fundo desfocado).
+  O texto secundário ajusta-se com `legibleDim`.
+- **Barra:** pílula flutuante (margem `barH/9`, cantos de meia altura). A
+  janela ativa passa a um traço curto sob o ícone, dentro do vidro.
+- **Menu:** cantos de 18 px com alfa (ARGB) quando há compositor e máscara
+  sem ele. Abre a subir 24 px em 260 ms, com a lente a assentar como uma mola.
+- `[appearance] material=liquid` é o novo valor por omissão. Funciona sem
+  compositor; para o picom é opaco (`_NIGOR_GLASS = 3`, sem desfoque dele).
+
+Medições:
+
+| o quê | onde | valor |
+|---|---|---|
+| construir o vidro do menu (460×640) | Xephyr | 31–49 ms |
+| construir o vidro do menu (508×640) | Xorg real | 48–83 ms |
+| redesenho do menu em vidro / sólido | Xephyr | 2,1–2,2 ms / 0,3 ms |
+| redesenho do menu em vidro | Xorg real | 2,9–4,3 ms |
+| barra liquid, 1 redesenho/s, 20 s | Xephyr | Xephyr 0,10 %, nigor-bar 0,35–0,40 % |
+| barra frosted (desfoque do picom), 20 s | Xephyr | Xephyr 8,10 %, nigor-bar 0,10 % |
+
+Não resolvido: na sessão real, o 1.º desenho após abrir esperou 265–900 ms
+pelo servidor. Reproduzi o mesmo com um programa de 20 linhas sem nada do
+NigorOS (`XPutImage` de 508×640 com uma janela mapeada). Nessa altura, o fio
+principal do Xorg estava a ~100 % em repouso e o `clamscan` do CyberSafe a
+~120 %. A abertura animada sofre com isso: no Xephyr fez 2–3 frames em vez
+de ~16. Não medi o Xorg sem essa carga.
+
+Fora desta fase: partículas, cartões 3D, vidro nos painéis de som, rede e
+notificações, e reler o fundo do menu quando o ecrã muda (hoje passa a sólido).

@@ -232,7 +232,7 @@ void buildPages() {
         p.rows.push_back({"Tamanho da letra", "em píxeis", "appearance",
                           "font_size", "", {}, 10, 20, 2, STEPPER});
         p.rows.push_back({"Material", "vidro da barra e dos painéis", "appearance", "material",
-                          "", {"frosted", "clear", "adaptive", "solid"}, 0, 0, 1, CHOICE});
+                          "", {"liquid", "frosted", "clear", "adaptive", "solid"}, 0, 0, 1, CHOICE});
         p.rows.push_back({"Perfil gráfico", "desempenho: sem vidro nem animações", "appearance", "graphics",
                           "", {"premium", "equilibrado", "desempenho"}, 0, 0, 1, CHOICE});
         pages.push_back(p);
@@ -936,9 +936,11 @@ static int selftest() {
             const Spec bal = spec(Material::Clear, Profile::Balanced, t);
             check(!bal.blur && bal.alpha >= 0.94 && bal.alpha < 1.0, "perfil equilibrado: translúcido sem desfoque");
         }
-        check(material("adaptive") == Material::Adaptive && material("xyz") == Material::Frosted &&
+        check(material("adaptive") == Material::Adaptive && material("xyz") == Material::Liquid && material("frosted") == Material::Frosted &&
               profile("desempenho") == Profile::Performance && profile("") == Profile::Premium,
               "valores de material e perfil (desconhecido = omissão)");
+        check(spec(Material::Liquid, Profile::Premium, nigor_appearance::tokens(false)).alpha == 1.0,
+              "liquid é opaco para o compositor (o programa refrata o fundo)");
         Surface s; s.argb = true;
         check(s.pixel(nullptr, "#FF0000", 0.5) == 0x80800000ul && s.pixel(nullptr, "#141014") == 0xFF141014ul,
               "píxel ARGB pré-multiplicado");
