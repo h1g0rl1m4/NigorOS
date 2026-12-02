@@ -429,3 +429,57 @@ do dispositivo (`/org/freedesktop/NetworkManager/Devi...`) em vez do nome.
 
 Instalar: `sudo ~/nigor-redesign/tools/instalar.sh network`
 Reverter: `sudo cp -a /nigor/bin/nigor-network.pre-redesign /nigor/bin/nigor-network`
+
+## Fase 8 — material de vidro (Liquid Glass)
+
+Novo `src/ui/glass.h` (`nigor_glass`). Vidro real: janela ARGB de 32 bits com o
+tom `bg` a um alfa < 1; o picom desfoca o que está por trás das janelas com
+`_NIGOR_GLASS = 2` (regra nova no fim de `etc/nigor/picom.conf`, desfoque
+gaussiano 13/6 só nessas janelas). Nada é desfocado ou translúcido sem essa marca.
+
+Configuração (`[appearance]`, também nas Definições › Personalização):
+
+| `material` | alfa (escuro / claro) | desfoque |
+|---|---|---|
+| `frosted` (omissão) | 0,90 / 0,90 | sim |
+| `clear` | 0,85 / 0,81 | sim |
+| `adaptive` | medido sobre o papel de parede por baixo, mínimo 0,40 | sim |
+| `solid` | 1 (superfície clássica) | não |
+
+| `graphics` | efeito |
+|---|---|
+| `premium` (omissão) | o material escolhido |
+| `equilibrado` | sem desfoque, alfa ≥ 0,94 |
+| `desempenho` | sólido |
+
+O alfa não é escolhido a olho: é o menor que mantém `text` e `textDim` a
+≥ 4,5:1 sobre qualquer fundo de preto a branco (Clear) ou sobre as cores
+amostradas de `_XROOTPMAP_ID` na zona da superfície (Adaptive). Os valores da
+tabela são os que o `nigor-settings --selftest` imprime. Sem compositor
+(`_NET_WM_CM_S0` sem dono) ou no tema `contraste`, a superfície é sólida.
+
+`text.h` ganhou `nigor_text::target(visual, colormap)` para o Xft desenhar em
+superfícies de 32 bits.
+
+## Fase 9 — barra de tarefas em vidro
+
+`src/bar/taskbar.cpp`: a barra, a pré-visualização das janelas e a lista de
+grupo partilham o GC, por isso usam todas a mesma superfície (`gSurf`).
+Ícones compostos com alfa pré-multiplicado (sem quadrado opaco à volta).
+Trocar entre vidro e sólido nas Definições reinicia a barra (`execv` de
+`/proc/self/exe`): o visual de uma janela X não muda depois de criada.
+
+Medição (Xephyr 1920x1080, picom xrender, barra com segundos — um redesenho
+por segundo —, 20 s, % de um núcleo):
+
+| modo | Xephyr | picom | nigor-bar |
+|---|---:|---:|---:|
+| solid | 0,05 % | 0,00 % | 0,10 % |
+| frosted + equilibrado (sem desfoque) | 0,05 % | 0,05 % | 0,15 % |
+| frosted + premium (desfoque) | 4,35 % | 0,05 % | 0,15 % |
+
+O desfoque do backend xrender é feito pelo servidor X (no Xephyr, em CPU).
+Num Xorg com glamor o custo será outro; não foi medido na sessão real.
+
+Instalar: `bin/nigor-bar`, `bin/nigor-settings`, `etc/nigor/picom.conf`,
+`etc/nigor/settings.conf`, e reiniciar o picom.

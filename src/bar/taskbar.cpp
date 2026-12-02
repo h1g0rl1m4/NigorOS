@@ -25,6 +25,7 @@
 #include "ember.h"
 #include "icon_image.h"
 #include "text.h"
+#include "glass.h"
 #include "audio_client.h"
 #include "mixer_anchor.h"
 #include "volume_flow_icons.h"
@@ -101,6 +102,9 @@ int scr = 0;
 int screenW = 0, screenH = 0, barX = 0, barY = 0, rootH = 0, randrBase = -1;
 // Cores da barra, todas dos tokens (appearance.h). cRibbon é a fita: o acento
 // escolhido pelo utilizador, com o fio de luz cRibbonHi por cima.
+// Superfície da barra (e da pré-visualização e da lista, que partilham o GC):
+// vidro ARGB quando o material e o compositor o permitem, senão a clássica.
+nigor_glass::Surface gSurf;
 unsigned long cBg, cRaised, cOutline, cSheen, cText, cMuted, cRibbon, cRibbonHi, cError, cWarn;
 Atom aType, aTypeDock, aStrut, aStrutPartial, aHidden, aClientList, aActive,
      aWmName, aNetWmName, aUtf8, aSupported, aNetWmIcon, aCells;
@@ -119,6 +123,7 @@ int hoverIndex = -1;  // botão sob o rato (-1 = nenhum)
 volatile sig_atomic_t reloadFlag = 0;
 void onConfigHup(int) { reloadFlag = 1; }
 bool probeMode = false;
+char** gArgv = nullptr;   // para reiniciar quando a superfície muda (vidro <-> sólido)
 bool iconDebug = false;   // --icondebug: registar a fonte do ícone escolhida
 XErrorHandler previousErrorHandler = nullptr;
 
@@ -132,6 +137,7 @@ int handleXError(Display* display, XErrorEvent* error) {
 std::string cfg(const std::string& section,const std::string& key) { return nigor_appearance::setting(section,key); }
 
 unsigned long hexColor(const char* hex, unsigned long fallback) {
+    if (gSurf.argb) return hex && *hex == '#' ? gSurf.pixel(dpy, hex) : fallback;
     XColor parsed{};
     Colormap cm = DefaultColormap(dpy, scr);
     if (hex && *hex && XParseColor(dpy, cm, hex, &parsed) &&
@@ -202,8 +208,8 @@ int maskBits(unsigned long mask) {
     return n;
 }
 void initVisualFormat() {
-    Visual* v = DefaultVisual(dpy, scr);
-    gVis.depth = DefaultDepth(dpy, scr);
+    Visual* v = gSurf.visual;
+    gVis.depth = gSurf.depth;
     gVis.trueColor = v && v->c_class == TrueColor;
     if (!gVis.trueColor) return;
     gVis.rMask = v->red_mask; gVis.gMask = v->green_mask; gVis.bMask = v->blue_mask;
@@ -247,7 +253,7 @@ bool blitEnsure(int box, BlitCache& cache) {
     blitFree(cache);
     cache.buffer = (uint32_t*)malloc((size_t)box * (size_t)box * sizeof(uint32_t));
     if (!cache.buffer) return false;
-    cache.image = XCreateImage(dpy, DefaultVisual(dpy, scr), (unsigned)gVis.depth,
+    cache.image = XCreateImage(dpy, gSurf.visual, (unsigned)gVis.depth,
                               ZPixmap, 0, (char*)cache.buffer, (unsigned)box,
                               (unsigned)box, 32, 0);
     if (!cache.image) { blitFree(cache); return false; }
@@ -257,9 +263,12 @@ bool blitEnsure(int box, BlitCache& cache) {
 }
 // Compõe o ícone sobre a cor de fundo da célula e escreve o resultado opaco no
 // pixmap: a transparência fica correta mesmo sem visual com canal alfa.
-void blitIcon(Drawable dst, const Image& glyph, int x, int y, int box, uint32_t bgRgb, BlitCache& cache=gIconBlit) {
+// Em vidro (ARGB) o fundo é pré-multiplicado: compõe-se também o alfa, para o
+// ícone não levar um quadrado opaco à volta.
+void blitIcon(Drawable dst, const Image& glyph, int x, int y, int box, unsigned long bgPixel, BlitCache& cache=gIconBlit) {
     if (!glyph.ok() || !gVis.trueColor || !blitEnsure(box,cache)) return;
-    const unsigned long bgPixel = rgbToPixel(bgRgb);
+    const uint32_t bgRgb = pixelToRgb(bgPixel);
+    const unsigned bgA = gSurf.argb ? (unsigned)(bgPixel >> 24) & 0xffu : 255u;
     for (size_t i = 0; i < (size_t)box * (size_t)box; ++i) cache.buffer[i] = (uint32_t)bgPixel;
     const int ox = x + (box - glyph.w) / 2, oy = y + (box - glyph.h) / 2;
     const unsigned bgR = (bgRgb >> 16) & 0xffu, bgG = (bgRgb >> 8) & 0xffu, bgB = bgRgb & 0xffu;
@@ -273,6 +282,14 @@ void blitIcon(Drawable dst, const Image& glyph, int x, int y, int box, uint32_t 
             const unsigned a = p >> 24;
             if (!a) continue;
             uint32_t rgb = p & 0xffffffu;
+            if (gSurf.argb) {   // pré-multiplicado: ícone sobre o vidro
+                const unsigned outA = a + bgA * (255u - a) / 255u;
+                auto mix = [&](unsigned src, unsigned bg) { return (src * a + bg * (255u - a) + 127u) / 255u; };
+                cache.buffer[(size_t)(py - y) * (size_t)box + (size_t)(px - x)] =
+                    (outA << 24) | (mix((p >> 16) & 0xffu, (bgRgb >> 16) & 0xffu) << 16) |
+                    (mix((p >> 8) & 0xffu, (bgRgb >> 8) & 0xffu) << 8) | mix(p & 0xffu, bgRgb & 0xffu);
+                continue;
+            }
             if (a != 255) {
                 const unsigned sr = (p >> 16) & 0xffu, sg = (p >> 8) & 0xffu, sb = p & 0xffu;
                 rgb = (((sr * a + bgR * (255u - a) + 127u) / 255u) << 16) |
@@ -280,7 +297,7 @@ void blitIcon(Drawable dst, const Image& glyph, int x, int y, int box, uint32_t 
                        ((sb * a + bgB * (255u - a) + 127u) / 255u);
             }
             cache.buffer[(size_t)(py - y) * (size_t)box + (size_t)(px - x)] =
-                (uint32_t)rgbToPixel(rgb);
+                (uint32_t)(rgbToPixel(rgb) | (gSurf.argb ? 0xff000000ul : 0));
         }
     }
     XPutImage(dpy, dst, gc, cache.image, 0, 0, x, y, (unsigned)box, (unsigned)box);
@@ -1008,13 +1025,12 @@ void closeTip() {
 void paintTip() {
     if (!tipWin || tipShown < 0) return;
     using namespace nigor_appearance;
-    const Pixmap buf = XCreatePixmap(dpy, tipWin, (unsigned)tipW, (unsigned)tipH,
-                                     (unsigned)DefaultDepth(dpy, scr));
+    const Pixmap buf = XCreatePixmap(dpy, tipWin, (unsigned)tipW, (unsigned)tipH, (unsigned)gSurf.depth);
     ember::rounded(dpy, buf, gc, 0, 0, tipW, tipH, 0, cOutline);
     ember::rounded(dpy, buf, gc, 1, 1, tipW - 2, tipH - 2, r2 - 1, cRaised);
     XSetForeground(dpy, gc, cSheen);
     XDrawLine(dpy, buf, gc, r2, 1, tipW - r2 - 1, 1);
-    Picture dst = XRenderCreatePicture(dpy, buf, XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr)), 0, nullptr);
+    Picture dst = XRenderCreatePicture(dpy, buf, XRenderFindVisualFormat(dpy, gSurf.visual), 0, nullptr);
     const Window act = activeWindow();
     const int headH = font.height() + 2 * s2;
     for (size_t i = 0; i < tipCards.size(); ++i) {
@@ -1033,7 +1049,7 @@ void paintTip() {
         if (icon != windowIcons.end() && icon->second.glyph.ok()) {
             static Image small;
             small = fitToBox(icon->second.glyph, 16);
-            blitIcon(buf, small, tx, c.y + (headH - 16) / 2, 16, pixelToRgb(hot ? cOutline : cRaised), gTipBlit);
+            blitIcon(buf, small, tx, c.y + (headH - 16) / 2, 16, hot ? cOutline : cRaised, gTipBlit);
             tx += 16 + s2;
         }
         std::string title = windowName(c.win);
@@ -1076,7 +1092,7 @@ void paintTip() {
                 const int box = std::min(48, ah / 2);
                 static Image big;
                 big = fitToBox(icon->second.glyph, box);
-                blitIcon(buf, big, ax + (aw - box) / 2, ay + (ah - box) / 2 - font.height() / 2, box, pixelToRgb(cBg), gTipBlit);
+                blitIcon(buf, big, ax + (aw - box) / 2, ay + (ah - box) / 2 - font.height() / 2, box, cBg, gTipBlit);
             }
             const char* label = "minimizada";
             XSetForeground(dpy, gc, cMuted);
@@ -1118,8 +1134,8 @@ void openTip(int index) {
         attr.override_redirect = True;
         attr.background_pixel = cRaised;
         attr.event_mask = ExposureMask | ButtonPressMask | PointerMotionMask | EnterWindowMask | LeaveWindowMask;
-        tipWin = XCreateWindow(dpy, RootWindow(dpy, scr), x, y, (unsigned)tipW, (unsigned)tipH, 0, CopyFromParent,
-                               InputOutput, CopyFromParent, CWOverrideRedirect | CWBackPixel | CWEventMask, &attr);
+        tipWin = nigor_glass::create(dpy, RootWindow(dpy, scr), x, y, tipW, tipH, gSurf, attr,
+                                     CWOverrideRedirect | CWBackPixel | CWEventMask);
         XStoreName(dpy, tipWin, "NigorOS Janelas");
     }
     XMoveResizeWindow(dpy, tipWin, x, y, (unsigned)tipW, (unsigned)tipH);
@@ -1223,8 +1239,7 @@ void drawBar() {
     // Todo o desenho vai primeiro para um buffer fora do ecrã e só no fim é
     // copiado de uma vez. Sem isto, o XClearWindow e o reenchimento davam um
     // flash visível sempre que a barra redesenhava.
-    const Drawable target = XCreatePixmap(dpy, barWin, screenW, barH,
-                                          DefaultDepth(dpy, scr));
+    const Drawable target = XCreatePixmap(dpy, barWin, screenW, barH, (unsigned)gSurf.depth);
     // fundo
     XSetForeground(dpy, gc, cBg);
     XFillRectangle(dpy, target, gc, 0, 0, screenW, barH);
@@ -1239,7 +1254,7 @@ void drawBar() {
         const int box = std::max(8, sh - 8);
         const Image fitted = fitToBox(gStartLogo, box);
         const int px = pad + 1 + (gBar.startW - 2 * pad - 2 - box) / 2;
-        blitIcon(target, fitted, px, pad + 1 + (sh - 2 - box) / 2, box, pixelToRgb(cBg));
+        blitIcon(target, fitted, px, pad + 1 + (sh - 2 - box) / 2, box, cBg);
     } else {
         ember::mark(dpy,target,gc,pad+2,barH/2-8,cRibbonHi);
         XSetForeground(dpy,gc,cText);
@@ -1367,7 +1382,7 @@ void drawBar() {
                           ix + iconPx + k * 2, iy + iconPx - 2);
         }
         if (glyph.ok())
-            blitIcon(target, glyph, ix, iy, iconPx, pixelToRgb(fill));
+            blitIcon(target, glyph, ix, iy, iconPx, fill);
         else
             drawFallbackGlyph(target, ix, iy, iconPx, active ? cText : cMuted, fill);
         if (wins.size() > 1) {
@@ -1446,7 +1461,7 @@ void drawBar() {
                                               output?nigor_audio::level(output->volume):0.0);
     gSpeakerBox = {rx+1-speakerW,speakerW}; // contains the old clickable region
     blitIcon(target,volumeGlyph(state,speakerW),gSpeakerBox.x,(barH-speakerW)/2,
-             speakerW,pixelToRgb(cBg),gVolumeBlit);
+             speakerW,cBg,gVolumeBlit);
     XSetForeground(dpy,gc,cMuted);
     // Button layout, like _NIGOR_BAR_CELLS: local coordinates, no audio data.
     // Publish only if geometry changes; the launcher still resolves root
@@ -1465,7 +1480,7 @@ void drawBar() {
     // A área clicável antiga [rx-14, rx+8) fica contida na nova.
     gWifiBox = {rx + 1 - wifiW, wifiW + 8};
     blitIcon(target, networkGlyph(network.icon(), wifiW), rx - wifiW, (barH - wifiW) / 2,
-             wifiW, pixelToRgb(cBg), gNetworkBlit);
+             wifiW, cBg, gNetworkBlit);
     // Geometria publicada como a do altifalante: coordinates locais, sem dados de rede.
     static std::array<unsigned long,4> publishedNetwork{};
     const std::array<unsigned long,4> networkBounds={static_cast<unsigned long>(gWifiBox.x),0,
@@ -1482,7 +1497,7 @@ void drawBar() {
         static Image fitted;
         if (fitted.w != wifiW && fitted.h != wifiW) fitted = fitToBox(gSecurityIcon, wifiW);
         gSecurityBox = {rx - wifiW, wifiW + 4};
-        blitIcon(target, fitted, rx - wifiW, (barH - wifiW) / 2, wifiW, pixelToRgb(cBg), gSecurityBlit);
+        blitIcon(target, fitted, rx - wifiW, (barH - wifiW) / 2, wifiW, cBg, gSecurityBlit);
         // Ponto de estado: vermelho = crítico / erro, âmbar = proteção incompleta, anel apagado =
         // serviço desligado (app fechada). Sem ponto antes da primeira leitura e com proteção completa.
         if (gSecurityOffline) {
@@ -1741,9 +1756,8 @@ void openGroupList(const Cell& cell) {
     XSetWindowAttributes attr{};
     attr.override_redirect = True;
     attr.event_mask = ExposureMask | ButtonPressMask | PointerMotionMask;
-    listWin = XCreateWindow(dpy, RootWindow(dpy, scr), x, y, (unsigned)listW, (unsigned)h, 0,
-                            CopyFromParent, InputOutput, CopyFromParent,
-                            CWOverrideRedirect | CWEventMask, &attr);
+    listWin = nigor_glass::create(dpy, RootWindow(dpy, scr), x, y, listW, h, gSurf, attr,
+                                  CWOverrideRedirect | CWEventMask);
     XStoreName(dpy, listWin, "NigorOS Janelas");
     XMapRaised(dpy, listWin);
     XGrabPointer(dpy, listWin, False, ButtonPressMask | PointerMotionMask, GrabModeAsync,
@@ -1814,7 +1828,7 @@ nigor_text::Font loadFont() {
 void applyPalette() {
     const nigor_appearance::Tokens& t = nigor_appearance::tokens(nigor_appearance::light());
     const std::string accent = cfg("appearance", "accent_color");
-    cBg = hexColor(t.bg, BlackPixel(dpy, scr));
+    cBg = gSurf.argb ? gSurf.pixel(dpy, t.bg, gSurf.alpha) : hexColor(t.bg, BlackPixel(dpy, scr));
     cRaised = hexColor(t.raised, cBg);
     cOutline = hexColor(t.outline, WhitePixel(dpy, scr));
     cSheen = hexColor(t.sheen, cOutline);
@@ -1827,8 +1841,27 @@ void applyPalette() {
     cWarn = hexColor(t.warn, cText);
 }
 
+nigor_glass::Surface barSurface() {
+    // O Adaptive mede o papel de parede na faixa onde a barra assenta.
+    const int h = std::max(barH, 32);
+    return nigor_glass::surface(dpy, scr, barX, barY + (barPos == "top" ? 0 : screenH - h), screenW, h);
+}
+
 void reloadBarConfig() {
     loadConfig();
+    {
+        const nigor_glass::Surface next = barSurface();
+        if (next.argb != gSurf.argb) {
+            // shortcut: o visual de uma janela X não muda depois de criada; trocar
+            // entre vidro e sólido reinicia a barra com os mesmos argumentos.
+            if (gArgv) execv("/proc/self/exe", gArgv);
+        } else if (gSurf.argb) {
+            gSurf.alpha = next.alpha;
+            gSurf.blur = next.blur;
+            if (next.cmap != gSurf.cmap) XFreeColormap(dpy, next.cmap);
+            nigor_glass::mark(dpy, barWin, gSurf);
+        }
+    }
     applyPalette();
     loadSecurityIcon();
     startSecurityPoller();
@@ -2091,6 +2124,7 @@ static void reapChildren() {
 }
 
 int main(int argc, char** argv) {
+    gArgv = argv;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--probe")) probeMode = true;
         if (!strcmp(argv[i], "--icondebug")) iconDebug = true;
@@ -2129,8 +2163,10 @@ int main(int argc, char** argv) {
     const auto initial = barMonitor();
     screenW=initial.w; screenH=initial.h; barX=initial.x; barY=initial.y;
     randrBase=nigor_display::subscribe(dpy);
-    initVisualFormat();
     loadConfig();
+    gSurf = barSurface();
+    nigor_text::target(gSurf.visual, gSurf.cmap);
+    initVisualFormat();
 
     aType = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
     aTypeDock = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
@@ -2167,8 +2203,10 @@ int main(int argc, char** argv) {
     refreshBarLayout();
     if (barH < gBar.minHeight) barH = gBar.minHeight;
 
-    barWin = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), 0, 0, screenW,
-                                 barH, 0, cOutline, cBg);
+    XSetWindowAttributes barAttr{};
+    barAttr.background_pixel = cBg;
+    barWin = nigor_glass::create(dpy, RootWindow(dpy, scr), 0, 0, screenW, barH, gSurf, barAttr, CWBackPixel);
+    nigor_glass::mark(dpy, barWin, gSurf);
     XStoreName(dpy, barWin, "NigorOS Bar");
     XSetClassHint(dpy, barWin, new XClassHint{const_cast<char*>("nigor-bar"),
                                               const_cast<char*>("NigorBar")});
