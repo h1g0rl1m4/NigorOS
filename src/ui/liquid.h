@@ -329,26 +329,91 @@ inline void light(Glass& g, double strength = 1.0, double px = -1e9, double py =
     }
 }
 
-// ---- Spotlight: gota líquida e feixe de luz (componente «Liquid Glass Spotlight Navigation») ----
-// Feito a partir da descrição e dos valores da demonstração (o código-fonte não foi lido):
-// uma gota de vidro que desliza e assenta no item atual, e uma luz que segue o ponteiro.
-// Valores da demonstração: refraction 18, glassOpacity 0.66, edgeLight 1, beamStrength 0.8 × 1.25.
+// ---- Spotlight: gota e luz do componente «Liquid Glass Spotlight Navigation» ----
+// (Troy Lorents / AutomateFlows, MIT; lido do código original a 3/12/2026 e traduzido para C++.)
+// Dois sinais separados: a gota assenta na janela ativa e só se mexe quando ela muda; a luz,
+// no rebordo de cima, segue o ponteiro, atira um cone para baixo pelo vidro e, quando o
+// ponteiro sai, volta para cima da gota a meia força.
 struct Spotlight {
-    double refraction = 18;  // px: quanto a gota puxa o fundo para dentro junto à aresta (lupa)
-    double opacity = 0.66;   // quanto da gota é a imagem refratada (o resto é o vidro da barra)
+    double beam = 1.0;       // força da luz (demo: beamStrength 0.8 × 1.25 = 1.0)
     double edge = 1.0;       // luz no rebordo da gota
-    double beam = 1.0;       // força do feixe que segue o ponteiro
+    Rgb accent{1, 1, 1};     // cor da gota (por omissão branca, como a luz)
+    Rgb light{1, 1, 1};      // cor da luz
 };
 
 // Repõe o vidro sem gota nem luz (antes de light(), drop() e beam() de cada desenho).
 inline void restore(Glass& g) { if (g.base.size() == g.out.size()) g.out = g.base; }
 
-// Gota: uma pílula de vidro em (x, y, w, h) que refrata o fundo como uma lente convexa.
-inline void drop(Glass& g, double x, double y, double w, double h, const Spotlight& s) {
+// cubic-bezier(x1, y1, x2, y2) do CSS: dado o tempo t (0..1), o progresso. Resolve x(u) = t por Newton.
+inline double cubicBezier(double t, double x1, double y1, double x2, double y2) {
+    t = std::clamp(t, 0.0, 1.0);
+    auto bez = [](double u, double a, double b) { const double v = 1 - u; return 3 * v * v * u * a + 3 * v * u * u * b + u * u * u; };
+    auto dbez = [](double u, double a, double b) { const double v = 1 - u; return 3 * v * v * a + 6 * v * u * (b - a) + 3 * u * u * (1 - b); };
+    double u = t;
+    for (int i = 0; i < 8; ++i) {
+        const double dx = dbez(u, x1, x2);
+        if (std::abs(dx) < 1e-6) break;
+        u = std::clamp(u - (bez(u, x1, x2) - t) / dx, 0.0, 1.0);
+    }
+    return bez(u, y1, y2);
+}
+// O «achatar» da gota ao chegar (520 ms, ease-out): escala (sx, sy) no tempo t (0..1).
+// Original: 1×1 → 1.08×0.82 (35 %) → 0.97×1.06 (75 %) → 1×1.
+inline void squash(double t, double& sx, double& sy) {
+    t = cubicBezier(t, 0, 0, 0.58, 1);   // ease-out
+    struct K { double at, x, y; };
+    static const K k[] = {{0, 1, 1}, {0.35, 1.08, 0.82}, {0.75, 0.97, 1.06}, {1, 1, 1}};
+    for (int i = 0; i < 3; ++i)
+        if (t <= k[i + 1].at) {
+            const double f = (t - k[i].at) / (k[i + 1].at - k[i].at);
+            sx = k[i].x + (k[i + 1].x - k[i].x) * f;
+            sy = k[i].y + (k[i + 1].y - k[i].y) * f;
+            return;
+        }
+    sx = sy = 1;
+}
+// Deslize da gota: posição e largura vão de `from` a `to` em 460 ms com cubic-bezier(.2,.8,.2,1);
+// o achatar dura 520 ms. Devolve false quando tudo acabou.
+struct Slide {
+    double fromX = -1, fromW = 0, toX = -1, toW = 0, t = 1, tSquash = 1;
+    double x() const { return fromX + (toX - fromX) * cubicBezier(t, .2, .8, .2, 1); }
+    double w() const { return fromW + (toW - fromW) * cubicBezier(t, .2, .8, .2, 1); }
+    void go(double x, double w, bool animate) {
+        if (!animate || fromX < 0 || toX < 0) { fromX = toX = x; fromW = toW = w; t = tSquash = 1; return; }
+        fromX = this->x(); fromW = this->w(); toX = x; toW = w; t = 0; tSquash = 0;
+    }
+    bool step(double dt) {
+        t = std::min(1.0, t + dt / 0.46);
+        tSquash = std::min(1.0, tSquash + dt / 0.52);
+        return t < 1 || tSquash < 1;
+    }
+};
+// Luz: desliza para o alvo com suavização exponencial (constante de 70 ms), em x, y e força.
+struct Light {
+    double x = 0, y = 0, power = 0, gx = 0, gy = 0, gpower = 0;
+    bool placed = false;
+    void target(double tx, double ty, double tp) { gx = tx; gy = ty; gpower = tp; if (!placed) { x = tx; y = ty; placed = true; } }
+    bool step(double dt, bool reduced) {
+        const double k = reduced ? 1 : 1 - std::exp(-dt * 1000 / 70);
+        x += (gx - x) * k; y += (gy - y) * k; power += (gpower - power) * k;
+        const bool done = std::abs(x - gx) < .2 && std::abs(y - gy) < .2 && std::abs(power - gpower) < .005;
+        if (done) { x = gx; y = gy; power = gpower; }
+        return !done;
+    }
+};
+
+// A gota: pílula de (x, y, w, h), escalada por (sx, sy) à volta do centro. Uma gota de líquido
+// claro: o vidro por baixo fica mais claro e saturado (backdrop blur 2px saturate 1.7
+// brightness 1.3), luz de cima-esquerda, fio forte em cima, brilho em baixo, anel fino, sombra
+// por baixo e um traço especular no topo, ao centro.
+inline void drop(Glass& g, double x, double y, double w, double h, const Spotlight& s, double sx = 1, double sy = 1) {
     if (!g.ready() || w < 2 || h < 2) return;
-    const int x0 = std::max(0, (int)std::floor(x) - 4), x1 = std::min(g.w, (int)std::ceil(x + w) + 4);
-    const int y0 = std::max(0, (int)std::floor(y)), y1 = std::min(g.h, (int)std::ceil(y + h) + 4);
+    const double cx = x + w / 2, cy = y + h / 2;
+    w *= sx; h *= sy; x = cx - w / 2; y = cy - h / 2;
     const double r = h / 2;
+    const int x0 = std::max(0, (int)std::floor(x) - 2), x1 = std::min(g.w, (int)std::ceil(x + w) + 2);
+    const int y0 = std::max(0, (int)std::floor(y) - 2), y1 = std::min(g.h, (int)std::ceil(y + h) + 10);
+    const Rgb a = s.accent;
     for (int py = y0; py < y1; ++py)
         for (int px = x0; px < x1; ++px) {
             uint32_t& o = g.out[(size_t)py * g.w + px];
@@ -356,61 +421,70 @@ inline void drop(Glass& g, double x, double y, double w, double h, const Spotlig
             const Rgb under = rgbOf(o & 0xFFFFFFu);
             double gx, gy;
             const double d = sdf(px + 0.5 - x, py + 0.5 - y, w, h, r, gx, gy);
-            if (d > 0) {   // sombra curta por baixo da gota (profundidade)
+            if (d > 0) {   // sombra: 0 8px 16px -8px (escura, só por baixo)
                 double ox, oy;
-                const double below = sdf(px + 0.5 - x, py + 0.5 - y - 2, w, h, r, ox, oy);
-                const double sh = 0.16 * (1 - smooth(0, 4, std::max(0.0, below)));
-                if (sh > 0.003) o = finish(g, nigor_glass::over({0, 0, 0}, sh, under), 1);
+                const double below = sdf(px + 0.5 - x, py + 0.5 - y - 8, w - 16, h - 16 > 0 ? h - 16 : 1, std::max(1.0, r - 8), ox, oy);
+                const double sh = 0.8 * 0.35 * (1 - smooth(-2, 8, below));
+                if (sh > 0.003 && py > cy) o = finish(g, nigor_glass::over({0, 0, 0}, sh, under), 1);
                 continue;
             }
             const double t = -d, cover = std::clamp(0.5 - d, 0.0, 1.0);
-            // Lupa: junto à aresta o raio vem de mais para dentro (perfil quadrático).
-            const double k = 1 - smooth(0, r, t), sh = s.refraction * k * k;
-            const Rgb lens = nigor_glass::over(g.tint, g.alpha * 0.6, rgbOf(g.back.at((int)std::lround(px - gx * sh), (int)std::lround(py - gy * sh))));
-            Rgb c = nigor_glass::over(lens, s.opacity, under);
-            c = nigor_glass::over({1, 1, 1}, 0.08, c);   // a gota é um pouco mais clara que a barra
-            // Rebordo: fio de luz forte em cima, fraco em baixo, e um brilho interior curto.
-            double a = 0;
-            auto add = [&](double v) { a = a + (1 - a) * std::clamp(v, 0.0, 1.0); };
-            add(s.edge * (gy < 0 ? 0.55 : 0.22) * std::clamp(1.4 - t, 0.0, 1.0));
-            add(s.edge * 0.10 * (1 - smooth(1, 5, t)));
-            c = {c.r + (1 - c.r) * a, c.g + (1 - c.g) * a, c.b + (1 - c.b) * a};
+            // O vidro por baixo da gota: mais claro e mais saturado.
+            Rgb c = rgbOf(g.back.at(px, py));
+            const double l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+            c = {std::clamp((l + (c.r - l) * 1.7) * 1.3, 0.0, 1.0), std::clamp((l + (c.g - l) * 1.7) * 1.3, 0.0, 1.0),
+                 std::clamp((l + (c.b - l) * 1.7) * 1.3, 0.0, 1.0)};
+            c = nigor_glass::over(g.tint, g.alpha * 0.5, c);   // continua do mesmo vidro, mais fino
+            auto mix = [&](double al) { al = std::clamp(al, 0.0, 1.0); c = {c.r + (a.r - c.r) * al, c.g + (a.g - c.g) * al, c.b + (a.b - c.b) * al}; };
+            // Fundo: radial-gradient(120% 140% at 28% 0%, acento 24%) + linear acento 9% -> 2%.
+            const double rx = (px + 0.5 - (x + 0.28 * w)) / (1.2 * w), ry = (py + 0.5 - y) / (1.4 * h);
+            mix(0.24 * std::max(0.0, 1 - std::hypot(rx, ry) / 0.52));
+            mix(0.09 + (0.02 - 0.09) * std::clamp((py + 0.5 - y) / h, 0.0, 1.0));
+            // Rebordo: inset 0 1px 1px (.9) em cima; inset 0 -7px 10px -6px (.34) em baixo; anel 1px (.3).
+            mix(s.edge * 0.30 * std::clamp(1.2 - t, 0.0, 1.0));
+            if (gy < 0) mix(s.edge * 0.90 * std::clamp(1.5 - t, 0.0, 1.0) * std::clamp(-gy * 1.4, 0.0, 1.0));
+            if (gy > 0) mix(s.edge * 0.34 * (1 - smooth(0, 7, t)) * std::clamp(gy * 1.4, 0.0, 1.0));
+            // Traço especular: de 24 % a 76 % da largura, 4 px abaixo do topo, 7 px de altura.
+            const double sx0 = x + 0.24 * w, sx1 = x + 0.76 * w, sy0 = y + 4, sy1 = sy0 + 7;
+            if (px + 0.5 > sx0 && px + 0.5 < sx1 && py + 0.5 > sy0 && py + 0.5 < sy1) {
+                const double ends = std::min(px + 0.5 - sx0, sx1 - px - 0.5) / 3.5;   // pontas redondas
+                mix(0.75 * (1 - (py + 0.5 - sy0) / 7) * std::clamp(ends, 0.0, 1.0));
+            }
             o = finish(g, nigor_glass::over(c, cover, under), 1);
         }
 }
 
-// Feixe: luz branca suave centrada no ponteiro (px), da altura do vidro.
-inline void beam(Glass& g, double px, const Spotlight& s) {
-    if (!g.ready() || px < -1e8 || s.beam <= 0) return;
-    const double sigma = 56;
-    const int x0 = std::max(0, (int)(px - 3 * sigma)), x1 = std::min(g.w, (int)(px + 3 * sigma));
-    for (int y = 0; y < g.h; ++y) {
-        const double vy = 1 - 0.45 * std::abs(y - g.h / 2.0) / (g.h / 2.0);
-        for (int x = x0; x < x1; ++x) {
-            uint32_t& o = g.out[(size_t)y * g.w + x];
+// A luz: fonte de 34×3 px no rebordo de cima (com brilho de 14 px), um cone que desce pelo vidro
+// (conic-gradient a partir do topo: cheio entre ±10° da vertical, a apagar até ±32°, e a
+// esbater para baixo) com opacidade power × .5, e um brilho radial de 56 px no ponteiro (power × .28).
+inline void beam(Glass& g, const Light& L, const Spotlight& s, int top = 0) {
+    if (!g.ready() || L.power <= 0.004) return;
+    const double power = L.power * s.beam;
+    const int x0 = std::max(0, (int)(L.x - 110)), x1 = std::min(g.w, (int)(L.x + 110));
+    const double hgt = std::max(1, g.h - top);
+    for (int py = top; py < g.h; ++py)
+        for (int px = x0; px < x1; ++px) {
+            uint32_t& o = g.out[(size_t)py * g.w + px];
             if (g.argb && (o >> 24) < 255) continue;
-            const double dx = x - px, a = std::min(0.35, 0.13 * s.beam * vy * std::exp(-dx * dx / (2 * sigma * sigma)));
-            if (a < 0.004) continue;
-            o = finish(g, nigor_glass::over({1, 1, 1}, a, rgbOf(o & 0xFFFFFFu)), 1);
+            const double dx = px + 0.5 - L.x, dy = py + 0.5 - top;
+            double a = 0;
+            // cone
+            const double ang = std::abs(std::atan2(dx, std::max(0.01, dy))) * 180 / M_PI;
+            const double wedge = ang <= 10 ? 1 : ang >= 32 ? 0 : 1 - (ang - 10) / 22;
+            const double fade = std::clamp(1 - dy / (hgt * 1.15), 0.0, 1.0);
+            a += wedge * fade * power * 0.5;
+            // brilho no ponteiro: radial 56 px, a 50 % da cor
+            const double rr = std::hypot(px + 0.5 - L.x, py + 0.5 - L.y);
+            a += 0.5 * std::max(0.0, 1 - rr / 56) * power * 0.28;
+            // fonte: 34×3 px colada ao topo, com brilho à volta
+            const double ex = std::max(0.0, std::abs(dx) - 17), ey = std::max(0.0, dy - 3);
+            const double src = std::hypot(ex, ey) < 0.5 ? 1 : 0.8 * std::exp(-std::hypot(ex, ey) / 5);
+            a += src * std::min(1.0, power * 1.4);
+            a = std::clamp(a, 0.0, 1.0);
+            if (a < 0.003) continue;
+            o = finish(g, nigor_glass::over(s.light, a, rgbOf(o & 0xFFFFFFu)), 1);
         }
-    }
 }
-
-// Mola da gota: desliza e assenta com um pequeno balanço (subamortecida).
-struct Spring {
-    double x = -1, v = 0;
-    // Avança dt segundos para `target`; devolve true enquanto ainda se mexe.
-    bool step(double target, double dt, double stiffness = 320, double damping = 22) {
-        if (x < 0) { x = target; v = 0; return false; }
-        for (double left = dt; left > 0; left -= 0.004) {   // passos curtos: estável a qualquer dt
-            const double h = std::min(0.004, left);
-            v += (stiffness * (target - x) - damping * v) * h;
-            x += v * h;
-        }
-        if (std::abs(target - x) < 0.3 && std::abs(v) < 4) { x = target; v = 0; return false; }
-        return true;
-    }
-};
 
 // ---- X ----
 // Píxeis de um drawable (TrueColor) para Image.

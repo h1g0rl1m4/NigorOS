@@ -115,8 +115,10 @@ bool gLiquidStale = true;              // papel de parede, tamanho ou tema mudar
 double gPointerX = -1e9, gPointerY = -1e9;   // brilho do rebordo junto ao ponteiro
 // Spotlight: a gota de vidro sob a janela ativa (desliza com mola) e o feixe do ponteiro.
 nigor_liquid::Spotlight gSpot;
-nigor_liquid::Spring gDrop;          // posição x da gota
+nigor_liquid::Slide gDrop;           // posição e largura da gota (desliza 460 ms e achata 520 ms)
+nigor_liquid::Light gLight;          // a luz do rebordo (segue o ponteiro; em repouso, sobre a gota)
 double gDropTarget = -1, gDropW = 0; // célula ativa no último desenho (-1: nenhuma)
+bool gPointerIn = false;
 Drawable gBarTarget = None;   // o pixmap da barra a ser desenhado (o vidro só está por trás dele)
 unsigned long cBg, cRaised, cOutline, cSheen, cText, cMuted, cRibbon, cRibbonHi, cError, cWarn;
 Atom aType, aTypeDock, aStrut, aStrutPartial, aHidden, aClientList, aActive,
@@ -1329,12 +1331,13 @@ void drawBar() {
     if (gLiquid.ready()) {   // Liquid Glass: rebordo, gota sob a janela ativa e feixe do ponteiro
         nigor_liquid::restore(gLiquid);
         nigor_liquid::light(gLiquid, 1.0, gPointerX, gPointerY);
-        if (gDropTarget >= 0 && gDrop.x >= 0) {
+        if (gDropTarget >= 0 && gDrop.toX >= 0) {
             const int din = std::max(gBar.cellInset, (int)gLiquid.p.inset + 3), dh = barH - 2 * din;
-            const double stretch = std::min(std::abs(gDrop.v) * 0.035, gDropW * 0.6);   // estica ao deslizar
-            nigor_liquid::drop(gLiquid, gDrop.x - stretch / 2, din, gDropW + stretch, dh, gSpot);
+            double sx = 1, sy = 1;
+            if (gSurf.animate) nigor_liquid::squash(gDrop.tSquash, sx, sy);
+            nigor_liquid::drop(gLiquid, gDrop.x(), din, gDrop.w(), dh, gSpot, sx, sy);
         }
-        if (gSurf.animate) nigor_liquid::beam(gLiquid, gPointerX, gSpot);
+        if (gSurf.animate) nigor_liquid::beam(gLiquid, gLight, gSpot, (int)gLiquid.p.inset);
         nigor_liquid::put(dpy, target, gc, gLiquid, gSurf.visual, gSurf.depth);
     } else {
     // fundo
@@ -1516,10 +1519,13 @@ void drawBar() {
         x += cw + gBar.cellGap;
     }
     // A gota vai para a célula ativa no próximo passo da mola; sem janela ativa, desaparece.
-    if (dropTarget != gDropTarget) {
-        if (dropTarget < 0 || gDropTarget < 0 || !gSurf.animate) gDrop.x = dropTarget;   // aparece já no sítio
+    if (dropTarget != gDropTarget || (dropTarget >= 0 && gDrop.toW != gDropW)) {
+        // Só se mexe quando a janela ativa muda (nunca ao passar o rato); aparece já no sítio da 1.ª vez.
+        gDrop.go(dropTarget, gDropW, gSurf.animate && gDropTarget >= 0 && dropTarget >= 0);
         gDropTarget = dropTarget;
     }
+    if (!gPointerIn)   // em repouso, a luz fica sobre a gota a meia força (sem janela ativa, apaga-se)
+        gLight.target(dropTarget >= 0 ? dropTarget + gDropW / 2 : gLight.gx, barH / 2.0, dropTarget >= 0 ? 0.5 : 0);
     if (cells.empty()) {
         XDeleteProperty(dpy, barWin, aCells);
     } else {
@@ -2427,13 +2433,27 @@ int runSelfTest() {
         }
         check(legivel, "materiais: os seis (com o Dock da barra) mantêm o texto >= 4.5:1 sobre branco e preto");
         {   // Spotlight: mola, gota e feixe
-            L::Spring sp;
-            sp.step(100, 0.016);
-            check(sp.x == 100, "spotlight: a gota aparece já no primeiro sítio");
-            double peak = 100;
+            check(std::abs(L::cubicBezier(0, .2, .8, .2, 1)) < 1e-9 && std::abs(L::cubicBezier(1, .2, .8, .2, 1) - 1) < 1e-9 &&
+                      L::cubicBezier(0.3, .2, .8, .2, 1) > 0.6,
+                  "spotlight: curva cubic-bezier(.2,.8,.2,1) do original (arranca depressa, assenta devagar)");
+            double qx = 0, qy = 0, ex = 0, ey = 0;
+            L::squash(0, qx, qy); L::squash(1, ex, ey);
+            double mx = 0, my = 0;
+            for (double t = 0; t <= 1; t += 0.01) { double a2, b2; L::squash(t, a2, b2); mx = std::max(mx, a2); my = std::max(my, b2); }
+            check(qx == 1 && qy == 1 && ex == 1 && ey == 1 && mx > 1.07 && mx <= 1.08 + 1e-9 && my > 1.05,
+                  "spotlight: achatar 1.08×0.82 -> 0.97×1.06 -> 1×1, como no original");
+            L::Slide sl;
+            sl.go(100, 40, false);
+            sl.go(300, 50, true);
             int frames = 0;
-            while (sp.step(300, 0.016) && frames < 300) { peak = std::max(peak, sp.x); ++frames; }
-            check(sp.x == 300 && peak > 300 && frames < 90, "spotlight: desliza, passa um pouco e assenta em menos de 1,5 s");
+            while (sl.step(0.016) && frames < 200) ++frames;
+            check(sl.x() == 300 && sl.w() == 50 && frames >= 30 && frames <= 34, "spotlight: a gota leva ~520 ms (32 quadros) e assenta no sítio");
+            L::Light lt;
+            lt.target(0, 22, 0);
+            lt.target(200, 10, 1);
+            int lf = 0;
+            while (lt.step(0.016, false) && lf < 200) ++lf;
+            check(lt.x == 200 && lt.power == 1 && lf > 10 && lf < 60, "spotlight: a luz desliza para o ponteiro (suavização de 70 ms)");
             L::Image dark{200, 44, std::vector<uint32_t>(8800, 0x202020u)};
             for (int i = 0; i < 8800; i += 7) dark.px[(size_t)i] = 0xFFFFFFu;
             L::Glass sg;
@@ -2444,7 +2464,10 @@ int runSelfTest() {
                   "spotlight: a gota muda o vidro onde está e só aí");
             L::restore(sg);
             check(sg.out == sg.base, "spotlight: restore repõe o vidro sem gota");
-            L::beam(sg, 180, L::Spotlight{});
+            L::Light at;
+            at.target(180, 22, 1);
+            at.power = 1;   // já chegou (no código a força sobe com a animação)
+            L::beam(sg, at, L::Spotlight{});
             const auto lum = [&](uint32_t v) { return nigor_glass::luminance(L::rgbOf(v & 0xFFFFFFu)); };
             check(lum(sg.pixel(180, 22)) > lum(sg.base[(size_t)22 * 200 + 180]) && sg.pixel(5, 22) == sg.base[(size_t)22 * 200 + 5],
                   "spotlight: o feixe acende junto ao ponteiro e não chega longe");
@@ -2699,11 +2722,16 @@ int main(int argc, char** argv) {
                     last = now;
                     gPointerX = ev.xmotion.x;
                     gPointerY = ev.xmotion.y;
+                    gPointerIn = true;
+                    gLight.target(gPointerX, gPointerY, 1.0);
                     dirty = true;
                 }
             }
             if (ev.type == LeaveNotify && ev.xcrossing.window == barWin && gPointerX > -1e8) {
                 gPointerX = gPointerY = -1e9;
+                gPointerIn = false;
+                if (gDropTarget >= 0) gLight.target(gDropTarget + gDropW / 2, barH / 2.0, 0.5);
+                else gLight.target(gLight.gx, barH / 2.0, 0);
                 dirty = true;
             }
             if (ev.type == MotionNotify && ev.xmotion.window == barWin) {
@@ -2811,8 +2839,9 @@ int main(int argc, char** argv) {
             const auto now = std::chrono::steady_clock::now();
             const double dt = std::min(0.05, std::chrono::duration<double>(now - lastStep).count());
             lastStep = now;
-            if (gDropTarget >= 0 && (gDrop.x != gDropTarget || gDrop.v != 0)) {
-                dropMoving = gDrop.step(gDropTarget, dt);
+            if (gDrop.t < 1 || gDrop.tSquash < 1) { dropMoving = gDrop.step(dt); dirty = true; }
+            if (gSurf.animate && gLiquid.ready() && gLight.step(dt, nigor_appearance::motion() != nigor_appearance::Motion::Normal)) {
+                dropMoving = true;
                 dirty = true;
             }
         }

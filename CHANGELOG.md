@@ -48,8 +48,12 @@ Formato: versões por data; cada entrada diz o que foi **testado** e como.
 - Barra de tarefas com o material «Dock» (receita do «GlassDock»): fundo desfocado 3 px,
   ondas largas (feTurbulence 0.001/0.005, seed 17) a deslocar até 200 px, véu branco a
   25 %, fios brancos no rebordo e sombra 0 6px 6px. Tom escuro só se o texto precisar.
-- Barra «Spotlight» (a partir da descrição do componente Liquid Glass Spotlight Navigation;
-  o código-fonte não foi lido): uma gota de vidro que refrata o fundo como uma lupa fica sob
+- Barra «Spotlight», refeita a 3/12 a partir do **código original** do componente Liquid Glass
+  Spotlight Navigation (Troy Lorents / AutomateFlows, MIT): gota com a curva
+  cubic-bezier(.2,.8,.2,1) em 460 ms e o achatar 1,08×0,82 → 0,97×1,06 em 520 ms, vidro
+  mais claro e saturado por baixo (×1,3, ×1,7), fio, anel e traço especular; luz com fonte de
+  34×3 px no rebordo, cone de ±10°/±32° e brilho de 56 px, suavizada a 70 ms, que volta à gota
+  a meia força quando o rato sai. Versão anterior (feita pela descrição): uma gota de vidro que refrata o fundo como uma lupa fica sob
   a janela ativa e desliza para a nova com uma mola (estica ao andar, passa um pouco e
   assenta em < 1,5 s); um feixe de luz suave segue o ponteiro. Valores da demonstração:
   refração 18, opacidade 0,66, luz no rebordo 1, feixe 1,0.
