@@ -21,6 +21,7 @@
 #include <X11/extensions/shape.h>
 #include <X11/extensions/Xfixes.h>
 #include "ember.h"
+#include "liquid.h"
 #include "text.h"
 
 #include <algorithm>
@@ -254,8 +255,16 @@ void dbg(const char* fmt, ...) {
 // ---------- config em camadas ----------
 std::string cfg(const std::string& section,const std::string& key) { return nigor_appearance::setting(section,key); }
 
+// Barras de título de vidro (o material do menu Iniciar sobre o papel de parede), uma por
+// janela, refeitas só quando a barra muda de sítio ou de tamanho.
+struct TitleGlass { nigor_liquid::Panel p; int x = -1, y = -1, w = 0, h = 0; };
+std::map<Window, TitleGlass> gTitleGlass;   // cliente -> vidro da barra
+bool gTitleGlassOn = false;
+
 void loadWmConfig() {
     const nigor_appearance::Tokens& t = nigor_appearance::tokens(nigor_appearance::light());
+    gTitleGlassOn = nigor_liquid::wanted();
+    gTitleGlass.clear();   // tema ou material mudou: refaz tudo
     gAccent = t.accentFill;
     gInactive = t.outline;
     std::string v;
@@ -514,8 +523,20 @@ void drawFrameTitle(const Frame& f) {
     bool active = f.client == activeClient;
     // Barra de título: a janela ativa sobe um degrau de tom (surface); as
     // outras recuam para o fundo (bg).
-    XSetForeground(dpy, gc, active ? cTitlebar : cTitlebarDim);
-    XFillRectangle(dpy, f.frame, gc, bw, bw, f.w - 2 * bw, tbh);
+    bool glassy = false;
+    if (gTitleGlassOn && f.w - 2 * bw > 0 && tbh > 0) {
+        TitleGlass& tg = gTitleGlass[f.client];
+        const int gx = f.x + bw, gy = f.y + bw, gw = f.w - 2 * bw;
+        if (tg.x != gx || tg.y != gy || tg.w != gw || tg.h != tbh) {
+            tg.p.open(dpy, screen, gx, gy, gw, tbh, 0, true);
+            tg.x = gx; tg.y = gy; tg.w = gw; tg.h = tbh;
+        }
+        glassy = tg.p.paint(dpy, f.frame, gc, -1e9, -1e9, bw, bw);
+    }
+    if (!glassy) {
+        XSetForeground(dpy, gc, active ? cTitlebar : cTitlebarDim);
+        XFillRectangle(dpy, f.frame, gc, bw, bw, f.w - 2 * bw, tbh);
+    }
     if (active) {
         // A fita marca o foco: fio especular em cima, corpo no acento por baixo.
         XSetForeground(dpy, gc, cAccent);
@@ -908,6 +929,7 @@ void unframeWindow(Window c, bool destroyed = false) {
     Frame f = it->second;
     gameMode(c, false);   // um jogo que fecha em ecrã inteiro sai do modo de jogo
     frameToClient.erase(f.frame);
+    gTitleGlass.erase(it->first);
     frames.erase(it);
     if (!destroyed) {
         XUngrabButton(dpy, AnyButton, AnyModifier, c);
@@ -1020,6 +1042,8 @@ void endResize() {
         }
     }
     if (gResize) XUngrabPointer(dpy, CurrentTime);
+    // Durante o arrasto a barra não se redesenha: ao largar, o vidro passa a ler o sítio novo.
+    if (gResize && gTitleGlassOn) drawFrameTitle(*gResize);
     gResize = nullptr;
     gDragging = false;
 }
