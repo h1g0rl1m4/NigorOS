@@ -17,7 +17,7 @@ NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
 # CyberSafe: adaptador oficial (third_party/cybersafe, cópia do pacote 0.2.4-2).
 CYBERSAFE := -Ithird_party/cybersafe/include -pthread
 SEC_DEPS  := src/security/security_common.h third_party/cybersafe/include/cybersafe/nigor.hpp
-BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display osd notify lock clip teclado widgets power capture files appcenter mixer)
+BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display osd notify lock clip teclado widgets power capture files appcenter mixer index-watch)
 
 all: $(BINS)
 
@@ -93,6 +93,9 @@ $(OUT)/nigor-appcenter: src/appcenter/appcenter.cpp $(UI)
 # igual píxel a píxel ao binário de 30/10 (ensaio --demo no Xephyr, 2/12).
 $(OUT)/nigor-mixer: src/mixer/frontend.cpp $(wildcard src/mixer/*.h) $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/mixer $(XFT_C) $$(pkg-config --cflags libpulse) $< -o $@ $(XFT_L) $$(pkg-config --libs libpulse) -lX11 -lXext -lXrandr
+# Index em tempo real: inotify sobre a pasta pessoal, refaz o índice 2 s depois de mudar.
+$(OUT)/nigor-index-watch: src/index/watch.cpp
+	$(CXX) $(CXXFLAGS) $< -o $@
 # Modos do segundo ecrã (aplica com o xrandr).
 $(OUT)/nigor-display: src/display/display.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
@@ -121,6 +124,7 @@ check: all
 	bin/nigor-exe --selftest | tail -1
 	$(OUT)/nigor-capture --selftest | tail -1
 	$(OUT)/nigor-files --selftest | tail -1
+	$(OUT)/nigor-index-watch --selftest | tail -1
 	$(OUT)/nigor-appcenter --selftest | tail -1
 
 limpar:

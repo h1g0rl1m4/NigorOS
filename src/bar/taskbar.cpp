@@ -2499,7 +2499,12 @@ int runSelfTest() {
         check(nigor_mpris::label(ps[1]) == "A tocar · Banda" && nigor_mpris::label(ps[0]) == "Pausado",
               "mpris: rótulo título · artista");
         check(nigor_mpris::artPath("file:///tmp/a%20b.jpg") == "/tmp/a b.jpg" && nigor_mpris::artPath("https://x/y.jpg").empty(),
-              "mpris: capa file:// descodifica %20; http fica de fora");
+              "mpris: capa file:// descodifica %20");
+        check(nigor_mpris::remoteArt("https://i.scdn.co/image/ab67") && !nigor_mpris::remoteArt("ftp://x/y") &&
+                  !nigor_mpris::remoteArt("https://x/a b") && !nigor_mpris::remoteArt("file:///a") &&
+                  nigor_mpris::coverCacheName("https://a/b") == nigor_mpris::coverCacheName("https://a/b") &&
+                  nigor_mpris::coverCacheName("https://a/b") != nigor_mpris::coverCacheName("https://a/c"),
+              "mpris: capas http(s) aceites (sem espaços nem outros esquemas) e com nome fixo na cache");
         const Image cov = nigor_mpris::loadCover(NIGOR_START_LOGO_PATH, 20);
         check(cov.ok() && cov.w == 20 && cov.h == 20 && (cov.px[0] >> 24) < 0x40,
               "mpris: capa quadrada no tamanho pedido, com cantos arredondados");

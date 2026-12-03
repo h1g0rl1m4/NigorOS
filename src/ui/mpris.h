@@ -20,6 +20,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace nigor_mpris {
 
@@ -43,8 +46,7 @@ inline int pick(const std::vector<Player>& players) {
 inline std::string label(const Player& p) {
     return p.artist.empty() ? p.title : p.title + " · " + p.artist;
 }
-// file:///a%20b.jpg -> /a b.jpg; outro esquema -> "" (shortcut: capas http(s), como as do
-// Spotify, não se descarregam; juntar um descarregador com limite se fizer falta).
+// file:///a%20b.jpg -> /a b.jpg; outro esquema -> "" (as capas http(s) vão por coverFile).
 inline std::string artPath(const std::string& url) {
     if (url.rfind("file://", 0) != 0) return "";
     std::string out;
@@ -55,6 +57,43 @@ inline std::string artPath(const std::string& url) {
         } else out += url[i];
     }
     return out;
+}
+// Capa da internet (ex.: Spotify, i.scdn.co): só http(s), sem espaços nem aspas no endereço.
+inline bool remoteArt(const std::string& url) {
+    return (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0) && url.size() < 2048 &&
+           url.find_first_of(" \t\n\"'\\") == std::string::npos;
+}
+// Ficheiro da cache para um endereço (FNV-1a de 64 bits: o mesmo endereço, o mesmo ficheiro).
+inline std::string coverCacheName(const std::string& url) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : url) { h ^= c; h *= 1099511628211ull; }
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%016llx.img", (unsigned long long)h);
+    return buf;
+}
+// Caminho local da capa: file:// direto; http(s) descarregado uma vez para ~/.cache/nigor/capas
+// (curl sem shell, 6 s e 8 MB no máximo). Corre no fio do MPRIS, nunca no da barra.
+inline std::string coverFile(const std::string& url) {
+    if (!remoteArt(url)) return artPath(url);
+    const char* xc = std::getenv("XDG_CACHE_HOME");
+    const char* home = std::getenv("HOME");
+    const std::string dir = (xc && *xc == '/' ? std::string(xc) : std::string(home ? home : "/tmp") + "/.cache") + "/nigor/capas";
+    const std::string file = dir + "/" + coverCacheName(url);
+    struct stat st{};
+    if (stat(file.c_str(), &st) == 0 && st.st_size > 0) return file;
+    mkdir((dir.substr(0, dir.size() - 6)).c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    const std::string tmp = file + ".part";
+    const pid_t pid = fork();
+    if (pid == 0) {
+        execlp("curl", "curl", "-fsSL", "--proto", "=http,https", "--max-time", "6", "--max-filesize", "8000000",
+               "-o", tmp.c_str(), "--", url.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    if (pid > 0) waitpid(pid, nullptr, 0);   // com SIGCHLD ignorado falha, mas o ficheiro diz se correu bem
+    if (stat(tmp.c_str(), &st) == 0 && st.st_size > 0 && std::rename(tmp.c_str(), file.c_str()) == 0) return file;
+    unlink(tmp.c_str());
+    return "";
 }
 // Cantos arredondados por alfa (raio r), com meia-transição na borda.
 inline void roundCorners(nigor_icon::Image& img, int r) {
@@ -224,7 +263,7 @@ private:
             // A capa descodifica-se aqui, fora da barra, e só quando o endereço muda.
             nigor_icon::Image cover;
             const bool newArt = next.art != current_.art;
-            if (newArt) cover = loadCover(artPath(next.art), coverBox_);
+            if (newArt) cover = loadCover(coverFile(next.art), coverBox_);
             std::lock_guard<std::mutex> lock(mutex_);
             if (newArt) cover_ = std::move(cover);
             if (!(next == current_)) { current_ = next; changed_ = true; }

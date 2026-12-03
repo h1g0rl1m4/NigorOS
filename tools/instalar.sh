@@ -12,6 +12,7 @@ C=${1:?componente}
 case "$C" in
     bar) FONTE=src/bar ;;
     wm|settings|switcher|desktop|login|network|security|toast|wobbly|tray|display|menu|osd|notify|lock|clip|teclado|widgets|power|files|appcenter|mixer) FONTE=src/$C ;;
+    index-watch) FONTE=src/index ;;
     security-center) FONTE=src/security ;;
     *) echo "componente desconhecido: $C" >&2; exit 2 ;;
 esac

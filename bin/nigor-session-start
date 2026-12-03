@@ -243,6 +243,11 @@ if [ -x /nigor/bin/nigor-power ]; then
     /nigor/bin/nigor-power --vigiar >/tmp/nigor-power.log 2>&1 &
     nigor_startup_log "component_spawned name=nigor-power pid=$!"
 fi
+# Index em tempo real (a pesquisa do menu encontra ficheiros novos logo).
+if [ -x /nigor/bin/nigor-index-watch ]; then
+    /nigor/bin/nigor-index-watch >/tmp/nigor-index-watch.log 2>&1 &
+    nigor_startup_log "component_spawned name=nigor-index-watch pid=$!"
+fi
 if [ -x /nigor/bin/nigor-widgets ]; then
     /nigor/bin/nigor-widgets >/tmp/nigor-widgets.log 2>&1 &
     nigor_startup_log "component_spawned name=nigor-widgets pid=$!"

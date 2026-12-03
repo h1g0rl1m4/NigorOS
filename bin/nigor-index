@@ -4,6 +4,7 @@
 # prioridade mínima de CPU e disco. Ignora ocultos, lixo de programação e as pastas de
 # [index] exclude= em settings.conf (caminhos separados por vírgulas, ~ aceite).
 #   nigor-index              reconstrói o índice
+#   nigor-index --exclusoes  escreve as pastas excluídas (uma por linha; o nigor-index-watch usa-as)
 #   nigor-index --selftest   verifica numa $HOME temporária
 set -eu
 
@@ -20,11 +21,12 @@ indexar() {
     set -- \( -name '.*' -o -name node_modules -o -name __pycache__ -o -name venv
     for ex in $(conf_exclusoes | sed 's/ /?/g'); do set -- "$@" -o -path "$ex"; done
     set -- "$@" \) -prune -o -type d -printf '%p/\n' -o -type f -print
-    # shortcut: no máximo 200 000 entradas; um disco maior pede um índice incremental (inotify).
+    # shortcut: no máximo 200 000 entradas (o nigor-index-watch refaz isto quando os nomes mudam).
     nice -n 19 ionice -c3 find "$HOME" -mindepth 1 "$@" 2>/dev/null | head -n 200000 > "$tmp" || true
     mv -f "$tmp" "$dir/index.txt"
 }
 
+if [ "${1:-}" = --exclusoes ]; then conf_exclusoes; exit 0; fi
 if [ "${1:-}" = --selftest ]; then
     T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
     mkdir -p "$T/h/Docs/fundo/mais/ainda" "$T/h/.oculto" "$T/h/Privado" "$T/h/proj/node_modules" "$T/c/nigor"
