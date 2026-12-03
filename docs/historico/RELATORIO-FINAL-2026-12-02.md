@@ -1,7 +1,7 @@
 # NigorOS — relatório de 2 de dezembro de 2026
 
 > Os hashes de commit citados são os do histórico local **antes** da reescrita do autor
-> para publicação (2/12/2026). Correspondência antigo → novo: `docs/MAPA-COMMITS-2026-12-02.txt`.
+> para publicação (2/12/2026). Correspondência antigo → novo: `docs/historico/MAPA-COMMITS-2026-12-02.txt`.
 
 Missões: recuperação Git, LunariaOS, «NigorOS Next Level» e referências. Tudo o que
 está **CONCLUÍDA** tem prova nesta sessão (testes, medições, capturas). Não houve
@@ -12,7 +12,7 @@ commits (por instrução); as alterações estão na árvore de trabalho de
 
 | Tarefa | Estado | Prova |
 |---|---|---|
-| Recuperação Git: barra 18/11, menu, captura, bandeja, atalhos | **CONCLUÍDA** | `docs/RECUPERACAO-2026-12-02.md`; fusão a 3 vias; instalados (`cmp` = build) |
+| Recuperação Git: barra 18/11, menu, captura, bandeja, atalhos | **CONCLUÍDA** | `docs/historico/RECUPERACAO-2026-12-02.md`; fusão a 3 vias; instalados (`cmp` = build) |
 | Taskbar Flow v6 (`freeze-v6-…`) e artefacto `7f45a45c99dc2862` | **BLOQUEADA** (não existem neste disco nem no remoto) | `find`/`grep` em todo o disco; `git ls-remote` vazio |
 | Tecla Super / menu / barra (máquina de estados, instância única, toggle) | **CONCLUÍDA** | Xephyr 19/19; sessão real: Super abre (estado 2, barra visível), Super/Esc/clique fora fecham |
 | Barra esconde-se com janela maximizada (defeito encontrado na sessão real) | **CONCLUÍDA** | causa: anel InputOnly do WM; ensaio novo PASS; sessão real `_NIGOR_BAR_HIDDEN=1` |
@@ -26,7 +26,7 @@ commits (por instrução); as alterações estão na árvore de trabalho de
 | Ecrã de bloqueio (visual; PAM intacto) | **CONCLUÍDA** (visual) / **NÃO TESTADA** (autenticação real) | `capturas/bloqueio-*.png`; selftest 8/0 |
 | Login (LightDM, tema NigorOS) | **NÃO TESTADA** nesta sessão | sem alterações |
 | CyberSafe: auditoria e estado honesto | **CONCLUÍDA** (auditoria) | `docs/cybersafe/AUDITORIA-2026-12-02.md`; mensagem ao criador preparada, **não enviada** (falta contacto) |
-| Pedidos de palavra-passe | **CONCLUÍDA** (diagnóstico) / **PENDENTE** (decisão tua) | `docs/AUTENTICACAO-2026-12-02.md` |
+| Pedidos de palavra-passe | **CONCLUÍDA** (diagnóstico) / **PENDENTE** (decisão tua) | `docs/historico/AUTENTICACAO-2026-12-02.md` |
 | Atalhos do utilizador (snap sem `--msg`) | **CONCLUÍDA** | `~/.config/nigor/shortcuts.conf` corrigido, cópia `.pre-recuperacao` |
 | Investigação LunariaOS (capturas 1920×1080/1366×768, vídeos, medição) | **CONCLUÍDA** | `docs/research/lunariaos/` |
 | Referências (Apple, Windows, COSMIC, KDE, picom, 42 refs) | **CONCLUÍDA** (com falhas registadas) | `docs/RESEARCH-REFERENCES-NIGOROS.md` |

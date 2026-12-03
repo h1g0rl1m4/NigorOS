@@ -107,7 +107,7 @@ Há instruções de instalação e de remoção.
 | `bin/nigor-session-start` | arranca o `nigor-notify` |
 | `tools/medir-desempenho.sh` | **novo** — referência RAM/CPU/arranque/estabilidade |
 | `tools/instalar-fase-seguranca.sh`, `tools/reverter-fase-seguranca.sh` | instalação com cópias `.pre-seguranca` |
-| `Makefile`, `tools/instalar.sh`, `ISO-NOTAS.md` | alvos e notas |
+| `Makefile`, `tools/instalar.sh`, `docs/historico/ISO-NOTAS-2026-11-13.md` | alvos e notas |
 | `docs/cybersafe/*.md` | este relatório, desempenho, distribuição |
 
 ## Testes

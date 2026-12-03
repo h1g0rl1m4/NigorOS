@@ -126,7 +126,7 @@ para miniaturas e a organização em grelha de capas do Jellyfin como inspiraç�
 | WineHQ | **falhou: HTTP 403** |
 | Bottles / base de dados | **só o título** (JS); não analisado |
 | Arch Wiki (Plymouth, Display manager) | **bloqueado** por proteção anti-bot (Anubis), que não foi contornada |
-| Claude Code — permissões | lidas; proposta em `docs/AUTENTICACAO-2026-12-02.md` |
+| Claude Code — permissões | lidas; proposta em `docs/historico/AUTENTICACAO-2026-12-02.md` |
 
 ## 6. Prioridades e o que foi implementado
 

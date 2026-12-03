@@ -1,7 +1,7 @@
 # Recuperação da barra de tarefas e do gestor de janelas — 2 de dezembro de 2026
 
 > Os hashes de commit citados são os do histórico local **antes** da reescrita do autor
-> para publicação (2/12/2026). Correspondência antigo → novo: `docs/MAPA-COMMITS-2026-12-02.txt`.
+> para publicação (2/12/2026). Correspondência antigo → novo: `docs/historico/MAPA-COMMITS-2026-12-02.txt`.
 
 Investigação feita só com leitura (nenhum histórico alterado, nenhum `reset`,
 `cherry-pick` ou `push`). As alterações recuperadas foram reaplicadas à mão no

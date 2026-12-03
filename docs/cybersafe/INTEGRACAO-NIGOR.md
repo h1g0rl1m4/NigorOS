@@ -93,7 +93,7 @@ neutros: a identidade é preto-ameixa e carmesim.
 - Instalação: copiar o executável para `/nigor/bin/` (pertence a root). Os
   componentes novos entram em uso no login seguinte; os painéis, no clique
   seguinte.
-- A futura ISO usa o mesmo `Makefile` (notas em `/nigor/ISO-NOTAS.md`).
+- A futura ISO usa o mesmo `Makefile` (notas em `/nigor/docs/historico/ISO-NOTAS-2026-11-13.md`).
 
 ## O que já foi integrado
 
