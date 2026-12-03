@@ -1,0 +1,59 @@
+<!doctype html><html lang="pt-PT"><head><meta charset="utf-8"><title>Ambiente de trabalho</title>
+<link rel="stylesheet" href="base.css"><script src="base.js"></script>
+<style>
+.dicons { position: absolute; left: 34px; top: 40px; display: flex; flex-direction: column; gap: 26px; }
+.dicon { width: 96px; text-align: center; font-size: 13px; text-shadow: 0 1px 4px rgba(0,0,0,.9); }
+.dicon img { width: 58px; height: 58px; display: block; margin: 0 auto 7px; filter: drop-shadow(0 6px 10px rgba(0,0,0,.5)); }
+.notes .bar2 { height: 40px; display: flex; align-items: center; gap: 18px; padding: 0 18px; font-size: 13.5px; color: var(--rose); background: var(--elevated); border-bottom: 1px solid rgba(255,255,255,.04); }
+.notes .bar2 b { color: var(--white); font-weight: 500; }
+.notes .paper { padding: 34px 64px; line-height: 1.75; font-size: 16px; color: #eadde2; }
+.notes h1 { font-size: 26px; font-weight: 600; margin-bottom: 14px; color: var(--white); }
+.notes ul { margin: 10px 0 0 22px; } .notes li::marker { color: var(--glow); }
+.notes .foot { position: absolute; bottom: 0; left: 0; right: 0; height: 32px; display: flex; align-items: center; gap: 24px; padding: 0 18px; font-size: 12.5px; color: var(--rose); background: var(--sunken); }
+.media { right: 40px; top: 40px; width: 340px; padding: 18px; border-radius: 24px; }
+.media .row { display: flex; gap: 14px; align-items: center; }
+.cover { width: 76px; height: 76px; border-radius: 14px; background: radial-gradient(circle at 30% 30%, #ff7896, #a31f45 45%, #2a0915 100%); box-shadow: 0 8px 20px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.3); }
+.media h3 { font-size: 16px; font-weight: 600; } .media p { font-size: 13px; color: var(--rose); margin-top: 3px; }
+.media .ctl { display: flex; justify-content: center; gap: 28px; margin-top: 14px; align-items: center; }
+.media .ctl svg { width: 22px; height: 22px; } .media .ctl .pp { width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; background: linear-gradient(180deg, #e03a62, #a31f45); box-shadow: 0 6px 18px rgba(213,44,85,.45); }
+.wid2 { right: 40px; top: 262px; width: 340px; padding: 18px 20px; border-radius: 24px; }
+.wid2 .big { font-size: 44px; font-weight: 300; letter-spacing: -1px; } .wid2 .big small { font-size: 16px; color: var(--rose); margin-left: 6px; }
+.cal { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin-top: 12px; font-size: 12.5px; text-align: center; color: var(--rose); }
+.cal b { font-weight: 500; color: var(--white); padding: 5px 0; border-radius: 8px; } .cal b.t { background: var(--red); box-shadow: 0 0 14px rgba(213,44,85,.5); }
+</style></head><body>
+<div class="dicons">
+  <div class="dicon"><img src="../../share/icons/hicolor/scalable/apps/nigor-folder.svg">Documentos</div>
+  <div class="dicon"><img src="../../share/icons/hicolor/scalable/apps/nigor-files.svg">Ficheiros</div>
+  <div class="dicon"><img src="../../share/icons/hicolor/scalable/apps/nigor-appcenter.svg">App Center</div>
+  <div class="dicon"><img src="../../share/icons/hicolor/scalable/apps/nigor-trash.svg">Lixeira</div>
+</div>
+<div class="win active notes" style="left:500px; top:130px; width:920px; height:610px">
+  <div class="titlebar"><img src="../../share/icons/hicolor/scalable/apps/nigor-notes.svg"><span class="t">Ideias para a Red Velvet — Bloco de Notas</span><script>document.write(winButtons())</script></div>
+  <div class="bar2"><b>Ficheiro</b><span>Editar</span><span>Formatar</span><span>Ver</span><span style="flex:1"></span><span>Noto Sans · 16</span></div>
+  <div class="paper">
+    <h1>NigorOS — Red Velvet</h1>
+    O vermelho marca o que está ativo; o resto descansa no preto ameixa.<br>
+    Próximos passos para a versão 2.0:
+    <ul><li>Dock em cápsula com ampliação suave e aplicações fixadas</li>
+      <li>Liquid Glass com refração no bisel e desfoque do fundo</li>
+      <li>Partículas Red Ember com movimento reduzido</li>
+      <li>Centro de controlo com bateria, energia e notificações</li>
+      <li>Ecrã de bloqueio cinematográfico</li></ul>
+  </div>
+  <div class="foot"><span>Linha 9, coluna 42</span><span>UTF-8</span><span style="flex:1"></span><span>Guardado às 14:31</span></div>
+</div>
+<div class="glass media" data-lens="20">
+  <div class="row"><div class="cover"></div><div><h3>Velvet Nocturne</h3><p>Ember Ensemble · Red Hours</p></div></div>
+  <div style="margin-top:14px" class="slider"><i style="width:38%"></i></div>
+  <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--rose);margin-top:6px"><span>1:32</span><span>4:05</span></div>
+  <div class="ctl"><script>document.write(G.prev)</script><div class="pp"><svg viewBox="0 0 24 24" class="ic" style="width:20px;height:20px"><path class="fill" d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/></svg></div><script>document.write(G.next)</script></div>
+</div>
+<div class="glass medium wid2" data-lens="20">
+  <div class="big">14:33<small>quinta-feira</small></div>
+  <div class="muted" style="font-size:13px">3 de dezembro de 2026</div>
+  <div class="cal"><span>S</span><span>T</span><span>Q</span><span>Q</span><span>S</span><span>S</span><span>D</span>
+    <b>30</b><b>1</b><b>2</b><b class="t">3</b><b>4</b><b>5</b><b>6</b><b>7</b><b>8</b><b>9</b><b>10</b><b>11</b><b>12</b><b>13</b></div>
+</div>
+<div class="dockwrap"><script>document.write(dock(DOCK_APPS) + status())</script></div>
+<script>render({ seed: 7, glowX: .55 })</script>
+</body></html>

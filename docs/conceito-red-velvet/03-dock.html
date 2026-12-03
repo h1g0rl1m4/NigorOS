@@ -1,0 +1,28 @@
+<!doctype html><html lang="pt-PT"><head><meta charset="utf-8"><title>Dock em cápsula</title>
+<link rel="stylesheet" href="base.css"><script src="base.js"></script>
+<style>
+.hero { position: absolute; left: 0; right: 0; top: 120px; text-align: center; }
+.hero h1 { font-size: 44px; font-weight: 300; letter-spacing: -.5px; }
+.hero h1 b { font-weight: 600; color: var(--glow); }
+.hero p { margin-top: 10px; color: var(--rose); font-size: 17px; }
+.stage { position: absolute; left: 0; right: 0; bottom: 330px; height: 200px; }
+.stage .dockwrap { bottom: 0; height: 200px; }
+.stage .dock { gap: 10px; }
+.reflect { position: absolute; left: 50%; bottom: 236px; width: 1240px; height: 60px; transform: translateX(-50%); border-radius: 50%;
+  background: radial-gradient(50% 50% at 50% 50%, rgba(213,44,85,.35), transparent 70%); filter: blur(18px); }
+.notes2 { position: absolute; left: 0; right: 0; bottom: 120px; display: flex; justify-content: center; gap: 70px; color: var(--rose); font-size: 14.5px; }
+.notes2 div { display: flex; align-items: center; gap: 10px; }
+.dot { width: 7px; height: 7px; border-radius: 4px; background: var(--glow); box-shadow: 0 0 8px var(--glow); }
+.bar { width: 22px; height: 4px; border-radius: 2px; background: var(--glow); box-shadow: 0 0 8px var(--glow); }
+</style></head><body>
+<div class="hero"><h1>A Dock <b>flutua</b> sobre o ambiente de trabalho</h1><p>Ampliação suave ao passar o cursor · aplicações fixadas · indicadores carmesim</p></div>
+<div class="reflect"></div>
+<div class="stage"><div class="dockwrap"><script>
+  document.write(dock([{ n: 'files', run: true }, { n: 'browser', run: true }, { n: 'terminal', run: true, active: true }, { n: 'notes', run: true },
+    { n: 'calculator' }, { n: 'appcenter', run: true }, { n: 'settings' }, { n: 'security-center' }, '|', { n: 'trash' }],
+    { hover: 4, scale: 1.75, tip: 'Calculadora' }));
+</script></div></div>
+<script>document.write(CURSOR.replace('class="cursor"', 'class="cursor" style="left:1020px;top:704px"'))</script>
+<div class="notes2"><div><span class="dot"></span>Aplicação aberta</div><div><span class="bar"></span>Aplicação ativa</div><div>Arraste para reordenar · clique direito para fixar</div></div>
+<script>render({ seed: 33, glowX: .5, emberCount: 260 })</script>
+</body></html>

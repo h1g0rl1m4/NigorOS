@@ -1,0 +1,77 @@
+<!doctype html><html lang="pt-PT"><head><meta charset="utf-8"><title>Centro de Controlo</title>
+<link rel="stylesheet" href="base.css"><script src="base.js"></script>
+<style>
+.cc { right: 40px; bottom: 96px; width: 460px; height: 664px; border-radius: 30px; padding: 22px; }
+.tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.tile { border-radius: 20px; padding: 14px 16px; display: flex; gap: 12px; align-items: center; background: rgba(255,255,255,.06); box-shadow: inset 0 1px 0 rgba(255,255,255,.08); }
+.tile .ti { width: 40px; height: 40px; border-radius: 14px; display: grid; place-items: center; background: rgba(255,255,255,.08); flex: none; }
+.tile .ti svg { width: 21px; height: 21px; }
+.tile.on .ti { background: linear-gradient(180deg, #e03a62, #a31f45); box-shadow: 0 6px 16px rgba(213,44,85,.45); }
+.tile.on .ti .ic, .tile.on .ti .ic .acc { stroke: #fff; } .tile.on .ti .ic .fill { fill: #fff !important; }
+.tile b { display: block; font-size: 14px; font-weight: 600; } .tile small { color: var(--rose); font-size: 12px; }
+.small { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 12px; }
+.sq { height: 74px; border-radius: 18px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; font-size: 11.5px; color: var(--rose); background: rgba(255,255,255,.06); }
+.sq svg { width: 22px; height: 22px; } .sq.on { background: rgba(213,44,85,.22); box-shadow: inset 0 0 0 1px rgba(255,84,120,.4); color: var(--white); }
+.sl { margin-top: 16px; padding: 14px 16px; border-radius: 20px; background: rgba(255,255,255,.05); }
+.sl .r { display: flex; align-items: center; gap: 14px; } .sl .r + .r { margin-top: 16px; }
+.sl svg { width: 22px; height: 22px; flex: none; } .sl .slider { flex: 1; } .sl em { font-style: normal; font-size: 13px; color: var(--rose); width: 38px; text-align: right; }
+.bat { margin-top: 14px; padding: 18px; border-radius: 22px; display: flex; gap: 20px; align-items: center;
+  background: radial-gradient(80% 120% at 0% 50%, rgba(213,44,85,.25), transparent 60%), rgba(255,255,255,.05); }
+.bat .pct { font-size: 34px; font-weight: 300; } .bat .pct small { font-size: 15px; color: var(--rose); }
+.bat .info { font-size: 12.5px; color: var(--rose); margin-top: 2px; }
+.mode { margin-top: 12px; } .mode .seg { width: 100%; display: flex; } .mode .seg span { flex: 1; text-align: center; padding: 8px 0; }
+.ccfoot { position: absolute; left: 22px; right: 22px; bottom: 16px; display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--rose); }
+.ccfoot .pw { width: 38px; height: 38px; border-radius: 12px; display: grid; place-items: center; background: rgba(255,255,255,.06); } .ccfoot svg { width: 19px; height: 19px; }
+.nc { right: 524px; bottom: 96px; width: 440px; height: 664px; border-radius: 30px; padding: 22px; }
+.nc .hd { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+.nc .hd b { font-size: 17px; } .nc .hd span { font-size: 13px; color: var(--rose); padding: 6px 12px; border-radius: 10px; background: rgba(255,255,255,.06); }
+.grp { font-size: 12px; text-transform: uppercase; letter-spacing: 1px; color: var(--rose); margin: 6px 6px 8px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.grp img { width: 16px; height: 16px; }
+.note { border-radius: 18px; padding: 14px 16px; background: rgba(255,255,255,.065); box-shadow: inset 0 1px 0 rgba(255,255,255,.07); margin-bottom: 10px; position: relative; }
+.note .t { display: flex; gap: 12px; align-items: flex-start; }
+.note img { width: 36px; height: 36px; flex: none; } .note b { font-size: 14px; display: block; } .note p { font-size: 13px; color: #e3d5db; margin-top: 3px; line-height: 1.45; }
+.note time { position: absolute; right: 16px; top: 14px; font-size: 11.5px; color: var(--rose); }
+.note .acts { display: flex; gap: 8px; margin-top: 12px; margin-left: 48px; }
+.note .acts span { padding: 7px 14px; border-radius: 10px; font-size: 12.5px; background: rgba(255,255,255,.08); }
+.note .acts span.p { background: var(--red); }
+.note.stack { box-shadow: inset 0 1px 0 rgba(255,255,255,.07), 0 8px 0 -4px rgba(255,255,255,.05), 0 16px 0 -8px rgba(255,255,255,.03); margin-bottom: 26px; }
+.calmini { margin-top: 10px; padding: 14px 16px; border-radius: 18px; background: rgba(255,255,255,.05); display: flex; align-items: center; gap: 14px; }
+.calmini .d { width: 52px; text-align: center; border-radius: 12px; padding: 6px 0; background: rgba(169,31,69,.5); }
+.calmini .d small { display: block; font-size: 11px; color: #ffd0da; } .calmini .d b { font-size: 22px; font-weight: 600; }
+</style></head><body>
+<div class="glass medium nc" data-lens="22">
+  <div class="hd"><b>Notificações</b><span>Limpar tudo</span></div>
+  <div class="grp"><img src="../../share/icons/hicolor/scalable/apps/nigor-security-center.svg">Segurança</div>
+  <div class="note"><div class="t"><img src="../../share/icons/hicolor/scalable/apps/nigor-security-center.svg"><div><b>Análise concluída</b><p>Nenhuma ameaça encontrada em 18 432 ficheiros. A base de assinaturas está atualizada.</p></div></div><time>agora</time></div>
+  <div class="grp"><img src="../../share/icons/hicolor/scalable/apps/nigor-appcenter.svg">App Center</div>
+  <div class="note stack"><div class="t"><img src="../../share/icons/hicolor/scalable/apps/nigor-appcenter.svg"><div><b>3 atualizações disponíveis</b><p>Navegador, Bloco de Notas e Ficheiros têm novas versões.</p></div></div><time>há 5 min</time>
+    <div class="acts"><span class="p">Atualizar</span><span>Mais tarde</span></div></div>
+  <div class="grp"><img src="../../share/icons/hicolor/scalable/apps/nigor-files.svg">Ficheiros</div>
+  <div class="note"><div class="t"><img src="../../share/icons/hicolor/scalable/apps/nigor-files.svg"><div><b>Cópia concluída</b><p>«Ícones Red Velvet» foi copiada para Dados (96 itens).</p></div></div><time>há 12 min</time></div>
+  <div class="calmini"><div class="d"><small>DEZ</small><b>3</b></div><div><b style="font-size:14px;display:block">Revisão da Fase 2</b><small class="muted">Hoje · 16:00 – 16:30</small></div></div>
+</div>
+<div class="glass cc" data-lens="24">
+  <div class="tiles">
+    <div class="tile on"><div class="ti"><script>document.write(G.wifi)</script></div><div><b>Wi-Fi</b><small>Velvet-5G</small></div></div>
+    <div class="tile on"><div class="ti"><script>document.write(G.bt)</script></div><div><b>Bluetooth</b><small>Auscultadores</small></div></div>
+    <div class="tile"><div class="ti"><script>document.write(G.bell)</script></div><div><b>Não incomodar</b><small>Desligado</small></div></div>
+    <div class="tile on"><div class="ti"><script>document.write(G.moon)</script></div><div><b>Modo escuro</b><small>Red Velvet</small></div></div>
+  </div>
+  <div class="small">
+    <div class="sq"><script>document.write(G.plane)</script>Avião</div><div class="sq on"><script>document.write(G.eye)</script>Luz noturna</div>
+    <div class="sq"><script>document.write(G.access)</script>Acessível</div><div class="sq"><script>document.write(G.screen)</script>Projetar</div>
+  </div>
+  <div class="sl">
+    <div class="r"><script>document.write(G.vol)</script><div class="slider"><i style="width:64%"></i><b style="left:64%"></b></div><em>64%</em></div>
+    <div class="r"><script>document.write(G.sun)</script><div class="slider"><i style="width:80%"></i><b style="left:80%"></b></div><em>80%</em></div>
+    <div class="muted" style="font-size:12.5px;margin-top:14px;display:flex;justify-content:space-between"><span>Saída: Auscultadores Velvet</span><script>document.write('<span style="width:14px;height:14px;display:inline-block">'+G.chev+'</span>')</script></div>
+  </div>
+  <div class="bat"><script>document.write(battery(78, true, 92))</script>
+    <div><div class="pct">78<small>%</small></div><div class="info">A carregar · completa às 15:20</div><div class="info">Saúde da bateria: 96 %</div></div></div>
+  <div class="mode"><div class="muted" style="font-size:12.5px;margin:0 4px 8px">Modo de energia</div><div class="seg"><span><script>document.write('')</script>Poupança</span><span class="on">Equilibrado</span><span>Desempenho</span></div></div>
+  <div class="ccfoot"><span style="display:flex;align-items:center;gap:8px"><script>document.write(battery(78,true,26))</script>78%</span><span style="flex:1"></span>
+    <div class="pw"><script>document.write(G.sliders)</script></div><div class="pw"><script>document.write(G.lock)</script></div><div class="pw" style="background:rgba(169,31,69,.3)"><script>document.write(G.power)</script></div></div>
+</div>
+<div class="dockwrap"><script>document.write(dock(DOCK_APPS) + status())</script></div>
+<script>render({ seed: 77, glowX: .65 })</script>
+</body></html>

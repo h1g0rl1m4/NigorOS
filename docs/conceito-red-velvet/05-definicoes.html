@@ -1,0 +1,86 @@
+<!doctype html><html lang="pt-PT"><head><meta charset="utf-8"><title>Definições</title>
+<link rel="stylesheet" href="base.css"><script src="base.js"></script>
+<style>
+.set { left: 200px; top: 110px; width: 1520px; height: 820px; display: flex; flex-direction: column; background: transparent; }
+.set .body { flex: 1; display: flex; min-height: 0; }
+.side { position: relative !important; width: 330px; border-radius: 0 !important; padding: 18px 16px; box-shadow: none !important; }
+.side::after, .side::before { display: none; }
+.me { display: flex; gap: 14px; align-items: center; padding: 10px 10px 18px; border-bottom: 1px solid rgba(255,255,255,.06); margin-bottom: 14px; }
+.avatar { width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center; font-weight: 600; font-size: 20px;
+  background: linear-gradient(135deg, var(--crimson), var(--burgundy)); box-shadow: 0 0 0 2px rgba(255,84,120,.45); }
+.me b { display: block; font-size: 15.5px; } .me small { color: var(--rose); font-size: 13px; }
+.sfind { height: 40px; border-radius: 12px; display: flex; align-items: center; gap: 10px; padding: 0 14px; margin-bottom: 12px; background: rgba(0,0,0,.28); color: var(--rose); font-size: 14px; }
+.sfind svg { width: 18px; height: 18px; }
+.nav { display: flex; align-items: center; gap: 14px; padding: 11px 14px; border-radius: 12px; font-size: 14.5px; color: #eadde2; position: relative; }
+.nav svg { width: 20px; height: 20px; }
+.nav.on { background: rgba(255,255,255,.08); box-shadow: inset 0 0 0 1px rgba(255,84,120,.25); }
+.nav.on::before { content: ""; position: absolute; left: 0; top: 11px; bottom: 11px; width: 3px; border-radius: 2px; background: var(--glow); box-shadow: 0 0 8px var(--glow); }
+.main { flex: 1; background: var(--velvet); padding: 30px 42px; overflow: hidden; }
+.main h1 { font-size: 30px; font-weight: 600; } .main .sub { color: var(--rose); margin: 4px 0 22px; font-size: 14.5px; }
+.hero { display: flex; gap: 26px; align-items: center; padding: 20px; border-radius: 20px; background: var(--elevated); }
+.prev { width: 360px; height: 202px; border-radius: 14px; position: relative; overflow: hidden; flex: none;
+  background: radial-gradient(70% 70% at 80% 110%, #a31f45, transparent 60%), radial-gradient(60% 60% at 10% -10%, #57172e, transparent 64%), #120a0f; box-shadow: 0 10px 30px rgba(0,0,0,.4); }
+.prev .pd { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); height: 22px; width: 150px; border-radius: 11px;
+  background: rgba(255,255,255,.12); box-shadow: inset 0 0 0 1px rgba(255,255,255,.25); display: flex; gap: 5px; align-items: center; justify-content: center; }
+.prev .pd i { width: 13px; height: 13px; border-radius: 4px; background: linear-gradient(135deg, #ff5478, #a31f45); }
+.prev .pw { position: absolute; left: 70px; top: 34px; width: 210px; height: 116px; border-radius: 8px; background: #191116; box-shadow: 0 6px 18px rgba(0,0,0,.5); }
+.prev .pw::before { content: ""; display: block; height: 14px; background: #26151e; border-radius: 8px 8px 0 0; }
+.themes { display: flex; gap: 14px; margin-top: 12px; }
+.th { width: 128px; } .th div { height: 78px; border-radius: 12px; box-shadow: inset 0 0 0 1px rgba(255,255,255,.1); }
+.th.on div { box-shadow: 0 0 0 2px var(--glow), 0 0 18px rgba(255,84,120,.35); } .th span { display: block; font-size: 13.5px; margin-top: 8px; text-align: center; }
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 18px; }
+.card { background: var(--elevated); border-radius: 18px; padding: 6px 20px; }
+.row { display: flex; align-items: center; gap: 16px; padding: 14px 0; border-bottom: 1px solid rgba(255,255,255,.05); min-height: 62px; }
+.row:last-child { border-bottom: 0; }
+.row .ri { width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center; background: rgba(255,84,120,.1); flex: none; }
+.row .ri svg { width: 20px; height: 20px; }
+.row .tx { flex: 1; } .row .tx b { display: block; font-weight: 500; font-size: 14.5px; } .row .tx small { color: var(--rose); font-size: 12.5px; }
+.sw { display: flex; gap: 10px; } .sw i { width: 26px; height: 26px; border-radius: 50%; display: block; box-shadow: inset 0 0 0 1px rgba(255,255,255,.15); }
+.sw i.on { box-shadow: 0 0 0 2px var(--velvet), 0 0 0 4px var(--glow); }
+.walls { display: flex; gap: 10px; } .walls i { width: 74px; height: 42px; border-radius: 8px; display: block; }
+.walls i.on { box-shadow: 0 0 0 2px var(--glow); }
+</style></head><body>
+<div class="win active set">
+  <div class="titlebar"><img src="../../share/icons/hicolor/scalable/apps/nigor-settings.svg"><span class="t">Definições</span><script>document.write(winButtons())</script></div>
+  <div class="body">
+    <div class="glass medium side" data-lens="10" data-blur="26">
+      <div class="me"><div class="avatar">N</div><div><b>Nigor</b><small>Conta local · Administrador</small></div></div>
+      <div class="sfind"><script>document.write(G.search)</script>Procurar uma definição</div>
+      <script>[['chip','Sistema'],['brush','Personalização',1],['net','Rede e Internet'],['vol','Som'],['screen','Ecrã'],['bt','Bluetooth'],['apps','Aplicações'],['user','Contas'],['shield','Segurança'],['access','Acessibilidade'],['clock','Hora e idioma']]
+        .forEach(([g,t,on])=>document.write(`<div class="nav${on?' on':''}">${G[g]}${t}</div>`));</script>
+    </div>
+    <div class="main">
+      <h1>Personalização</h1><div class="sub">Tema, cores, materiais e movimento do NigorOS</div>
+      <div class="hero"><div class="prev"><div class="pw"></div><div class="pd"><i></i><i></i><i></i><i></i><i></i></div></div>
+        <div><b style="font-size:16px">Tema</b><div class="muted" style="font-size:13px;margin-top:2px">O vermelho marca o que está ativo</div>
+          <div class="themes">
+            <div class="th on"><div style="background:linear-gradient(135deg,#191116,#57172e)"></div><span>Red Velvet</span></div>
+            <div class="th"><div style="background:linear-gradient(135deg,#f8f4f6,#e6bdcc)"></div><span>Claro</span></div>
+            <div class="th"><div style="background:linear-gradient(135deg,#000,#262626);"></div><span>Alto contraste</span></div>
+          </div></div></div>
+      <div class="cols">
+        <div class="card">
+          <div class="row"><div class="ri"><script>document.write(G.brush)</script></div><div class="tx"><b>Cor de destaque</b><small>Foco, seleção e indicadores</small></div>
+            <div class="sw"><i class="on" style="background:#D52C55"></i><i style="background:#A91F45"></i><i style="background:#FF5478"></i><i style="background:#8f294c"></i><i style="background:#c34d2e"></i></div></div>
+          <div class="row"><div class="ri"><script>document.write(G.sliders)</script></div><div class="tx"><b>Liquid Glass</b><small>Refração no bisel e desfoque do fundo</small></div><div class="toggle on"></div></div>
+          <div class="row"><div class="ri"><script>document.write(G.eye)</script></div><div class="tx"><b>Intensidade do vidro</b><small>Equilibrado é o padrão</small></div>
+            <div class="seg"><span>Discreto</span><span class="on">Equilibrado</span><span>Intenso</span></div></div>
+          <div class="row"><div class="ri"><script>document.write(G.star)</script></div><div class="tx"><b>Partículas Red Ember</b><small>Densidade no papel de parede</small></div>
+            <div style="width:150px" class="slider"><i style="width:55%"></i><b style="left:55%"></b></div><div class="toggle on"></div></div>
+        </div>
+        <div class="card">
+          <div class="row"><div class="ri"><script>document.write(G.grid)</script></div><div class="tx"><b>Barra de tarefas</b><small>Cápsula flutuante ou barra clássica</small></div>
+            <div class="seg"><span class="on">Dock</span><span>Tradicional</span></div></div>
+          <div class="row"><div class="ri"><script>document.write(G.list)</script></div><div class="tx"><b>Alinhamento</b><small>Onde ficam as aplicações</small></div>
+            <div class="seg"><span>Início</span><span class="on">Centro</span><span>Fim</span></div></div>
+          <div class="row"><div class="ri"><script>document.write(G.restart)</script></div><div class="tx"><b>Animações</b><small>Respeita o movimento reduzido</small></div>
+            <div class="seg"><span class="on">Normal</span><span>Reduzido</span><span>Desligado</span></div></div>
+          <div class="row"><div class="ri"><script>document.write(G.image)</script></div><div class="tx"><b>Papel de parede</b><small>Velvet Ribbons</small></div>
+            <div class="walls"><i class="on" style="background:radial-gradient(80% 80% at 80% 110%,#a31f45,transparent 60%),#140b11"></i><i style="background:linear-gradient(135deg,#2a0915,#c8284f 60%,#140b11)"></i><i style="background:radial-gradient(circle at 30% 40%,#ff5478 0 2px,transparent 3px),radial-gradient(circle at 70% 60%,#ff5478 0 1.5px,transparent 3px),#100b10"></i></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script>render({ seed: 55, glowX: .3 })</script>
+</body></html>

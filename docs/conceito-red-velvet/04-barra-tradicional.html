@@ -1,0 +1,59 @@
+<!doctype html><html lang="pt-PT"><head><meta charset="utf-8"><title>Barra tradicional</title>
+<link rel="stylesheet" href="base.css"><script src="base.js"></script>
+<style>
+.tbar { left: 0; right: 0; bottom: 0; height: 60px; border-radius: 0; display: flex; align-items: center; padding: 0 14px; gap: 6px; }
+.start { width: 48px; height: 46px; border-radius: 12px; display: grid; place-items: center; background: rgba(255,255,255,.06); }
+.start img { width: 32px; height: 33px; }
+.tsearch { width: 280px; height: 40px; border-radius: 20px; display: flex; align-items: center; gap: 10px; padding: 0 16px; margin: 0 10px 0 6px;
+  background: rgba(0,0,0,.3); color: var(--rose); font-size: 14px; box-shadow: inset 0 0 0 1px rgba(255,255,255,.07); }
+.tsearch svg { width: 18px; height: 18px; }
+.task { position: relative; width: 52px; height: 46px; border-radius: 10px; display: grid; place-items: center; }
+.task img { width: 32px; height: 32px; }
+.task.open::after { content: ""; position: absolute; bottom: 3px; left: 50%; width: 6px; height: 3px; margin-left: -3px; border-radius: 2px; background: var(--rose); }
+.task.active { background: rgba(255,255,255,.08); box-shadow: inset 0 1px 0 rgba(255,255,255,.08); }
+.task.active::after { width: 18px; margin-left: -9px; background: var(--glow); box-shadow: 0 0 8px var(--glow); }
+.tray { display: flex; align-items: center; gap: 16px; padding: 0 12px; height: 46px; border-radius: 10px; }
+.tray svg { width: 20px; height: 20px; }
+.tclock { text-align: right; line-height: 1.2; font-size: 13.5px; padding: 0 10px; } .tclock small { color: var(--rose); font-size: 12.5px; }
+.term { background: #0d080c; font-family: var(--mono); font-size: 14.5px; line-height: 1.65; padding: 18px 22px; color: #e7dade; height: calc(100% - 44px); }
+.term .p { color: var(--glow); } .term .d { color: #9fb7ff; } .term .ok { color: #8fdca7; } .term .m { color: var(--rose); }
+.calc { padding: 18px; display: flex; flex-direction: column; height: calc(100% - 44px); }
+.calc .disp { text-align: right; padding: 18px 10px 22px; } .calc .disp small { color: var(--rose); font-size: 15px; } .calc .disp b { display: block; font-size: 48px; font-weight: 300; }
+.keys { flex: 1; display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.keys span { border-radius: 12px; display: grid; place-items: center; font-size: 19px; background: var(--elevated); }
+.keys span.o { background: #321a26; color: var(--glow); } .keys span.eq { background: linear-gradient(180deg, #d52c55, #a31f45); box-shadow: 0 6px 18px rgba(213,44,85,.4); }
+</style></head><body>
+<div class="win active" style="left:180px; top:110px; width:960px; height:620px">
+  <div class="titlebar"><img src="../../share/icons/hicolor/scalable/apps/nigor-terminal.svg"><span class="t">nigor@nigoros: ~/nigor-redesign</span><script>document.write(winButtons())</script></div>
+  <div class="term">
+    <div><span class="p">nigor@nigoros</span> <span class="d">~/nigor-redesign</span> $ make OUT=build check</div>
+    <div class="m">build/nigor-bar --selftest</div><div><span class="ok">SELFTEST</span> checks=103 failures=0</div>
+    <div class="m">build/nigor-wm --selftest</div><div><span class="ok">SUMMARY</span> 41 PASS 0 FAIL</div>
+    <div class="m">build/nigor-menu --selftest</div><div><span class="ok">SUMMARY</span> 36 PASS 0 FAIL</div>
+    <div class="m">build/nigor-files --selftest</div><div><span class="ok">SUMMARY</span> 27 PASS 0 FAIL</div>
+    <div>25 conjuntos · <span class="ok">0 falhas</span></div>
+    <div><span class="p">nigor@nigoros</span> <span class="d">~/nigor-redesign</span> $ git log --oneline -3</div>
+    <div><span style="color:var(--warn)">f640f35</span> Documentar a validação e a instalação do Red Velvet 2.0</div>
+    <div><span style="color:var(--warn)">4b4af00</span> Red Velvet: aplicar a identidade e amostrar o fundo</div>
+    <div><span style="color:var(--warn)">97ec004</span> Dock: refinar ampliação e acrescentar o estilo tradicional</div>
+    <div><span class="p">nigor@nigoros</span> <span class="d">~/nigor-redesign</span> $ <span style="background:var(--glow);color:#0d080c">&nbsp;</span></div>
+  </div>
+</div>
+<div class="win" style="left:1230px; top:170px; width:420px; height:620px">
+  <div class="titlebar"><img src="../../share/icons/hicolor/scalable/apps/nigor-calculator.svg"><span class="t" style="margin-left:20px">Calculadora</span><script>document.write(winButtons())</script></div>
+  <div class="calc"><div class="disp"><small>1 280 × 0,23 =</small><b>294,4</b></div>
+    <div class="keys"><span class="o">%</span><span class="o">CE</span><span class="o">C</span><span class="o">÷</span><span>7</span><span>8</span><span>9</span><span class="o">×</span><span>4</span><span>5</span><span>6</span><span class="o">−</span><span>1</span><span>2</span><span>3</span><span class="o">+</span><span>±</span><span>0</span><span>,</span><span class="eq">=</span></div></div>
+</div>
+<div class="glass subtle tbar" data-lens="14">
+  <div class="start"><img src="../../share/branding/nigor-emblem.png"></div>
+  <div class="tsearch"><script>document.write(G.search)</script>Pesquisar</div>
+  <script>[['files','open'],['browser','open'],['terminal','open active'],['notes',''],['calculator','open'],['appcenter',''],['settings',''],['security-center','']]
+    .forEach(([n,c])=>document.write(`<div class="task ${c}"><img src="${ICON(n)}"></div>`));</script>
+  <span style="flex:1"></span>
+  <div class="tray"><script>document.write(G.up)</script><img src="../../share/icons/hicolor/scalable/apps/nigor-security-center.svg" style="width:22px;height:22px">
+    <script>document.write(G.wifi + G.vol + battery(80, true, 30))</script><span style="font-size:13.5px;margin-left:-8px">80%</span></div>
+  <div class="tclock">14:33<br><small>03/12/2026</small></div>
+  <div class="tray" style="padding:0 8px"><script>document.write(G.bell)</script></div>
+</div>
+<script>render({ seed: 44, glowX: .45 })</script>
+</body></html>
