@@ -68,6 +68,10 @@ struct Params {
     double chroma = 0.08;    // dispersão: vermelho e azul desviam ±8 % do verde
     double specular = 0.9;   // brilho do rebordo virado para a luz
     double lightDeg = -60;   // direção da luz (graus; -90 = de cima)
+    // Superfície da barra do componente «Liquid Glass Spotlight Navigation» (valores medidos
+    // no que o componente desenha): refração numa faixa de 10 px, desfoque 6 px, saturação 1,5,
+    // brilho 1,04, camada rgb(31,31,31) a 66 %, brilho no topo e contornos (ver spotRim).
+    bool spot = false;
 };
 
 // ---- Materiais com nome: o mesmo vidro em todo o sistema ----
@@ -83,6 +87,7 @@ enum class Material {
     Control,       // sliders e toggles no estado ativo
     Notification,  // notificações pequenas
     Dock,          // barra de tarefas: receita do «GlassDock» (ondas largas, véu branco)
+    Spotlight,     // barra de tarefas: a superfície do componente Spotlight (ver Params::spot)
 };
 // A receita é a do botão (scale 70); onde há muito texto a distorção é menor.
 inline Params preset(Material m) {
@@ -98,6 +103,10 @@ inline Params preset(Material m) {
         // feDisplacementMap 200 (R, G) e rgba(255,255,255,.25) por cima. O tom escuro só entra
         // se o texto precisar (alphaFloor 0); o feSpecularLighting da receita não chega ao
         // resultado (o deslocamento lê o softMap, não o litImage), por isso não se faz.
+        case Material::Spotlight:
+            p.lens = false; p.spot = true; p.bezel = 10; p.radius = 22;
+            p.blur = 6; p.saturation = 1.5; p.alphaFloor = 0.66;
+            break;
         case Material::Dock:
             p.noiseFreq = 0.001; p.noiseFreqY = 0.005; p.seed = 17; p.noiseBlur = 3; p.noiseScale = 200;
             p.preBlur = 3; p.blur = 0; p.veil = 0.10; p.alphaFloor = 0; p.dock = true; p.bezel = 4;   // véu 0,10 (receita: 0,25), a pedido: mais transparente
@@ -171,6 +180,50 @@ inline double sdf(double x, double y, double w, double h, double r, double& gx, 
     if (qx > qy) { gx = sx; gy = 0; return qx - r; }
     gx = 0; gy = sy;
     return qy - r;
+}
+
+// ---- Superfície Spotlight (pura, testada) ----
+// Refração do componente: um mapa de deslocamento neutro no meio e, numa faixa de `band` px junto
+// à aresta, offset = 88·(1 − d/band)² (à volta de 128, em 0..255) para fora; três
+// feDisplacementMap com escalas 18 (R), 16,92 (G) e 15,84 (B) dão a franja de cor do rebordo.
+inline double spotOffset(double d, double band) {   // fração (0..0,345) que o mapa guarda
+    if (d < 0 || d >= band) return 0;
+    const double k = 1 - d / band;
+    return 88.0 * k * k / 255.0;
+}
+inline Image spotRefract(const Image& src, double inset, double radius, double band) {
+    Image out = src;
+    const double iw = src.w - 2 * inset, ih = src.h - 2 * inset;
+    static const double scale[3] = {18, 16.92, 15.84};
+    for (int y = 0; y < src.h; ++y)
+        for (int x = 0; x < src.w; ++x) {
+            double gx, gy;
+            const double d = -sdf(x + 0.5 - inset, y + 0.5 - inset, iw, ih, radius, gx, gy);
+            const double off = spotOffset(d, band);
+            if (off <= 0) continue;
+            uint32_t c = 0;
+            for (int ch = 0; ch < 3; ++ch) {   // amostra para fora, ao longo da normal
+                const double sh = scale[ch] * off;
+                const uint32_t v = src.at((int)std::lround(x + gx * sh), (int)std::lround(y + gy * sh));
+                const int shift = ch == 0 ? 16 : ch == 1 ? 8 : 0;
+                c |= ((v >> shift) & 255u) << shift;
+            }
+            out.px[(size_t)y * src.w + x] = c;
+        }
+    return out;
+}
+// Quanto acendem os contornos da barra Spotlight a t px da aresta (normal gx, gy), e o brilho do
+// topo a `fromTop` px do cimo do vidro: inset 1px 1px 0 (.7), inset -1px -1px 0 (.36), inset 0 0 0
+// 1px (.16), inset 0 10px 14px -10px (.4).
+inline double spotRim(double t, double gx, double gy, double fromTop) {
+    double a = 0;
+    auto add = [&](double v) { a = a + (1 - a) * std::clamp(v, 0.0, 1.0); };
+    const double line = std::clamp(1.2 - t, 0.0, 1.0);
+    add(0.16 * line);
+    add(0.70 * line * std::max(std::clamp(-gx, 0.0, 1.0), std::clamp(-gy, 0.0, 1.0)));
+    add(0.36 * line * std::max(std::clamp(gx, 0.0, 1.0), std::clamp(gy, 0.0, 1.0)));
+    add(0.40 * (1 - smooth(0, 7, fromTop)) * std::clamp(-gy + 0.3, 0.0, 1.0));
+    return a;
 }
 
 inline Rgb rgbOf(uint32_t p) {
@@ -279,14 +332,17 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
         const double shortSide = std::max(1.0, std::min(g.w - 2 * p.inset, g.h - 2 * p.inset));
         g.p.bezel = std::min(shortSide / 2, std::clamp(p.bevelFrac * shortSide, p.bevelMin, p.bevelMax));
     }
-    g.tint = nigor_glass::rgb(t.bg);
+    g.tint = p.spot ? Rgb{31 / 255.0, 31 / 255.0, 31 / 255.0} : nigor_glass::rgb(t.bg);   // Spotlight: rgb(31 31 31)
     g.dark = nigor_glass::luminance(g.tint) < 0.4;
     // Sem ARGB a margem à volta do vidro mostra o próprio fundo, nítido (com a sombra exterior).
     const Image raw = argb ? Image{} : behind;
     boxBlur(behind, blurRadius(p.preBlur));
-    if (!p.lens) behind = displace(behind, p);   // a lente não «derrete» o fundo: só o bisel refrata
+    if (p.spot) behind = spotRefract(behind, p.inset, p.radius, p.bezel);   // refração antes do desfoque
+    else if (!p.lens) behind = displace(behind, p);   // a lente não «derrete» o fundo: só o bisel refrata
     boxBlur(behind, blurRadius(p.blur));   // passo 4
     if (p.saturation != 1.0) saturate(behind, p.saturation);
+    if (p.spot)   // brightness(1.04)
+        for (uint32_t& v : behind.px) { const Rgb c = rgbOf(v); v = pack({c.r * 1.04, c.g * 1.04, c.b * 1.04}); }
     if (p.veil > 0)
         for (uint32_t& v : behind.px) v = pack(nigor_glass::over({1, 1, 1}, p.veil, rgbOf(v)));
     g.back = std::move(behind);
@@ -296,6 +352,15 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
     for (int y = 0; y < g.h; y += sy)
         for (int x = 0; x < g.w; x += sx) samples.push_back(rgbOf(g.back.at(x, y)));
     g.alpha = std::max(p.alphaFloor, nigor_glass::minAlpha(g.tint, {nigor_glass::rgb(t.text)}, samples));
+    if (p.spot) {   // o brilho branco do topo (12 %) vem depois: o tom tem de chegar para ele também
+        const Rgb ink = nigor_glass::rgb(t.text);
+        auto worst = [&](double a) {
+            double w = 99;
+            for (const Rgb& bg : samples) w = std::min(w, nigor_glass::contrast(ink, nigor_glass::over({1, 1, 1}, 0.12, nigor_glass::over(g.tint, a, bg))));
+            return w;
+        };
+        while (g.alpha < 1.0 && worst(g.alpha) < 4.5) g.alpha = std::min(1.0, g.alpha + 0.01);
+    }
     g.dim = nigor_glass::legibleDim(t, g.alpha, samples);
     g.out.assign((size_t)g.w * g.h, 0);
     g.rim.clear();
@@ -310,6 +375,11 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
                 double ox, oy;
                 const double below = sdf(x + 0.5 - p.inset, y + 0.5 - p.inset - 2, iw, ih, p.radius, ox, oy);
                 double sh = std::min(1.0, 0.15 * (1 - smooth(0, 12, d)) + 0.08 * (1 - smooth(0, 6, std::max(0.0, below))));
+                if (p.spot) {   // 0 0 0 1px rgb(0 0 0/.1) e 0 18px 32px -18px rgb(0 0 0/.6)
+                    double ox, oy;
+                    const double low = sdf(x + 0.5 - p.inset, y + 0.5 - p.inset - 18, iw - 36, std::max(1.0, ih - 36), std::max(1.0, p.radius - 18), ox, oy);
+                    sh = std::min(1.0, 0.10 * std::clamp(1.5 - d, 0.0, 1.0) + 0.6 * (1 - smooth(-4, 16, low)));
+                }
                 if (p.dock) {   // 0 6px 6px rgba(0,0,0,.2) e 0 0 20px rgba(0,0,0,.1)
                     double ox6, oy6;
                     const double low = sdf(x + 0.5 - p.inset, y + 0.5 - p.inset - 6, iw, ih, p.radius, ox6, oy6);
@@ -332,7 +402,14 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
                 }
                 g.rim.push_back(r);
             }
-            else g.out[(size_t)y * g.w + x] = finish(g, nigor_glass::over(g.tint, g.alpha, rgbOf(g.back.at(x, y))), cover);
+            else {
+                Rgb c = nigor_glass::over(g.tint, g.alpha, rgbOf(g.back.at(x, y)));
+                if (p.spot) {   // linear-gradient(rgb(255 255 255 / .12), transparent 55%)
+                    const double fy = (y + 0.5 - p.inset) / std::max(1.0, ih * 0.55);
+                    c = nigor_glass::over({1, 1, 1}, 0.12 * std::clamp(1 - fy, 0.0, 1.0), c);
+                }
+                g.out[(size_t)y * g.w + x] = finish(g, c, cover);
+            }
         }
     g.base = g.out;
 }
@@ -359,6 +436,19 @@ inline double rimLight(double t, double gx, double gy, bool dark, bool dock = fa
 // Pinta o rebordo: as sombras interiores (força `strength`, 1 = normal; a animação de
 // abrir usa-a) e um brilho suave que segue o ponteiro em (px, py).
 inline void light(Glass& g, double strength = 1.0, double px = -1e9, double py = -1e9) {
+    if (g.p.spot) {   // Spotlight: o mesmo vidro do interior mais o brilho do topo e os contornos
+        const double ih = g.h - 2 * g.p.inset;
+        for (const Glass::Rim& r : g.rim) {
+            Rgb c = nigor_glass::over(g.tint, g.alpha, rgbOf(g.back.at(r.x, r.y)));
+            const double fromTop = r.y + 0.5 - g.p.inset;
+            c = nigor_glass::over({1, 1, 1}, 0.12 * std::clamp(1 - fromTop / std::max(1.0, ih * 0.55), 0.0, 1.0), c);
+            const double a = spotRim(r.t, r.gx, r.gy, fromTop) * std::clamp(strength, 0.0, 1.0);
+            c = {c.r + (1 - c.r) * a, c.g + (1 - c.g) * a, c.b + (1 - c.b) * a};
+            g.out[(size_t)r.y * g.w + r.x] = finish(g, c, r.cover);
+        }
+        (void)px; (void)py;
+        return;
+    }
     if (g.p.lens) {   // lente: refração no bisel com dispersão, luz especular, Fresnel e brilho do ponteiro
         const double lx = std::cos(g.p.lightDeg * M_PI / 180), ly = std::sin(g.p.lightDeg * M_PI / 180);
         for (const Glass::Rim& r : g.rim) {

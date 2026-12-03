@@ -1317,8 +1317,8 @@ void drawBar() {
         gLiquidStale = false;
         // A mesma refração do menu Iniciar (material Regular), mas sem tom mínimo: o escuro só
         // entra se o texto precisar (a barra tem pouco texto; o menu guarda 0,55 por ter muito).
-        nigor_liquid::Params lp = nigor_liquid::preset(nigor_liquid::Material::Regular);
-        lp.alphaFloor = 0;
+        // A superfície do componente Spotlight (refração no rebordo, desfoque 6, camada a 66 %).
+        nigor_liquid::Params lp = nigor_liquid::preset(nigor_liquid::Material::Spotlight);
         lp.inset = liquidInset();
         lp.radius = (barH - 2 * lp.inset) / 2.0;
         lp.bezel = std::min(lp.bezel, lp.radius);
@@ -2424,7 +2424,7 @@ int runSelfTest() {
                   L::preset(M::Regular).alphaFloor < L::preset(M::Thick).alphaFloor,
               "materiais: Clear mais fino que Regular, Regular mais fino que Thick");
         bool legivel = true;
-        for (M m : {M::Clear, M::Regular, M::Thick, M::Control, M::Notification, M::Dock}) {
+        for (M m : {M::Clear, M::Regular, M::Thick, M::Control, M::Notification, M::Dock, M::Spotlight}) {
             L::Glass mg;
             L::build(mg, half, L::preset(m), tk, false);
             for (int y = 24; y < mg.h - 24; y += 4)
@@ -2501,6 +2501,20 @@ int runSelfTest() {
             const uint32_t pa = lg.pixel(115, 40), pb = lg.pixel(105, 40);   // uma risca vermelha e uma azul
             check(((pa >> 16) & 255) > ((pb >> 16) & 255) + 40 && (pb & 255) > (pa & 255) + 40 && lg.alpha < 0.45,
                   "lente: no centro as cores de trás veem-se nítidas (vidro limpo, tom baixo)");
+        }
+        {   // Superfície Spotlight: o mapa de refração medido (40, 77, 104, 121, 128) e os contornos
+            const int band = 10;
+            const int m0 = (int)std::lround(128 - L::spotOffset(0, band) * 255), m5 = (int)std::lround(128 - L::spotOffset(5, band) * 255);
+            check(m0 == 40 && m5 == 106 && L::spotOffset(10, band) == 0 && L::spotOffset(20, band) == 0,
+                  "spotlight: mapa 128-88·(1-d/10)² (40 na aresta, neutro a partir de 10 px)");
+            check(L::spotRim(0.2, 0, -1, 0) > L::spotRim(0.2, 0, 1, 30) && L::spotRim(0.2, -1, 0, 20) > L::spotRim(0.2, 1, 0, 20) &&
+                      L::spotRim(5, 0, 1, 30) == 0,
+                  "spotlight: contorno de cima/esquerda (.7) mais forte que baixo/direita (.36); nada no interior");
+            L::Image col{120, 52, std::vector<uint32_t>(6240, 0x3366CCu)};
+            for (int y = 0; y < 52; ++y) col.px[(size_t)y * 120] = 0xFF0000u;   // uma coluna vermelha na aresta
+            const L::Image rf = L::spotRefract(col, 0, 26, band);
+            check(rf.px[(size_t)26 * 120 + 60] == 0x3366CCu && rf.px[(size_t)26 * 120 + 2] == 0xFF0000u && col.px[(size_t)26 * 120 + 2] == 0x3366CCu,
+                  "spotlight: o centro não distorce; o rebordo lê para fora (com franja de cor)");
         }
         {   // Janelas de aplicação: o vidro só se refaz 150 ms depois de a janela parar
             L::WindowGlass wg;
