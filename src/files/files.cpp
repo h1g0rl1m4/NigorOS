@@ -267,6 +267,42 @@ long long treeSize(const std::string& path) {
     return g_treeBytes;
 }
 
+// Nome para uma cópia quando o original já existe no destino (como no Windows):
+// «foto.jpg» -> «foto - Cópia.jpg» -> «foto - Cópia (2).jpg»; pastas sem extensão.
+std::string copyName(const std::string& name, bool dir, const std::vector<std::string>& taken) {
+    auto used = [&](const std::string& n) { return std::find(taken.begin(), taken.end(), n) != taken.end(); };
+    if (!used(name)) return name;
+    const size_t dot = name.find_last_of('.');
+    const bool ext = !dir && dot != std::string::npos && dot > 0;
+    const std::string stem = ext ? name.substr(0, dot) : name, tail = ext ? name.substr(dot) : "";
+    std::string n = stem + " - Cópia" + tail;
+    for (int i = 2; used(n); ++i) n = stem + " - Cópia (" + std::to_string(i) + ")" + tail;
+    return n;
+}
+// file:// com os caracteres reservados codificados (para arrastar para outras aplicações).
+std::string fileUri(const std::string& path) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out = "file://";
+    for (unsigned char c : path) {
+        if (std::isalnum(c) || std::strchr("/-_.~", c)) out += (char)c;
+        else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+    }
+    return out;
+}
+// Linha Path= de um .trashinfo (codificada em %XX) -> caminho original.
+std::string trashInfoPath(const std::string& text) {
+    const size_t at = text.find("\nPath=");
+    if (at == std::string::npos) return "";
+    std::string v = text.substr(at + 6, text.find('\n', at + 6) - at - 6), out;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i] == '%' && i + 2 < v.size() && std::isxdigit((unsigned char)v[i + 1]) && std::isxdigit((unsigned char)v[i + 2])) {
+            out += (char)std::stoi(v.substr(i + 1, 2), nullptr, 16);
+            i += 2;
+        } else out += v[i];
+    }
+    return out;
+}
+
 // Seleção com Shift: do âncora ao índice clicado, inclusive.
 std::vector<int> rangeOf(int anchor, int to) {
     std::vector<int> v;
@@ -445,6 +481,13 @@ int selftest() {
                   !parseApp("[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=true\n", "x.desktop", ap),
               "abrir com: nome em português e aplicações escondidas fora");
     }
+    check(copyName("foto.jpg", false, {"foto.jpg"}) == "foto - Cópia.jpg" &&
+              copyName("foto.jpg", false, {"foto.jpg", "foto - Cópia.jpg"}) == "foto - Cópia (2).jpg" &&
+              copyName("Pasta.v2", true, {"Pasta.v2"}) == "Pasta.v2 - Cópia" && copyName("novo", false, {"x"}) == "novo",
+          "colar com o mesmo nome: «- Cópia», como no Windows (nunca substitui)");
+    check(fileUri("/home/u/a b%ç.txt") == "file:///home/u/a%20b%25%C3%A7.txt", "arrastar: caminho em file:// codificado");
+    check(trashInfoPath("[Trash Info]\nPath=/home/u/a%20b.txt\nDeletionDate=2026-12-03T10:00:00\n") == "/home/u/a b.txt",
+          "desfazer: caminho original lido do .trashinfo");
     check(progressOf(50, 200) == 0.25 && progressOf(9, 0) == -1 && progressOf(300, 200) == 1, "progresso: fração limitada; sem total, indeterminado");
     check(stemEnd("foto.final.jpg", false) == 10 && stemEnd("Pasta.v2", true) == 8 && stemEnd(".bashrc", false) == 7,
           "F2: escolhe o nome sem a extensão (pastas e ocultos: tudo)");
@@ -513,7 +556,7 @@ std::string xdgDir(const std::string& home, const char* key, const char* fallbac
 // Ações do menu do clique direito (e dos atalhos equivalentes).
 enum Act {
     A_Open, A_OpenTab, A_Cut, A_Copy, A_Paste, A_Rename, A_Trash, A_ExtractHere, A_ExtractTo, A_Zip,
-    A_CopyPath, A_Terminal, A_Props, A_NewFolder, A_NewText, A_Refresh, A_Hidden, A_SelectAll, A_OpenWith
+    A_CopyPath, A_Terminal, A_Props, A_NewFolder, A_NewText, A_Refresh, A_Hidden, A_SelectAll, A_OpenWith, A_Undo
 };
 struct MenuItem { std::string label, keys; Act act; bool enabled = true, sepBefore = false; };
 
@@ -589,6 +632,43 @@ int run(const std::string& start) {
     // «Copiar caminho»: o explorador fica dono da área de transferência e serve o texto.
     const Atom aClipboard = XInternAtom(d, "CLIPBOARD", False), aTargets = XInternAtom(d, "TARGETS", False);
     std::string clipboardText;
+    // Arrastar para outras aplicações (protocolo XDND, versão 5; entregamos text/uri-list).
+    auto atom = [&](const char* n) { return XInternAtom(d, n, False); };
+    const Atom aAware = atom("XdndAware"), aEnter = atom("XdndEnter"), aPosition = atom("XdndPosition"),
+               aStatus = atom("XdndStatus"), aLeave = atom("XdndLeave"), aDrop = atom("XdndDrop"),
+               aFinished = atom("XdndFinished"), aXdndSel = atom("XdndSelection"), aCopy = atom("XdndActionCopy"),
+               aUriList = atom("text/uri-list");
+    struct Xdnd { Window target = None; int version = 0; bool accepted = false, dropped = false; std::string uris; } xd;
+    // A janela mais funda com XdndAware no ponto (rx, ry) da raiz, que não seja a nossa.
+    auto xdndTarget = [&](int rx, int ry, int& version) -> Window {
+        const Window root = DefaultRootWindow(d);
+        Window w = root, found = None;
+        for (int depth = 0; depth < 8; ++depth) {
+            int x = 0, y = 0;
+            Window child = None;
+            if (!XTranslateCoordinates(d, root, w, rx, ry, &x, &y, &child) || child == None) break;
+            w = child;
+            if (w == win) return None;
+            Atom type = None; int fmt = 0; unsigned long n = 0, after = 0; unsigned char* data = nullptr;
+            if (XGetWindowProperty(d, w, aAware, 0, 1, False, XA_ATOM, &type, &fmt, &n, &after, &data) == Success && data) {
+                if (n == 1) { version = (int)*reinterpret_cast<Atom*>(data); found = w; }
+                XFree(data);
+                if (found) break;
+            }
+        }
+        return found;
+    };
+    auto xdndSend = [&](Window to, Atom type, long l1, long l2, long l3, long l4) {
+        XEvent e{};
+        e.xclient.type = ClientMessage;
+        e.xclient.window = to;
+        e.xclient.message_type = type;
+        e.xclient.format = 32;
+        e.xclient.data.l[0] = (long)win;
+        e.xclient.data.l[1] = l1; e.xclient.data.l[2] = l2; e.xclient.data.l[3] = l3; e.xclient.data.l[4] = l4;
+        XSendEvent(d, to, False, NoEventMask, &e);
+        XFlush(d);
+    };
 
     const int rowH = body.height() + 2 * s2, tabH = small.height() + 2 * s2, toolH = body.height() + 2 * s2 + 2 * s2;
     const int sideW = std::max(180, nigor_text::width(d, body, "Ambiente de trabalho") + 16 + s1 + s2 + 2 * s3);
@@ -617,7 +697,7 @@ int run(const std::string& start) {
     // Arrastar e largar: armado ao carregar numa linha; ativo depois de 6 px; alvo = pasta por baixo.
     struct Drag { bool armed = false, active = false, copy = false; int x0 = 0, y0 = 0, x = 0, y = 0; std::string target, targetLabel, deferPick; } drag;
     // Operação em segundo plano: total em bytes (-1: sem percentagem), destinos a medir, progresso.
-    struct Job { long long total = -1, done = 0; std::vector<std::string> dests; std::chrono::steady_clock::time_point started, measured; } job;
+    struct Job { bool cancelled = false; long long total = -1, done = 0; std::vector<std::string> dests; std::chrono::steady_clock::time_point started, measured; } job;
 
     auto isPicked = [&](const Tab& tb, int i) {
         return tb.picked.empty() ? i == tb.sel : tb.picked.count(tb.shown[(size_t)i].name) > 0;
@@ -986,21 +1066,33 @@ int run(const std::string& start) {
     };
     // Operações longas (copiar, mover, extrair, comprimir) em segundo plano, uma de cada vez;
     // a lista recarrega quando acabam.
-    auto startJob = [&](const std::vector<std::string>& args, const std::string& doing, const std::string& done,
-                        long long total = -1, const std::vector<std::string>& dests = {}) {
+    // Uma operação pode ter vários comandos (um por item): correm por ordem num processo filho;
+    // o primeiro que falhar pára o resto. Cancelar mata o grupo inteiro.
+    auto startJobs = [&](const std::vector<std::vector<std::string>>& cmds, const std::string& doing, const std::string& done,
+                         long long total = -1, const std::vector<std::string>& dests = {}) {
         if (busy) { status = "espere: ainda está a decorrer outra operação"; return false; }
         signal(SIGCHLD, SIG_DFL);
         busy = fork();
         if (busy == 0) {
+            setpgid(0, 0);
             const int null = open("/dev/null", O_RDWR);
             if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); }
-            std::vector<char*> av;
-            for (const auto& s : args) av.push_back(const_cast<char*>(s.c_str()));
-            av.push_back(nullptr);
-            execvp(av[0], av.data());
-            _exit(127);
+            for (const auto& args : cmds) {
+                const pid_t c = fork();
+                if (c == 0) {
+                    std::vector<char*> av;
+                    for (const auto& a : args) av.push_back(const_cast<char*>(a.c_str()));
+                    av.push_back(nullptr);
+                    execvp(av[0], av.data());
+                    _exit(127);
+                }
+                int st = 0;
+                if (c < 0 || waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0) _exit(1);
+            }
+            _exit(0);
         }
         if (busy < 0) { busy = 0; signal(SIGCHLD, SIG_IGN); status = "não foi possível iniciar"; return false; }
+        setpgid(busy, busy);
         status = doing;
         busyDone = done;
         job = {};
@@ -1009,23 +1101,47 @@ int run(const std::string& start) {
         job.started = job.measured = std::chrono::steady_clock::now();
         return true;
     };
+    auto startJob = [&](const std::vector<std::string>& args, const std::string& doing, const std::string& done,
+                        long long total = -1, const std::vector<std::string>& dests = {}) {
+        return startJobs({args}, doing, done, total, dests);
+    };
+    // Desfazer (Ctrl+Z): a última operação, guardada como pares (de, para) a repor ao contrário.
+    struct Undo { enum Kind { Nothing, Rename, Move, Created, Trashed } kind = Nothing; std::vector<std::pair<std::string, std::string>> pairs; } undo;
     // Mover ou copiar caminhos para uma pasta (colar e largar), com progresso nas cópias.
     auto transfer = [&](const std::vector<std::string>& from, const std::string& to, bool move) {
         for (const auto& p : from)
             if (to == p || to.compare(0, p.size() + 1, p + "/") == 0) { status = "não se pode pôr uma pasta dentro dela própria"; return false; }
-        std::vector<std::string> args{move ? "mv" : "cp", "-n"};
-        if (!move) args.push_back("-r");
-        args.push_back("--");
-        long long total = 0;
+        // O que já existe no destino nunca é substituído: o novo leva «- Cópia» (como no Windows).
+        bool ok = false;
+        std::vector<std::string> taken;
+        for (const auto& e : listDir(to, true, ok)) taken.push_back(e.name);
+        std::vector<std::vector<std::string>> cmds;
         std::vector<std::string> dests;
+        std::vector<std::pair<std::string, std::string>> pairs;
+        long long total = 0;
+        int renamed = 0;
         for (const auto& p : from) {
-            args.push_back(p);
-            dests.push_back(join(to, p.substr(p.find_last_of('/') + 1)));
+            const std::string base = p.substr(p.find_last_of('/') + 1);
+            if (move && parentOf(p) == to) continue;   // mover para a mesma pasta: nada a fazer
+            struct stat st{};
+            const bool isDir = lstat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+            const std::string nm = copyName(base, isDir, taken);
+            renamed += nm != base;
+            taken.push_back(nm);
+            const std::string dst = join(to, nm);
+            cmds.push_back(move ? std::vector<std::string>{"mv", "-n", "-T", "--", p, dst}
+                                : std::vector<std::string>{"cp", "-r", "-n", "-T", "--", p, dst});
+            dests.push_back(dst);
+            pairs.push_back({p, dst});
             if (!move) total += treeSize(p);
         }
-        args.push_back(to);
+        if (cmds.empty()) { status = "já está nesta pasta"; return false; }
+        const std::string note = renamed ? " (" + std::to_string(renamed) + (renamed == 1 ? " com nome «- Cópia»)" : " com nomes «- Cópia»)") : "";
         // Mover dentro do mesmo disco é instantâneo: sem percentagem.
-        return startJob(args, move ? "a mover..." : "a copiar...", move ? "movido" : "copiado", move ? -1 : total, move ? std::vector<std::string>{} : dests);
+        if (!startJobs(cmds, move ? "a mover..." : "a copiar...", (move ? "movido" : "copiado") + note, move ? -1 : total,
+                       move ? std::vector<std::string>{} : dests)) return false;
+        undo = {move ? Undo::Move : Undo::Created, pairs};
+        return true;
     };
     auto paste = [&](Tab& tb) {
         if (clip.empty()) return;
@@ -1056,6 +1172,7 @@ int run(const std::string& start) {
             return;
         }
         status = "«" + ren.from + "» passou a «" + ren.text + "»";
+        undo = {Undo::Rename, {{join(tb.path, ren.from), join(tb.path, ren.text)}}};
         const std::string nm = ren.text;
         reload(tb);
         selectName(tb, nm);
@@ -1071,6 +1188,7 @@ int run(const std::string& start) {
         signal(SIGCHLD, SIG_IGN);
         status = code == 0 ? (ps.size() == 1 ? "enviado para o Lixo" : std::to_string(ps.size()) + " itens enviados para o Lixo")
                            : "não foi possível enviar para o Lixo";
+        if (code == 0) { undo = {Undo::Trashed, {}}; for (const auto& p : ps) undo.pairs.push_back({p, ""}); }
         tb.picked.clear();
         reload(tb);
     };
@@ -1081,6 +1199,7 @@ int run(const std::string& start) {
         if (folder) ok = mkdir(p.c_str(), 0755) == 0;
         else { const int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644); ok = fd >= 0; if (fd >= 0) close(fd); }
         if (!ok) { status = std::string("não foi possível criar: ") + std::strerror(errno); return; }
+        undo = {Undo::Created, {{"", p}}};
         tb.filter.clear();
         reload(tb);
         selectName(tb, nm);
@@ -1165,10 +1284,59 @@ int run(const std::string& start) {
         }
         spawn({"xterm"}, dir);
     };
+    // Desfazer: renomear e mover voltam atrás; o que foi criado ou copiado vai para o Lixo
+    // (recuperável); o que foi para o Lixo volta ao sítio (lido do .trashinfo mais recente).
+    auto doUndo = [&](Tab& tb) {
+        if (busy) { status = "espere que a operação acabe"; return; }
+        if (undo.kind == Undo::Nothing) { status = "nada para desfazer"; return; }
+        int done = 0;
+        if (undo.kind == Undo::Rename || undo.kind == Undo::Move) {
+            for (const auto& [from, to] : undo.pairs) {
+                struct stat st{};
+                if (stat(from.c_str(), &st) == 0) continue;   // o sítio antigo foi ocupado entretanto: não toca
+                done += std::rename(to.c_str(), from.c_str()) == 0;
+            }
+        } else if (undo.kind == Undo::Created) {
+            std::vector<std::string> args{"gio", "trash", "--"};
+            for (const auto& pr : undo.pairs) args.push_back(pr.second);
+            signal(SIGCHLD, SIG_DFL);
+            done = runWait(args) == 0 ? (int)undo.pairs.size() : 0;
+            signal(SIGCHLD, SIG_IGN);
+        } else if (undo.kind == Undo::Trashed) {
+            const std::string bin = home + "/.local/share/Trash";
+            for (const auto& pr : undo.pairs) {
+                std::string best;
+                time_t bestT = 0;
+                if (DIR* dd = opendir((bin + "/info").c_str())) {
+                    while (dirent* e = readdir(dd)) {
+                        const std::string nm = e->d_name;
+                        if (nm.size() < 11 || nm.compare(nm.size() - 10, 10, ".trashinfo") != 0) continue;
+                        std::ifstream in(bin + "/info/" + nm);
+                        const std::string text((std::istreambuf_iterator<char>(in)), {});
+                        struct stat st{};
+                        if (trashInfoPath("\n" + text) == pr.first && stat((bin + "/info/" + nm).c_str(), &st) == 0 && st.st_mtime >= bestT) {
+                            bestT = st.st_mtime;
+                            best = nm.substr(0, nm.size() - 10);
+                        }
+                    }
+                    closedir(dd);
+                }
+                struct stat st{};
+                if (best.empty() || stat(pr.first.c_str(), &st) == 0) continue;
+                if (std::rename((bin + "/files/" + best).c_str(), pr.first.c_str()) == 0) {
+                    unlink((bin + "/info/" + best + ".trashinfo").c_str());
+                    ++done;
+                }
+            }
+        }
+        status = done ? "desfeito" : "não foi possível desfazer (o ficheiro mudou entretanto)";
+        undo = {};
+        for (auto& x : tabs) reload(x);
+        (void)tb;
+    };
     auto openWith = [&](Tab& tb) {
         const auto v = pickedNames(tb);
         if (v.size() != 1) return;
-        for (const auto& e : tb.all) if (e.name == v[0] && e.dir) return;
         ow = {};
         ow.file = join(tb.path, v[0]);
         ow.mime = firstLine({"file", "-b", "--mime-type", "--", ow.file});
@@ -1213,6 +1381,7 @@ int run(const std::string& start) {
             case A_Hidden: hidden = !hidden; for (auto& x : tabs) reload(x); break;
             case A_SelectAll: for (const auto& e : tb.shown) tb.picked.insert(e.name); break;
             case A_OpenWith: openWith(tb); break;
+            case A_Undo: doUndo(tb); break;
         }
     };
     // O menu certo para o sítio do clique: sobre itens ou sobre o vazio da pasta.
@@ -1228,7 +1397,7 @@ int run(const std::string& start) {
                 for (const auto& e : tb.all) if (e.name == v[0]) { oneDir = e.dir; oneArchive = !e.dir && isArchive(e.name); }
             m.push_back({"Abrir", "Enter", A_Open, v.size() == 1});
             if (oneDir) m.push_back({"Abrir num novo separador", "", A_OpenTab});
-            if (v.size() == 1 && !oneDir) m.push_back({"Abrir com…", "", A_OpenWith});
+            if (v.size() == 1) m.push_back({"Abrir com…", "", A_OpenWith});
             if (oneArchive) {
                 m.push_back({"Extrair aqui", "", A_ExtractHere, true, true});
                 m.push_back({"Extrair para «" + archiveStem(v[0]) + "/»", "", A_ExtractTo});
@@ -1246,6 +1415,7 @@ int run(const std::string& start) {
             m.push_back({"Nova pasta", "Ctrl+Shift+N", A_NewFolder});
             m.push_back({"Novo documento de texto", "", A_NewText});
             m.push_back({"Colar", "Ctrl+V", A_Paste, !clip.empty(), true});
+            m.push_back({"Desfazer", "Ctrl+Z", A_Undo, undo.kind != Undo::Nothing});
             m.push_back({"Selecionar tudo", "Ctrl+A", A_SelectAll, !tb.shown.empty()});
             m.push_back({"Abrir no terminal", "", A_Terminal, true, true});
             m.push_back({hidden ? "Esconder ficheiros ocultos" : "Mostrar ficheiros ocultos", "Ctrl+H", A_Hidden});
@@ -1275,8 +1445,16 @@ int run(const std::string& start) {
             }
             int st = 0;
             if (waitpid(busy, &st, WNOHANG) == busy) {
-                status = WIFSIGNALED(st) ? "cancelado (o que já foi feito fica)"
+                const bool cancelled = job.cancelled;   // o grupo todo recebeu SIGTERM
+                status = cancelled ? "cancelado"
                        : WIFEXITED(st) && WEXITSTATUS(st) == 0 ? busyDone : "falhou (veja permissões, espaço livre ou se o arquivo está bom)";
+                // Cópia cancelada: as cópias (sempre em nomes novos) ficariam a meio; vão para o Lixo.
+                if (cancelled && !job.dests.empty()) {
+                    std::vector<std::string> args{"gio", "trash", "--"};
+                    for (const auto& p : job.dests) { struct stat sx{}; if (lstat(p.c_str(), &sx) == 0) args.push_back(p); }
+                    if (args.size() > 3 && runWait(args) == 0) status = "cancelado; as cópias incompletas foram para o Lixo";
+                    undo = {};
+                }
                 busy = 0;
                 signal(SIGCHLD, SIG_IGN);
                 for (auto& tb : tabs) reload(tb);
@@ -1294,6 +1472,11 @@ int run(const std::string& start) {
         XNextEvent(d, &ev);
         Tab& tb = tabs[(size_t)cur];
         if (nigor_appearance::changed(d, ev)) { paint(); continue; }
+        if (ev.type == ClientMessage && ev.xclient.message_type == aStatus) {
+            xd.accepted = ev.xclient.data.l[1] & 1;
+            continue;
+        }
+        if (ev.type == ClientMessage && ev.xclient.message_type == aFinished) { xd = {}; continue; }
         if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == del) break;
         if (ev.type == SelectionRequest) {   // alguém cola o caminho copiado
             XSelectionRequestEvent& rq = ev.xselectionrequest;
@@ -1302,8 +1485,13 @@ int run(const std::string& start) {
             ans.target = rq.target; ans.time = rq.time; ans.property = None;
             const Atom prop = rq.property == None ? rq.target : rq.property;
             if (rq.target == aTargets) {
-                const Atom offer[] = {aTargets, utf8, XA_STRING};
-                XChangeProperty(d, rq.requestor, prop, XA_ATOM, 32, PropModeReplace, (const unsigned char*)offer, 3);
+                const Atom offer[] = {aTargets, utf8, XA_STRING, aUriList};
+                XChangeProperty(d, rq.requestor, prop, XA_ATOM, 32, PropModeReplace, (const unsigned char*)offer,
+                                rq.selection == aXdndSel ? 4 : 3);
+                ans.property = prop;
+            } else if (rq.selection == aXdndSel && (rq.target == aUriList || rq.target == utf8 || rq.target == XA_STRING)) {
+                XChangeProperty(d, rq.requestor, prop, rq.target, 8, PropModeReplace,
+                                (const unsigned char*)xd.uris.data(), (int)xd.uris.size());
                 ans.property = prop;
             } else if (rq.target == utf8 || rq.target == XA_STRING) {
                 XChangeProperty(d, rq.requestor, prop, rq.target, 8, PropModeReplace,
@@ -1323,6 +1511,22 @@ int run(const std::string& start) {
             drag.x = ev.xmotion.x; drag.y = ev.xmotion.y;
             if (!drag.active && std::abs(drag.x - drag.x0) + std::abs(drag.y - drag.y0) > 6) drag.active = true;
             if (!drag.active) continue;
+            const bool outside = drag.x < 0 || drag.y < 0 || drag.x >= W || drag.y >= H;
+            if (outside) {   // fora da janela: outra aplicação que aceite ficheiros (XDND)
+                int version = 0;
+                const Window target = xdndTarget(ev.xmotion.x_root, ev.xmotion.y_root, version);
+                if (target != xd.target) {
+                    if (xd.target) xdndSend(xd.target, aLeave, 0, 0, 0, 0);
+                    xd.target = target; xd.version = std::min(version, 5); xd.accepted = false;
+                    if (target) xdndSend(target, aEnter, (long)xd.version << 24, (long)aUriList, (long)utf8, None);
+                }
+                if (xd.target)
+                    xdndSend(xd.target, aPosition, 0, ((long)ev.xmotion.x_root << 16) | (ev.xmotion.y_root & 0xffff),
+                             (long)ev.xmotion.time, (long)aCopy);
+                if (!drag.target.empty()) { drag.target.clear(); paint(); }
+                continue;
+            }
+            if (xd.target) { xdndSend(xd.target, aLeave, 0, 0, 0, 0); xd = {}; }
             drag.copy = ev.xmotion.state & ControlMask;
             std::string target, label;
             for (const Hit& ht : hits) {
@@ -1340,7 +1544,20 @@ int run(const std::string& start) {
             continue;
         }
         if (ev.type == ButtonRelease && ev.xbutton.button == 1 && drag.armed) {
-            if (drag.active && !drag.target.empty()) {
+            if (drag.active && xd.target) {   // largar noutra aplicação: ela pede a lista pela seleção XdndSelection
+                if (xd.accepted) {
+                    xd.uris.clear();
+                    for (const auto& p : pickedPaths(tb)) xd.uris += fileUri(p) + "\r\n";
+                    XSetSelectionOwner(d, aXdndSel, win, ev.xbutton.time);
+                    xdndSend(xd.target, aDrop, 0, (long)ev.xbutton.time, 0, 0);
+                    xd.dropped = true;
+                    status = "entregue a outra aplicação";
+                } else {
+                    xdndSend(xd.target, aLeave, 0, 0, 0, 0);
+                    status = "essa aplicação não aceita ficheiros";
+                    xd = {};
+                }
+            } else if (drag.active && !drag.target.empty()) {
                 if (drag.target == places[7].path) trash(tb);   // largar no Lixo = eliminar (recuperável)
                 else transfer(pickedPaths(tb), drag.target, !drag.copy);
             } else if (!drag.active && !drag.deferPick.empty()) {   // clique simples num item já escolhido
@@ -1384,7 +1601,8 @@ int run(const std::string& start) {
                 bool cancelled = false;
                 for (const Hit& ht : hits)
                     if (ht.kind == 15 && bx >= ht.x && bx < ht.x + ht.w && by >= ht.y && by < ht.y + ht.h && busy > 0) {
-                        kill(busy, SIGTERM);
+                        kill(-busy, SIGTERM);
+                        job.cancelled = true;
                         cancelled = true;
                     }
                 if (cancelled) { paint(); continue; }
@@ -1524,6 +1742,7 @@ int run(const std::string& start) {
         else if (ctrl && (ks == XK_c || ks == XK_C)) runAct(tb, A_Copy);
         else if (ctrl && (ks == XK_x || ks == XK_X)) runAct(tb, A_Cut);
         else if (ctrl && (ks == XK_v || ks == XK_V)) paste(tb);
+        else if (ctrl && (ks == XK_z || ks == XK_Z)) doUndo(tb);
         else if (ctrl && (ks == XK_q || ks == XK_Q)) break;
         else if (ks == XK_F2) startRename(tb);
         else if (ks == XK_F5) runAct(tb, A_Refresh);
