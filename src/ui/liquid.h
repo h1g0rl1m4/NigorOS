@@ -55,6 +55,9 @@ struct Params {
     double veil = 0;         // véu branco por cima do fundo (rgba(255,255,255,veil))
     bool dock = false;       // rebordo e sombra da receita «dock» (ver rimLight)
     double inset = 0;        // margem à volta do vidro (a barra flutuante)
+    double surfaceAlpha = 1.0; // opacidade da camada composta, para além do tom em si
+    double shadowStrength = 1.0;
+    std::string tintOverride;
     double alphaFloor = 0.25;   // opacidade mínima do tom (o material nunca fica mais fino)
     // Lente à Apple (por omissão em todos os materiais): vidro limpo, refração só no bisel
     // (perfil squircle, lei de Snell), dispersão de cor no bisel, brilho especular e Fresnel.
@@ -292,7 +295,7 @@ struct Glass {
 
 inline uint32_t finish(const Glass& g, Rgb c, double cover) {
     if (!g.argb) return pack(c);
-    auto q = [&](double v) { return (uint32_t)std::lround(std::clamp(v, 0.0, 1.0) * cover * 255.0); };
+    auto q = [&](double v) { return (uint32_t)std::lround(std::clamp(v, 0.0, 1.0) * cover * g.p.surfaceAlpha * 255.0); };
     return q(1.0) << 24 | q(c.r) << 16 | q(c.g) << 8 | q(c.b);
 }
 
@@ -332,7 +335,8 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
         const double shortSide = std::max(1.0, std::min(g.w - 2 * p.inset, g.h - 2 * p.inset));
         g.p.bezel = std::min(shortSide / 2, std::clamp(p.bevelFrac * shortSide, p.bevelMin, p.bevelMax));
     }
-    g.tint = p.spot ? Rgb{31 / 255.0, 31 / 255.0, 31 / 255.0} : nigor_glass::rgb(t.bg);   // Spotlight: rgb(31 31 31)
+    g.tint = !p.tintOverride.empty() ? nigor_glass::rgb(p.tintOverride.c_str()) :
+             p.spot ? Rgb{31 / 255.0, 31 / 255.0, 31 / 255.0} : nigor_glass::rgb(t.bg);   // Spotlight: rgb(31 31 31)
     g.dark = nigor_glass::luminance(g.tint) < 0.4;
     // Sem ARGB a margem à volta do vidro mostra o próprio fundo, nítido (com a sombra exterior).
     const Image raw = argb ? Image{} : behind;
@@ -361,7 +365,12 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
         };
         while (g.alpha < 1.0 && worst(g.alpha) < 4.5) g.alpha = std::min(1.0, g.alpha + 0.01);
     }
-    g.dim = nigor_glass::legibleDim(t, g.alpha, samples);
+    if (argb && p.surfaceAlpha < 1) {
+        const auto all = nigor_glass::anyBackground();
+        const auto text = nigor_glass::rgb(t.text);
+        g.p.surfaceAlpha = std::max(p.surfaceAlpha, nigor_glass::minAlpha(g.tint, {text}, all));
+        g.dim = nigor_glass::legibleDim(t, g.p.surfaceAlpha * g.alpha, all);
+    } else g.dim = nigor_glass::legibleDim(t, g.alpha, samples);
     g.out.assign((size_t)g.w * g.h, 0);
     g.rim.clear();
     const double iw = g.w - 2 * p.inset, ih = g.h - 2 * p.inset;
@@ -385,6 +394,7 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
                     const double low = sdf(x + 0.5 - p.inset, y + 0.5 - p.inset - 6, iw, ih, p.radius, ox6, oy6);
                     sh = std::min(1.0, 0.10 * (1 - smooth(0, 20, d)) + 0.20 * (1 - smooth(0, 6, std::max(0.0, low))));
                 }
+                sh *= p.shadowStrength;
                 if (argb) g.out[(size_t)y * g.w + x] = (uint32_t)std::lround(sh * 255) << 24;   // preto pré-multiplicado
                 else g.out[(size_t)y * g.w + x] = pack(nigor_glass::over({0, 0, 0}, sh, rgbOf(raw.at(x, y))));
                 continue;

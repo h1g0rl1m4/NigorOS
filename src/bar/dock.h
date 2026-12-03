@@ -73,28 +73,47 @@ inline int fitIcon(int count, int icon, int gap, int space, int& shown) {
     return size;
 }
 
+inline double smoothMotion(double t) { return t * t * (3 - 2 * t); }
+
+inline int iconGap(int icon, double scale, int spacing) {
+    return std::max(3, (int)std::lround(icon * (.15 + spacing * .055 + (scale - 1) * .22)));
+}
+
+struct Mark {
+    int along, cross, length, thickness;
+};
+
+inline Mark runningMark(int center, int cross, int size, double scale, bool active, bool edgeHigh) {
+    const int length = std::lround((active ? 14 : 4) * scale);
+    const int thickness = std::lround((active ? 3 : 4) * scale);
+    return {center - length / 2, edgeHigh ? cross + size + 2 : cross - thickness - 2, length, thickness};
+}
+
 inline std::vector<double> magnify(const std::vector<int>& centers, int icon, double pointer,
                                     double maxScale, bool neighbours, std::vector<double>& positions) {
     positions.assign(centers.begin(), centers.end());
     std::vector<double> scales(centers.size(), 1);
     if (centers.empty() || icon <= 0 || maxScale <= 1) return scales;
-    const auto near = std::min_element(centers.begin(), centers.end(), [&](int a, int b) {
-        return std::abs(a - pointer) < std::abs(b - pointer);
-    });
-    const auto anchor = size_t(near - centers.begin());
-    const double radius = icon * (neighbours ? 2.5 : 0.5);
+    const int pitch = centers.size() > 1 ? centers[1] - centers[0] : icon;
+    const double radius = pitch * (neighbours ? 1.7 : 0.5);
     for (size_t i = 0; i < centers.size(); ++i) {
         const double distance = std::abs(centers[i] - pointer);
-        if (distance >= radius || (!neighbours && i != anchor)) continue;
+        if (distance >= radius) continue;
         const double value = std::cos(std::numbers::pi * distance / (2 * radius));
         scales[i] += (maxScale - 1) * value * value;
     }
-    for (size_t i = anchor + 1; i < centers.size(); ++i)
+    for (size_t i = 1; i < centers.size(); ++i) {
+        const double gap = centers[i] - centers[i - 1] - icon;
+        // A expansão só empurra as células quando esgota a folga disponível.
         positions[i] = positions[i - 1] + centers[i] - centers[i - 1] +
-                       icon * (scales[i] + scales[i - 1] - 2) / 2;
-    for (size_t i = anchor; i > 0; --i)
-        positions[i - 1] = positions[i] + centers[i - 1] - centers[i] -
-                           icon * (scales[i - 1] + scales[i] - 2) / 2;
+                       std::max(0.0, icon * (scales[i] + scales[i - 1] - 2) / 2 - gap + 3);
+    }
+    const auto right = std::upper_bound(centers.begin(), centers.end(), pointer);
+    const size_t hi = std::min(size_t(right - centers.begin()), centers.size() - 1);
+    const size_t lo = hi ? hi - 1 : 0;
+    const double part = hi == lo ? 0 : std::clamp((pointer - centers[lo]) / (centers[hi] - centers[lo]), 0.0, 1.0);
+    const double offset = std::lerp(positions[lo] - centers[lo], positions[hi] - centers[hi], part);
+    for (auto& position : positions) position -= offset;
     return scales;
 }
 

@@ -117,9 +117,21 @@ std::string get(const std::string& sec, const std::string& key,
         if (key == "align") return "center";
         if (key == "icon_size") return "40";
         if (key == "active_click") return "minimize";
-        if (key == "magnify_scale") return "1.6";
-        if (key == "magnify_ms") return "160";
-        if (key == "magnify" || key == "magnify_neighbours" || key == "tooltip" || key == "previews")
+        if (key == "style") return "capsule";
+        if (key == "spacing") return "normal";
+        if (key == "glass_intensity") return "normal";
+        if (key == "magnify_scale") return "1.16";
+        if (key == "traditional_magnify_scale") return "1.07";
+        if (key == "magnify_ms") return "200";
+        if (key == "max_width") return "90";
+        if (key == "padding" || key == "radius") return "0";
+        if (key == "opacity") return "66";
+        if (key == "blur") return "5";
+        if (key == "traditional_opacity") return "96";
+        if (key == "traditional_blur") return "2";
+        if (key == "background") return nigor_appearance::tokens(get("appearance", "theme") == "light").bg;
+        if (key == "glass" || key == "shadow" || key == "traditional_magnify" ||
+            key == "magnify" || key == "magnify_neighbours" || key == "tooltip" || key == "previews")
             return "true";
     }
     if (sec == "appearance" && key == "motion") return "normal";
@@ -249,6 +261,8 @@ void buildPages() {
                           "", {"liquid", "frosted", "clear", "adaptive", "solid"}, 0, 0, 1, CHOICE});
         p.rows.push_back({"Perfil gráfico", "desempenho: sem vidro nem animações", "appearance", "graphics",
                           "", {"premium", "equilibrado", "desempenho"}, 0, 0, 1, CHOICE});
+        p.rows.push_back({"Barra de tarefas", "Estilo, animação e vidro", "page", "Barra de tarefas",
+                          "", {}, 0, 0, 1, ACTION});
         pages.push_back(p);
     }
     // ---- Som, Rede, Bluetooth, Contas, Aplicações, Atualizações, Abrir com ----
@@ -371,31 +385,56 @@ void buildPages() {
         pages.push_back(p);
     }
     {
-        Page p{"Dock", "Posição, aparência e interação", {}};
-        p.rows.push_back({"Posição", "Borda do ecrã", "taskbar", "position",
+        Page p{"Barra de tarefas", "As alterações aparecem imediatamente na barra", {}};
+        const bool traditional = get("dock", "style") == "traditional";
+        p.rows.push_back({"Estilo da barra de tarefas", "", "dock", "style",
+                          "", {"capsule", "traditional"}, 0, 0, 1, CHOICE});
+        p.rows.push_back({"Posição", "Borda do ecrã", "dock", "position",
                           "", {"bottom", "top", "left", "right"}, 0, 0, 1, CHOICE});
         p.rows.push_back({"Alinhamento das aplicações", "", "dock", "align",
                           "", {"center", "start", "end"}, 0, 0, 1, CHOICE});
-        p.rows.push_back({"Tamanho dos ícones", "Em píxeis", "dock", "icon_size",
+        p.rows.push_back({"Espaçamento dos ícones", "", "dock", "spacing",
+                          "", {"compact", "normal", "wide"}, 0, 0, 1, CHOICE});
+        if (traditional) {
+            p.rows.push_back({"Altura da barra", "", "taskbar", "height",
+                              "px", {}, 22, 80, 2, STEPPER});
+        } else {
+            p.rows.push_back({"Largura máxima da cápsula", "", "dock", "max_width",
+                              "%", {}, 50, 100, 5, STEPPER});
+            p.rows.push_back({"Raio da cápsula", "0 mantém o raio automático", "dock", "radius",
+                              "px", {}, 0, 48, 2, STEPPER});
+            p.rows.push_back({"Margem interna", "", "dock", "padding",
+                              "px", {}, 0, 18, 2, STEPPER});
+        }
+        p.rows.push_back({"Tamanho dos ícones", "", "dock", "icon_size",
                           "px", {}, 28, 64, 2, STEPPER});
-        p.rows.push_back({"Ampliar ícones", "A ampliação completa requer compositor", "dock", "magnify",
+        p.rows.push_back({"Ampliar ícones", "", "dock", traditional ? "traditional_magnify" : "magnify",
                           "", {}, 0, 0, 1, TOGGLE});
         p.rows.push_back({"Ampliar ícones vizinhos", "", "dock", "magnify_neighbours",
                           "", {}, 0, 0, 1, TOGGLE});
-        p.rows.push_back({"Ampliação máxima", "", "dock", "magnify_scale",
-                          "", {"1.2", "1.4", "1.6", "1.8", "2.0"}, 0, 0, 1, CHOICE});
+        p.rows.push_back({"Ampliação máxima", "", "dock", traditional ? "traditional_magnify_scale" : "magnify_scale",
+                          "", traditional ? std::vector<std::string>{"1.04", "1.07", "1.10"}
+                                          : std::vector<std::string>{"1.10", "1.16", "1.22", "1.28"}, 0, 0, 1, CHOICE});
         p.rows.push_back({"Duração da ampliação", "", "dock", "magnify_ms",
-                          "ms", {}, 60, 500, 20, STEPPER});
+                          "ms", {}, 100, 400, 20, STEPPER});
         p.rows.push_back({"Movimento do sistema", "Também se aplica ao menu e aos painéis", "appearance", "motion",
                           "", {"normal", "reduced", "off"}, 0, 0, 1, CHOICE});
+        p.rows.push_back({"Liquid Glass", "Segue a preferência global de material", "dock", "glass",
+                          "", {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Intensidade do vidro", "", "dock", "glass_intensity",
+                          "", {"subtle", "normal", "strong"}, 0, 0, 1, CHOICE});
+        p.rows.push_back({"Opacidade", "O contraste do texto pode elevar o mínimo", "dock",
+                          traditional ? "traditional_opacity" : "opacity", "%", {}, 45, 100, 2, STEPPER});
+        p.rows.push_back({"Desfoque", "", "dock", traditional ? "traditional_blur" : "blur",
+                          "px", {}, 0, 12, 1, STEPPER});
+        p.rows.push_back({"Sombra", "", "dock", "shadow", "", {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Cor de fundo", "", "dock", "background", "", {}, 0, 0, 1, COLOR});
         p.rows.push_back({"Mostrar nome da aplicação", "", "dock", "tooltip",
                           "", {}, 0, 0, 1, TOGGLE});
         p.rows.push_back({"Pré-visualizar janelas", "", "dock", "previews",
                           "", {}, 0, 0, 1, TOGGLE});
         p.rows.push_back({"Clique na aplicação ativa", "", "dock", "active_click",
                           "", {"minimize", "none", "cycle"}, 0, 0, 1, CHOICE});
-        p.rows.push_back({"Altura da barra", "em píxeis", "taskbar", "height",
-                          "", {}, 22, 56, 2, STEPPER});
         p.rows.push_back({"Mostrar relógio", "hora no canto da barra",
                           "taskbar", "show_clock", "", {}, 0, 0, 1, TOGGLE});
         p.rows.push_back({"Mostrar segundos", "", "taskbar", "show_seconds",
@@ -520,9 +559,14 @@ std::string valueLabel(const Row& r) {
             {"bottom", "Inferior"}, {"top", "Superior"}, {"left", "Esquerda"}, {"right", "Direita"},
             {"center", "Centro"}, {"start", "Início"}, {"end", "Fim"}, {"minimize", "Minimizar"},
             {"none", "Sem ação"}, {"cycle", "Alternar janelas"},
-            {"normal", "Normal"}, {"reduced", "Reduzido"}, {"off", "Desligado"}};
+            {"normal", "Normal"}, {"reduced", "Reduzido"}, {"off", "Desligado"},
+            {"capsule", "Dock em cápsula"}, {"traditional", "Barra tradicional"},
+            {"compact", "Compacto"}, {"wide", "Espaçado"}, {"subtle", "Discreta"}, {"strong", "Intensa"}};
         if (const auto it = labels.find(v); it != labels.end()) return it->second;
-        if (r.key == "magnify_scale") return v + "×";
+        if (r.key == "magnify_scale" || r.key == "traditional_magnify_scale") {
+            std::replace(v.begin(), v.end(), '.', ',');
+            return v + "×";
+        }
     }
     if (r.sec == "mime" && v.size() > 8 && v.compare(v.size() - 8, 8, ".desktop") == 0) return v.substr(0, v.size() - 8);
     return v;
@@ -620,7 +664,7 @@ void drawAll() {
             case ACTION:
                 ember::rounded(dpy,buf,gc,cx,y+6,150,28,nigor_appearance::r1,cBorder);
                 ember::rounded(dpy,buf,gc,cx+1,y+7,148,26,nigor_appearance::r1-1,cStrong);
-                drawStr(buf, cx + 12, y + 24, r.key == "center" ? "Abrir" : r.sec == "run" ? r.key : "Escolher imagem", cText);
+                drawStr(buf, cx + 12, y + 24, r.key == "center" || r.sec == "page" ? "Abrir" : r.sec == "run" ? r.key : "Escolher imagem", cText);
                 break;
             case INFO:
                 // Leituras do sistema («_info»): o valor já aparece debaixo do título.
@@ -754,7 +798,14 @@ bool notifyApplied(const std::string& sec, const std::string& key) {
             if(child>0){int status=0;while(waitpid(child,&status,0)<0 && errno==EINTR){}}
         }
     }
-    if(dpy) nigor_appearance::notify(dpy);
+    if (dpy) {
+        if (sec == "dock" || sec == "taskbar") {
+            unsigned long preview = 1;
+            XChangeProperty(dpy, RootWindow(dpy, scr), XInternAtom(dpy, "_NIGOR_BAR_PREVIEW", False),
+                            XA_CARDINAL, 32, PropModeReplace, reinterpret_cast<unsigned char*>(&preview), 1);
+        }
+        nigor_appearance::notify(dpy);
+    }
     bool ok = true;
     const char* envDisplay = getenv("DISPLAY");
     const std::string display = envDisplay ? envDisplay : "";
@@ -1028,7 +1079,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[a], "--pagina"))
             for (size_t k = 0; k < pages.size(); ++k)
                 if (!strcasecmp(pages[k].name.c_str(), argv[a + 1]) ||
-                    (pages[k].name == "Dock" && !strcasecmp("Barra de tarefas", argv[a + 1]))) curPage = (int)k;
+                    (pages[k].name == "Barra de tarefas" && !strcasecmp("Dock", argv[a + 1]))) curPage = (int)k;
     dpy = XOpenDisplay(nullptr);
     if (!dpy) { fprintf(stderr, "nigor-settings: sem display\n"); return 1; }
     scr = DefaultScreen(dpy);
@@ -1122,19 +1173,28 @@ int main(int argc, char** argv) {
                         break;
                     }
                     std::string oldValue = get(r.sec, r.key);
-                    std::string cur = ref(r.sec, r.key);
+                    const std::string& cur = oldValue;
                     size_t i = 0;
                     for (; i < r.options.size(); i++)
                         if (r.options[i] == cur) break;
-                    ref(r.sec, r.key) =
-                        r.options[(i + 1) % r.options.size()];
+                    const bool styleChanged = r.sec == "dock" && r.key == "style";
+                    ref(r.sec, r.key) = r.options[i < r.options.size() ? (i + 1) % r.options.size() : 0];
                     saveAndApply(r.sec, r.key, oldValue);
+                    if (styleChanged) {
+                        buildPages();
+                        scrollRows = 0;
+                    }
                     break;
                 }
                 case COLOR:
                     colorPopupRow = (colorPopupRow == ri) ? -1 : ri;
                     break;
                 case ACTION: {
+                    if (r.sec == "page") {
+                        for (size_t i = 0; i < pages.size(); ++i)
+                            if (pages[i].name == r.key) { curPage = (int)i; scrollRows = 0; break; }
+                        break;
+                    }
                     if (r.key == "center") { openSecurityCenter(); break; }
                     if (r.sec == "run") { runDetached(r.unit); break; }
                     std::string oldValue = get(r.sec, r.key);
