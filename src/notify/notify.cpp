@@ -179,6 +179,29 @@ void remember(std::deque<Hist>& h, Hist e) {
     h.push_front(std::move(e));
     while (h.size() > kHistMax) h.pop_back();
 }
+// ---------- leituras do sistema para o centro de controlo (puras, testadas) ----------
+int bluetoothPowered(const std::string& show) {   // saída de «bluetoothctl show»
+    if (show.find("Powered: yes") != std::string::npos) return 1;
+    if (show.find("Powered: no") != std::string::npos) return 0;
+    return -1;
+}
+bool airplaneOn(const std::string& soft) {   // «rfkill -n -o SOFT»: uma linha por rádio
+    bool any = false;
+    for (size_t at = 0; at < soft.size();) {
+        const size_t nl = soft.find('\n', at);
+        const std::string line = soft.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+        at = nl == std::string::npos ? soft.size() : nl + 1;
+        if (line.empty()) continue;
+        if (line != "blocked") return false;
+        any = true;
+    }
+    return any;
+}
+int batteryHealth(long long full, long long design) {
+    if (full <= 0 || design <= 0) return -1;
+    return (int)std::min<long long>(100, full * 100 / design);
+}
+
 // «Não incomodar»: os avisos vão só para o histórico, exceto os críticos.
 bool popupAllowed(bool dnd, uint8_t urgency) { return !dnd || urgency >= 2; }
 int daysInMonth(int year, int month0) {
@@ -256,8 +279,11 @@ struct Server {
     Atom aCmd = None;
     bool dnd = false;
     std::deque<Hist> hist;
-    int calYear = 0, calMonth = 0, volume = -1, bright = -1, wifi = -1;
-    int pw = 420, ph = 0;
+    int calYear = 0, calMonth = 0, volume = -1, bright = -1, wifi = -1, bt = -1, battery = -1, health = -1;
+    bool airplane = false, charging = false;
+    std::string ssid;
+    int pw = 924, ph = 664;
+    static constexpr int kNotesW = 440, kCtlW = 460, kGap = 24;   // dois painéis, como na referência
     struct Hit { int x, y, w, h; std::string id; };
     std::vector<Hit> hits;
 
@@ -461,6 +487,22 @@ struct Server {
         bright = b.empty() ? -1 : int(std::strtod(b.c_str(), nullptr) * 100 + 0.5);
         const std::string w = run("nmcli radio wifi 2>/dev/null");
         wifi = w.rfind("enabled", 0) == 0 ? 1 : w.rfind("disabled", 0) == 0 ? 0 : -1;
+        ssid = run("nmcli -t -f active,ssid dev wifi 2>/dev/null | sed -n 's/^yes://p' | head -1");
+        while (!ssid.empty() && (ssid.back() == '\n' || ssid.back() == '\r')) ssid.pop_back();
+        bt = access("/usr/bin/bluetoothctl", X_OK) == 0 ? bluetoothPowered(run("timeout 1 bluetoothctl show 2>/dev/null")) : -1;
+        airplane = access("/usr/bin/rfkill", X_OK) == 0 && airplaneOn(run("rfkill -n -o SOFT 2>/dev/null"));
+        battery = -1;
+        for (const char* b : {"BAT0", "BAT1", "BAT2"}) {
+            const std::string dir = std::string("/sys/class/power_supply/") + b + "/";
+            const std::string cap = run(("cat " + dir + "capacity 2>/dev/null").c_str());
+            if (cap.empty()) continue;
+            battery = std::atoi(cap.c_str());
+            charging = run(("cat " + dir + "status 2>/dev/null").c_str()).rfind("Charging", 0) == 0;
+            auto num = [&](const char* f) { return std::atoll(run(("cat " + dir + f + " 2>/dev/null").c_str()).c_str()); };
+            health = batteryHealth(num("energy_full") ? num("energy_full") : num("charge_full"),
+                                   num("energy_full_design") ? num("energy_full_design") : num("charge_full_design"));
+            break;
+        }
     }
     void togglePanel() {
         if (panel) { closePanel(); return; }
@@ -470,12 +512,25 @@ struct Server {
         localtime_r(&now, &lt);
         calYear = lt.tm_year + 1900; calMonth = lt.tm_mon;
         const auto a = area();
-        ph = a.h - 2 * nigor_appearance::s3;
+        pw = kNotesW + kGap + kCtlW;
+        ph = std::min(664, a.h - 2 * nigor_appearance::s3);
         XSetWindowAttributes attrs{};
         attrs.override_redirect = True;
         attrs.event_mask = ExposureMask | ButtonPressMask | KeyPressMask;
-        panel = XCreateWindow(dpy, DefaultRootWindow(dpy), a.x + a.w - pw - nigor_appearance::s3, a.y + nigor_appearance::s3,
+        // Por cima da cápsula de estado, encostados à direita (a área útil já desconta a Dock).
+        panel = XCreateWindow(dpy, DefaultRootWindow(dpy), a.x + a.w - pw - 40 + nigor_appearance::s3, a.y + a.h - ph - 6,
                               pw, ph, 0, CopyFromParent, InputOutput, CopyFromParent, CWOverrideRedirect | CWEventMask, &attrs);
+        {   // duas pílulas de vidro: notificações e controlos, com o fundo a passar entre elas
+            const Pixmap mask = XCreatePixmap(dpy, panel, pw, ph, 1);
+            const GC mgc = XCreateGC(dpy, mask, 0, nullptr);
+            XSetForeground(dpy, mgc, 0);
+            XFillRectangle(dpy, mask, mgc, 0, 0, pw, ph);
+            ember::rounded(dpy, mask, mgc, 0, 0, kNotesW, ph, 28, 1);
+            ember::rounded(dpy, mask, mgc, kNotesW + kGap, 0, kCtlW, ph, 28, 1);
+            XShapeCombineMask(dpy, panel, ShapeBounding, 0, 0, mask, ShapeSet);
+            XFreeGC(dpy, mgc);
+            XFreePixmap(dpy, mask);
+        }
         XStoreName(dpy, panel, "NigorOS - painel");
         XClassHint hint{const_cast<char*>("nigor-notify"), const_cast<char*>("NigorPanel")};
         XSetClassHint(dpy, panel, &hint);
@@ -510,87 +565,206 @@ struct Server {
             fill(1, 1, pw - 2, ph - 2, t->surface);
         }
         const char* dim = panelGlass.dim(t->textDim);
-        const int x0 = s4, cw = pw - 2 * s4;
-        int y = s4;
-        // Controlos rápidos
-        const int tw = (cw - 2 * s2) / 3, th = small.height() + bold.height() + 2 * s3;
-        auto tile = [&](int i, const std::string& name, const std::string& state, bool on, const std::string& id) {
-            const int x = x0 + i * (tw + s2);
-            fill(x, y, tw, th, on ? t->accentFill : t->raised, r1);
-            txt(x + s2, y + s3, font, t->text, name, tw - 2 * s2);
-            txt(x + s2, y + s3 + bold.height(), small, on ? t->text : dim, state, tw - 2 * s2);
-            hits.push_back({x, y, tw, th, id});
+        auto rim = [&](int x, int w) {   // contorno claro de cada painel (o rebordo do vidro)
+            XSetForeground(dpy, gc, ember::color(dpy, t->outline));
+            XDrawArc(dpy, buf, gc, x, 0, 56, 56, 90 * 64, 90 * 64);
+            XDrawLine(dpy, buf, gc, x + 28, 0, x + w - 29, 0);
         };
-        tile(0, "Wi-Fi", wifi < 0 ? "indisponível" : wifi ? "ligado" : "desligado", wifi == 1, "wifi");
-        tile(1, "Silenciar", dnd ? "ligado" : "desligado", dnd, "dnd");
-        tile(2, "Definições", "abrir", false, "settings");
-        y += th + s4;
-        auto slider = [&](const std::string& name, int value, const std::string& id) {
-            txt(x0, y, font, t->text, name);
-            const std::string v = value < 0 ? "—" : std::to_string(value) + "%";
-            txt(x0 + cw - nigor_text::width(dpy, font, v), y, font, dim, v);
-            y += font.height() + s2;
-            fill(x0, y, cw, 6, t->sunken, 3);
-            if (value > 0) fill(x0, y, std::max(6, cw * std::min(value, 100) / 100), 6, t->accent, 3);
-            hits.push_back({x0, y - 9, cw, 24, id});
-            y += 6 + s4;
+        rim(0, kNotesW);
+        rim(kNotesW + kGap, kCtlW);
+        // Glifos dos controlos (traço de 2 px, a família dos da barra), centrados em (cx, cy).
+        auto glyph = [&](const std::string& k, int cx, int cy, const char* c) {
+            XSetForeground(dpy, gc, ember::color(dpy, c));
+            XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
+            if (k == "wifi") {
+                for (int r : {12, 8, 4}) XDrawArc(dpy, buf, gc, cx - r, cy - r + 4, 2 * r, 2 * r, 45 * 64, 90 * 64);
+                XFillArc(dpy, buf, gc, cx - 2, cy + 3, 4, 4, 0, 360 * 64);
+            } else if (k == "bt") {
+                XPoint p[] = {{short(cx - 5), short(cy - 5)}, {short(cx + 5), short(cy + 5)}, {short(cx), short(cy + 9)},
+                              {short(cx), short(cy - 9)}, {short(cx + 5), short(cy - 5)}, {short(cx - 5), short(cy + 5)}};
+                XDrawLines(dpy, buf, gc, p, 6, CoordModeOrigin);
+            } else if (k == "dnd") {
+                XDrawArc(dpy, buf, gc, cx - 7, cy - 8, 14, 14, 0, 180 * 64);
+                XDrawLine(dpy, buf, gc, cx - 7, cy - 1, cx - 7, cy + 4);
+                XDrawLine(dpy, buf, gc, cx + 7, cy - 1, cx + 7, cy + 4);
+                XDrawLine(dpy, buf, gc, cx - 9, cy + 5, cx + 9, cy + 5);
+                XDrawArc(dpy, buf, gc, cx - 3, cy + 5, 6, 5, 180 * 64, 180 * 64);
+            } else if (k == "settings") {
+                XDrawArc(dpy, buf, gc, cx - 5, cy - 5, 10, 10, 0, 360 * 64);
+                for (int a = 0; a < 8; ++a) {
+                    const double r = a * 3.14159265 / 4;
+                    XDrawLine(dpy, buf, gc, cx + (int)(7 * std::cos(r)), cy + (int)(7 * std::sin(r)), cx + (int)(10 * std::cos(r)), cy + (int)(10 * std::sin(r)));
+                }
+            } else if (k == "plane") {
+                XPoint p[] = {{short(cx), short(cy - 10)}, {short(cx + 2), short(cy - 2)}, {short(cx + 10), short(cy + 3)},
+                              {short(cx + 2), short(cy + 1)}, {short(cx + 1), short(cy + 7)}, {short(cx + 4), short(cy + 10)},
+                              {short(cx - 4), short(cy + 10)}, {short(cx - 1), short(cy + 7)}, {short(cx - 2), short(cy + 1)},
+                              {short(cx - 10), short(cy + 3)}, {short(cx - 2), short(cy - 2)}, {short(cx), short(cy - 10)}};
+                XDrawLines(dpy, buf, gc, p, 12, CoordModeOrigin);
+            } else if (k == "display") {
+                XDrawRectangle(dpy, buf, gc, cx - 10, cy - 8, 20, 13);
+                XDrawLine(dpy, buf, gc, cx - 4, cy + 10, cx + 4, cy + 10);
+                XDrawLine(dpy, buf, gc, cx, cy + 5, cx, cy + 10);
+            } else if (k == "access") {
+                XFillArc(dpy, buf, gc, cx - 2, cy - 10, 5, 5, 0, 360 * 64);
+                XDrawLine(dpy, buf, gc, cx - 8, cy - 3, cx + 8, cy - 3);
+                XDrawLine(dpy, buf, gc, cx, cy - 3, cx, cy + 3);
+                XDrawLine(dpy, buf, gc, cx, cy + 3, cx - 5, cy + 10);
+                XDrawLine(dpy, buf, gc, cx, cy + 3, cx + 5, cy + 10);
+            } else if (k == "lock") {
+                XDrawRectangle(dpy, buf, gc, cx - 7, cy - 2, 14, 11);
+                XDrawArc(dpy, buf, gc, cx - 5, cy - 10, 10, 12, 0, 180 * 64);
+            }
+            XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
         };
-        if (volume >= 0) slider("Volume", volume, "vol");
-        if (bright >= 0) slider("Brilho", bright, "bri");
-        // Calendário (fixo no fundo)
-        const int cell = cw / 7, rowH = font.height() + s2;
-        const int calH = bold.height() + s3 + small.height() + s2 + 6 * rowH;
-        const int calTop = ph - s4 - calH;
-        // Notificações
-        fill(x0, y, cw, 1, t->outline);
-        y += s3;
-        txt(x0, y, bold, t->text, "Notificações");
-        if (!hist.empty()) {
-            const std::string c = "Limpar";
-            const int w = nigor_text::width(dpy, small, c);
-            txt(x0 + cw - w, y + 2, small, t->accent, c);
-            hits.push_back({x0 + cw - w - s2, y - s1, w + 2 * s2, bold.height() + s2, "clear"});
-        }
-        y += bold.height() + s2;
         const time_t now = time(nullptr);
-        if (hist.empty()) txt(x0, y, font, dim, dnd ? "Sem notificações · avisos silenciados" : "Sem notificações");
-        for (const auto& h : hist) {
-            const int cardH = s2 + small.height() + bold.height() + font.height() + s2;
-            if (y + cardH > calTop - s3) break;
-            fill(x0, y, cw, cardH, t->raised, r1);
-            if (h.urgency >= 2) fill(x0, y + s1, 3, cardH - 2 * s1, t->error);
-            const std::string when = whenText(h.when, now);
-            txt(x0 + s3, y + s2, small, dim, h.app.empty() ? "Aviso" : h.app, cw - 2 * s3 - 60);
-            txt(x0 + cw - s3 - nigor_text::width(dpy, small, when), y + s2, small, dim, when);
-            txt(x0 + s3, y + s2 + small.height(), bold, t->text, plain(h.summary), cw - 2 * s3);
-            txt(x0 + s3, y + s2 + small.height() + bold.height(), font, dim, plain(h.body), cw - 2 * s3);
-            y += cardH + s2;
+
+        // ---- notificações (à esquerda) ----
+        {
+            const int x0 = 22, cw = kNotesW - 44;
+            int y = 22;
+            txt(x0, y, bold, t->text, "Notificações");
+            if (!hist.empty()) {
+                const std::string c = "Limpar tudo";
+                const int w = nigor_text::width(dpy, small, c) + 2 * s3, h = small.height() + s3;
+                fill(x0 + cw - w, y - 2, w, h, t->raised, 10);
+                txt(x0 + cw - w + s3, y - 2 + (h - small.height()) / 2, small, dim, c);
+                hits.push_back({x0 + cw - w, y - 2, w, h, "clear"});
+            }
+            y += bold.height() + s3;
+            // calendário compacto no fundo
+            const int cell = cw / 7, rowH = small.height() + s2 + 2;
+            const int calH = bold.height() + s2 + small.height() + s1 + 6 * rowH;
+            const int calTop = ph - 18 - calH;
+            if (hist.empty()) txt(x0, y, font, dim, dnd ? "Sem notificações · avisos silenciados" : "Sem notificações");
+            std::string lastApp;
+            for (const auto& h : hist) {
+                const std::string app = h.app.empty() ? "Aviso" : h.app;
+                const int headH = app != lastApp ? small.height() + s2 : 0;
+                const int cardH = s3 + bold.height() + font.height() * 2 + s3;
+                if (y + headH + cardH > calTop - s3) break;
+                if (headH) {   // grupo: o nome da aplicação em maiúsculas
+                    std::string up;
+                    for (unsigned char ch : app) up += (char)std::toupper(ch);
+                    txt(x0 + s1, y, small, dim, up, cw);
+                    y += headH;
+                    lastApp = app;
+                }
+                fill(x0, y, cw, cardH, t->raised, 18);
+                if (h.urgency >= 2) fill(x0, y + 10, 3, cardH - 20, t->error);
+                const std::string when = whenText(h.when, now);
+                txt(x0 + cw - s3 - nigor_text::width(dpy, small, when), y + s3, small, dim, when);
+                txt(x0 + s3, y + s3, bold, t->text, plain(h.summary), cw - 2 * s3 - nigor_text::width(dpy, small, when) - s2);
+                const auto body = wrap(plain(h.body), cw - 2 * s3, 2,
+                    [&](const std::string& v) { return nigor_text::width(dpy, font, v); },
+                    [&](const std::string& v) { return nigor_text::fit(dpy, font, v, cw - 2 * s3); });
+                int by = y + s3 + bold.height();
+                for (const auto& line : body) { txt(x0 + s3, by, font, dim, line); by += font.height(); }
+                y += cardH + s2;
+            }
+            y = calTop;
+            fill(x0, y - s3, cw, 1, t->outline);
+            const std::string title = std::string(kMonths[calMonth]) + " de " + std::to_string(calYear);
+            txt(x0, y, bold, t->text, title);
+            const int bw = 28;
+            txt(x0 + cw - 2 * bw + 8, y, bold, dim, "‹");
+            txt(x0 + cw - bw + 8, y, bold, dim, "›");
+            hits.push_back({x0 + cw - 2 * bw, y - s1, bw, bold.height() + s2, "prev"});
+            hits.push_back({x0 + cw - bw, y - s1, bw, bold.height() + s2, "next"});
+            y += bold.height() + s2;
+            static const char* wd[] = {"S", "T", "Q", "Q", "S", "S", "D"};
+            for (int i = 0; i < 7; ++i)
+                txt(x0 + i * cell + (cell - nigor_text::width(dpy, small, wd[i])) / 2, y, small, dim, wd[i]);
+            y += small.height() + s1;
+            std::tm lt{};
+            localtime_r(&now, &lt);
+            const int first = firstColumn(calYear, calMonth), days = daysInMonth(calYear, calMonth);
+            for (int d = 1; d <= days; ++d) {
+                const int slot = first + d - 1, cx = x0 + (slot % 7) * cell, cy = y + (slot / 7) * rowH;
+                const bool today = d == lt.tm_mday && calMonth == lt.tm_mon && calYear == lt.tm_year + 1900;
+                if (today) fill(cx + (cell - rowH) / 2, cy, rowH, rowH, t->accentFill, rowH / 2);
+                const std::string n = std::to_string(d);
+                txt(cx + (cell - nigor_text::width(dpy, small, n)) / 2, cy + (rowH - small.height()) / 2, small,
+                    today ? t->text : (slot % 7 >= 5 ? dim : t->text), n);
+            }
         }
-        // Calendário
-        y = calTop;
-        fill(x0, y - s3, cw, 1, t->outline);
-        const std::string title = std::string(kMonths[calMonth]) + " de " + std::to_string(calYear);
-        txt(x0, y, bold, t->text, title);
-        const int bw = 28;
-        txt(x0 + cw - 2 * bw + 8, y, bold, dim, "‹");
-        txt(x0 + cw - bw + 8, y, bold, dim, "›");
-        hits.push_back({x0 + cw - 2 * bw, y - s1, bw, bold.height() + s2, "prev"});
-        hits.push_back({x0 + cw - bw, y - s1, bw, bold.height() + s2, "next"});
-        y += bold.height() + s3;
-        static const char* wd[] = {"S", "T", "Q", "Q", "S", "S", "D"};
-        for (int i = 0; i < 7; ++i)
-            txt(x0 + i * cell + (cell - nigor_text::width(dpy, small, wd[i])) / 2, y, small, dim, wd[i]);
-        y += small.height() + s2;
-        std::tm lt{};
-        localtime_r(&now, &lt);
-        const int first = firstColumn(calYear, calMonth), days = daysInMonth(calYear, calMonth);
-        for (int d = 1; d <= days; ++d) {
-            const int slot = first + d - 1, cx = x0 + (slot % 7) * cell, cy = y + (slot / 7) * rowH;
-            const bool today = d == lt.tm_mday && calMonth == lt.tm_mon && calYear == lt.tm_year + 1900;
-            if (today) fill(cx + (cell - rowH) / 2, cy - s1 / 2, rowH, rowH, t->accentFill, rowH / 2);
-            const std::string n = std::to_string(d);
-            txt(cx + (cell - nigor_text::width(dpy, font, n)) / 2, cy + (rowH - font.height()) / 2, font,
-                today ? t->text : (slot % 7 >= 5 ? dim : t->text), n);
+
+        // ---- controlos (à direita) ----
+        auto this_glyph = [&](const std::string& k, int cx, int cy) { glyph(k, cx, cy, t->text); };
+        {
+            const int x0 = kNotesW + kGap + 22, cw = kCtlW - 44;
+            int y = 22;
+            const int tw = (cw - 12) / 2, th = 64;
+            auto bigTile = [&](int col, const std::string& name, const std::string& state, bool on, const std::string& id, int glyph) {
+                const int x = x0 + col * (tw + 12);
+                fill(x, y, tw, th, t->raised, 20);
+                fill(x + 12, y + (th - 40) / 2, 40, 40, on ? t->accentFill : t->sunken, 14);
+                (void)glyph;
+                this_glyph(id, x + 12 + 20, y + th / 2);
+                txt(x + 64, y + (th - bold.height() - small.height()) / 2, bold, t->text, name, tw - 72);
+                txt(x + 64, y + (th - bold.height() - small.height()) / 2 + bold.height(), small, dim, state, tw - 72);
+                hits.push_back({x, y, tw, th, id});
+            };
+            bigTile(0, "Wi-Fi", wifi < 0 ? "indisponível" : wifi ? (ssid.empty() ? "ligado" : ssid) : "desligado", wifi == 1, "wifi", 2);
+            bigTile(1, "Bluetooth", bt < 0 ? "sem adaptador" : bt ? "ligado" : "desligado", bt == 1, "bt", 6);
+            y += th + 12;
+            bigTile(0, "Não incomodar", dnd ? "ligado" : "desligado", dnd, "dnd", 7);
+            bigTile(1, "Definições", "abrir", false, "settings", 5);
+            y += th + 12;
+            // botões pequenos: avião, ecrã, acessibilidade, bloquear
+            const int sw = (cw - 3 * 12) / 4, sh = 74;
+            struct Small { const char* label; const char* id; bool on; int glyph; };
+            const Small smalls[] = {{"Avião", "plane", airplane, 6}, {"Ecrã", "display", false, 4},
+                                    {"Acessível", "access", false, 5}, {"Bloquear", "lock", false, 8}};
+            for (int i = 0; i < 4; ++i) {
+                const int x = x0 + i * (sw + 12);
+                fill(x, y, sw, sh, smalls[i].on ? t->accentFill : t->raised, 18);
+                this_glyph(smalls[i].id, x + sw / 2, y + 26);
+                const int lw = nigor_text::width(dpy, small, smalls[i].label);
+                txt(x + (sw - lw) / 2, y + sh - small.height() - 12, small, smalls[i].on ? t->text : dim, smalls[i].label);
+                hits.push_back({x, y, sw, sh, smalls[i].id});
+            }
+            y += sh + 14;
+            // volume e brilho num cartão
+            const int sliders = (volume >= 0) + (bright >= 0);
+            if (sliders) {
+                const int ch = 16 + sliders * 38 + 8;
+                fill(x0, y, cw, ch, t->raised, 20);
+                int sy = y + 16;
+                auto slider = [&](const std::string& name, int value, const std::string& id) {
+                    txt(x0 + 16, sy, small, dim, name);
+                    const std::string v = std::to_string(value) + "%";
+                    txt(x0 + cw - 16 - nigor_text::width(dpy, small, v), sy, small, dim, v);
+                    const int bx = x0 + 16 + 64, bw2 = cw - 32 - 64 - 48, by = sy + small.height() / 2 - 3;
+                    fill(bx, by, bw2, 6, t->sunken, 3);
+                    const int fw = std::max(6, bw2 * std::min(value, 100) / 100);
+                    fill(bx, by, fw, 6, t->accent, 3);
+                    fill(bx + fw - 9, by - 6, 18, 18, t->text, 9);
+                    hits.push_back({bx, by - 10, bw2, 26, id});
+                    sy += 38;
+                };
+                if (volume >= 0) slider("Volume", volume, "vol");
+                if (bright >= 0) slider("Brilho", bright, "bri");
+                y += ch + 14;
+            }
+            // bateria: a pilha grande, a percentagem e o estado
+            if (battery >= 0 && y + 110 < ph - 18) {
+                const int ch = 110;
+                fill(x0, y, cw, ch, t->raised, 22);
+                const int bx = x0 + 22, bw2 = 92, bh2 = 52, by = y + (ch - bh2) / 2;
+                fill(bx, by, bw2, bh2, t->text, 14);
+                fill(bx + 3, by + 3, bw2 - 6, bh2 - 6, t->sunken, 11);
+                const int fw = std::max(6, (bw2 - 12) * std::min(battery, 100) / 100);
+                fill(bx + 6, by + 6, fw, bh2 - 12, battery <= 10 && !charging ? t->error : t->accentFill, 8);
+                fill(bx + 7, by + 7, std::max(1, fw - 2), (bh2 - 12) / 3, t->accent, 6);
+                fill(bx + bw2 + 2, by + bh2 / 2 - 8, 6, 16, t->text, 3);
+                const std::string pct = std::to_string(battery) + "%";
+                txt(bx + bw2 + 28, y + 22, bold, t->text, pct);
+                txt(bx + bw2 + 28, y + 22 + bold.height() + 4, small, dim, charging ? "A carregar" : "Na bateria");
+                if (health >= 0) txt(bx + bw2 + 28, y + 22 + bold.height() + 4 + small.height(), small, dim,
+                                     "Saúde da bateria: " + std::to_string(health) + " %");
+                hits.push_back({x0, y, cw, ch, "power"});
+            }
         }
         XCopyArea(dpy, buf, panel, gc, 0, 0, pw, ph, 0, 0);
         XFreePixmap(dpy, buf);
@@ -604,6 +778,12 @@ struct Server {
             const int pct = std::clamp((x - h.x) * 100 / std::max(1, h.w), 0, 100);
             if (h.id == "wifi" && wifi >= 0) { spawn({"nmcli", "radio", "wifi", wifi ? "off" : "on"}); wifi = !wifi; }
             else if (h.id == "dnd") dnd = !dnd;
+            else if (h.id == "bt" && bt >= 0) { spawn({"bluetoothctl", "power", bt ? "off" : "on"}); bt = !bt; }
+            else if (h.id == "plane") { spawn({"rfkill", airplane ? "unblock" : "block", "all"}); airplane = !airplane; }
+            else if (h.id == "display") { closePanel(); spawn({"/nigor/bin/nigor-display", "menu"}); return; }
+            else if (h.id == "access") { closePanel(); spawn({"/nigor/bin/nigor-settings", "--pagina", "Acessibilidade"}); return; }
+            else if (h.id == "lock") { closePanel(); spawn({"/nigor/bin/nigor-lock"}); return; }
+            else if (h.id == "power") { closePanel(); spawn({"/nigor/bin/nigor-power"}); return; }
             else if (h.id == "settings") { closePanel(); spawn({"/nigor/bin/nigor-settings"}); return; }
             else if (h.id == "vol") { volume = pct; spawn({"pactl", "set-sink-volume", "@DEFAULT_SINK@", std::to_string(pct) + "%"}); }
             else if (h.id == "bri") {
@@ -735,6 +915,12 @@ int selftest() {
     auto check = [&](bool ok, const char* what) { ++total; std::printf("%s %s\n", ok ? "PASS" : "FAIL", what); fail += !ok; };
     check(plain("<b>Ameaça</b> em &lt;Downloads&gt; &amp; mais") == "Ameaça em <Downloads> & mais", "marcação e entidades");
     check(plain("sem marcação") == "sem marcação", "texto simples intacto");
+    check(bluetoothPowered("Controller 00:11 x\n\tPowered: yes\n") == 1 && bluetoothPowered("\tPowered: no\n") == 0 &&
+              bluetoothPowered("No default controller available\n") == -1, "Bluetooth: ligado, desligado ou sem adaptador");
+    check(airplaneOn("blocked\nblocked\n") && !airplaneOn("blocked\nunblocked\n") && !airplaneOn(""),
+          "modo de avião: todos os rádios bloqueados");
+    check(batteryHealth(4300000, 5000000) == 86 && batteryHealth(0, 5000000) == -1 && batteryHealth(6000000, 5000000) == 100,
+          "saúde da bateria: carga máxima atual / de fábrica");
     check(localImage("file:///home/u/C%C3%A1p.png", "") == "/home/u/Cáp.png" && localImage("/t/a.png", "x") == "/t/a.png" &&
               localImage("", "/t/b.png") == "/t/b.png" && localImage("", "dialog-information").empty() &&
               localImage("https://x/a.png", "").empty(),
