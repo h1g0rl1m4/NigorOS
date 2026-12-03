@@ -27,6 +27,7 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <cerrno>
 #include <thread>
 #include <vector>
 
@@ -282,10 +283,13 @@ std::string captureDir() {
     return base + "/Capturas de ecrã";
 }
 
+// Cria o caminho inteiro (Imagens/Capturas de ecrã), não só a última pasta.
 bool ensureDir(const std::string& dir) {
     struct stat st{};
     if (stat(dir.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
-    return mkdir(dir.c_str(), 0755) == 0;
+    const size_t slash = dir.find_last_of('/');
+    if (slash != std::string::npos && slash > 0 && !ensureDir(dir.substr(0, slash))) return false;
+    return mkdir(dir.c_str(), 0755) == 0 || errno == EEXIST;
 }
 
 std::string stampName(const char* suffix = "") {
@@ -416,6 +420,19 @@ Pixmap pixmapFrom(const Image& img, Drawable ref) {
     XPutImage(dpy, pm, gc, xi, 0, 0, 0, 0, img.w, img.h);
     XDestroyImage(xi);
     return pm;
+}
+
+// Recorte para uma imagem nova. Quem chama pode passar a mesma imagem como origem e destino
+// (selectRegion(shot, d, shot)): antes, escrever no destino mudava a largura da origem a meio da
+// cópia — as capturas de zona saíam inclinadas ou totalmente transparentes.
+Image cropOf(const Image& src, int x0, int y0, int w, int h) {
+    Image res;
+    if (w <= 0 || h <= 0) return res;
+    res.w = w; res.h = h;
+    res.px.resize((size_t)w * h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) res.px[(size_t)y * w + x] = src.at(x0 + x, y0 + y);
+    return res;
 }
 
 bool selectRegion(Image& screen, int delaySeconds, Image& out) {
@@ -551,11 +568,7 @@ bool selectRegion(Image& screen, int delaySeconds, Image& out) {
     XFlush(dpy);
     if (cancelled) return false;
 
-    out.w = sel.w; out.h = sel.h;
-    out.px.resize((size_t)sel.w * sel.h);
-    for (int y = 0; y < sel.h; ++y)
-        for (int x = 0; x < sel.w; ++x)
-            out.px[(size_t)y * sel.w + x] = screen.at(sel.x + x, sel.y + y);
+    out = cropOf(screen, sel.x, sel.y, sel.w, sel.h);
     return out.ok();
 }
 
@@ -725,6 +738,17 @@ int selftest() {
     img.px = {0xff000000u, 0xffff0000u, 0xff00ff00u, 0xff0000ffu,
               0xffffffffu, 0xff112233u, 0xff445566u, 0xff778899u};
     check(img.at(0, 0) == 0xff000000u && img.at(3, 1) == 0xff778899u, "leitura de pixels");
+    {   // O erro das capturas de zona: origem e destino na mesma imagem.
+        Image big;
+        big.w = 10; big.h = 6;
+        big.px.resize(60);
+        for (int i = 0; i < 60; ++i) big.px[(size_t)i] = 0xff000000u | (unsigned)(i % 10) << 16 | (unsigned)(i / 10);
+        big = cropOf(big, 2, 1, 5, 3);
+        bool same = big.ok() && big.w == 5 && big.h == 3;
+        for (int y = 0; y < 3 && same; ++y)
+            for (int x = 0; x < 5 && same; ++x) same = big.px[(size_t)y * 5 + x] == (0xff000000u | (unsigned)(x + 2) << 16 | (unsigned)(y + 1));
+        check(same, "recorte de zona com origem = destino: nem inclinado nem transparente");
+    }
     check(img.at(-1, 0) == 0u && img.at(4, 0) == 0u, "fora dos limites devolve 0");
     unsigned int p = 0xff000000u;
     blend(p, 0xffffffffu, 128);
