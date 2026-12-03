@@ -56,6 +56,17 @@ struct Params {
     bool dock = false;       // rebordo e sombra da receita «dock» (ver rimLight)
     double inset = 0;        // margem à volta do vidro (a barra flutuante)
     double alphaFloor = 0.25;   // opacidade mínima do tom (o material nunca fica mais fino)
+    // Lente à Apple (por omissão em todos os materiais): vidro limpo, refração só no bisel
+    // (perfil squircle, lei de Snell), dispersão de cor no bisel, brilho especular e Fresnel.
+    // Referências: liquidGL (frost 0–2 px, bevelWidth ≈ 0,21 do lado mais curto), kube.io.
+    bool lens = true;
+    double bevelFrac = 0.21; // largura do bisel em fração do lado mais curto
+    double bevelMin = 10;    // ... mas nunca menos de 10 px
+    double ior = 1.5;        // índice de refração do vidro
+    double thickness = 1.1;  // espessura em múltiplos do bisel (quanto o bisel desvia)
+    double chroma = 0.08;    // dispersão: vermelho e azul desviam ±8 % do verde
+    double specular = 0.9;   // brilho do rebordo virado para a luz
+    double lightDeg = -60;   // direção da luz (graus; -90 = de cima)
 };
 
 // ---- Materiais com nome: o mesmo vidro em todo o sistema ----
@@ -76,11 +87,12 @@ enum class Material {
 inline Params preset(Material m) {
     Params p;
     switch (m) {
-        case Material::Clear:        p.noiseScale = 70; p.alphaFloor = 0.25; break;
-        case Material::Regular:      p.noiseScale = 56; p.alphaFloor = 0.55; break;
-        case Material::Thick:        p.noiseScale = 40; p.alphaFloor = 0.75; break;
-        case Material::Control:      p.noiseScale = 70; p.alphaFloor = 0.40; p.radius = 12; break;
-        case Material::Notification: p.noiseScale = 56; p.alphaFloor = 0.60; break;
+        // Lente: σ 1,5 de desfoque (quase limpo) e o tom mínimo que o texto precisa.
+        case Material::Clear:        p.blur = 1.5; p.saturation = 1.15; p.alphaFloor = 0.12; break;
+        case Material::Regular:      p.blur = 1.5; p.saturation = 1.15; p.alphaFloor = 0.30; break;
+        case Material::Thick:        p.blur = 3;   p.saturation = 1.1;  p.alphaFloor = 0.55; break;
+        case Material::Control:      p.blur = 1.5; p.saturation = 1.15; p.alphaFloor = 0.25; p.radius = 12; break;
+        case Material::Notification: p.blur = 1.5; p.saturation = 1.15; p.alphaFloor = 0.35; break;
         // GlassDock: blur(3px) do fundo, feTurbulence 0.001/0.005 seed 17, desfoque σ 3,
         // feDisplacementMap 200 (R, G) e rgba(255,255,255,.25) por cima. O tom escuro só entra
         // se o texto precisar (alphaFloor 0); o feSpecularLighting da receita não chega ao
@@ -88,12 +100,30 @@ inline Params preset(Material m) {
         case Material::Dock:
             p.noiseFreq = 0.001; p.noiseFreqY = 0.005; p.seed = 17; p.noiseBlur = 3; p.noiseScale = 200;
             p.preBlur = 3; p.blur = 0; p.veil = 0.10; p.alphaFloor = 0; p.dock = true; p.bezel = 4;   // véu 0,10 (receita: 0,25), a pedido: mais transparente
+            p.lens = false;   // a receita do GlassDock é a do ruído
             break;
     }
     return p;
 }
 
 // ---- puro (testado) ----
+// ---- Lente (puro, testado) ----
+// Perfil squircle convexo do bisel: h(x) = (1 - (1-x)^4)^(1/4), x de 0 (aresta) a 1.
+inline double profile(double x) {
+    x = std::clamp(x, 0.0, 1.0);
+    return std::pow(1.0 - std::pow(1.0 - x, 4.0), 0.25);
+}
+// Desvio lateral (px, para dentro) de um raio vertical a t px da aresta, num bisel de largura
+// `bezel` e espessura `thick`: o raio entra com a inclinação h'(x) e dobra pela lei de Snell.
+inline double lensShift(double t, double bezel, double thick, double ior) {
+    if (t >= bezel || t < 0 || bezel <= 0) return 0;
+    const double x = std::max(t, 0.25) / bezel, e = 1e-3;
+    const double a = std::max(0.0, x - e), b = std::min(1.0, x + e);
+    const double slope = (profile(b) - profile(a)) / (b - a) * thick / bezel;
+    const double th1 = std::atan(slope), th2 = std::asin(std::sin(th1) / ior);
+    return thick * std::tan(th1 - th2);
+}
+
 // Ruído de gradiente (Perlin) em [0, 1], como o fractalNoise do feTurbulence com
 // uma oitava: (n + 1) / 2. `seed` separa os canais (R e B são ruídos diferentes).
 inline double noise(double x, double y, uint32_t seed) {
@@ -200,7 +230,7 @@ struct Glass {
     Image back;              // o que está por trás, distorcido pelo ruído e desfocado
     std::vector<uint32_t> out;
     std::vector<uint32_t> base;   // `out` logo depois de construído: a gota e a luz pintam por cima e repõem
-    struct Rim { int x, y; float gx, gy, t, cover; };   // normal para fora e distância à aresta
+    struct Rim { int x, y; float gx, gy, t, cover, shift = 0, edge = 0; };   // normal, distância à aresta, desvio da lente
     std::vector<Rim> rim;    // píxeis do rebordo (os únicos que a luz e a animação mexem)
     bool ready() const { return w > 0 && (int)out.size() == w * h; }
     uint32_t pixel(int x, int y) const { return out[(size_t)y * w + x]; }
@@ -244,12 +274,16 @@ inline Image displace(const Image& src, const Params& p) {
 // Constrói o vidro sobre `behind` (mesmo tamanho). Mede a legibilidade no fundo real.
 inline void build(Glass& g, Image behind, const Params& p, const nigor_appearance::Tokens& t, bool argb) {
     g.w = behind.w; g.h = behind.h; g.p = p; g.argb = argb;
+    if (p.lens) {   // bisel proporcional ao tamanho (como no liquidGL), nunca mais de metade do lado
+        const double shortSide = std::max(1.0, std::min(g.w - 2 * p.inset, g.h - 2 * p.inset));
+        g.p.bezel = std::min(shortSide / 2, std::max(p.bevelMin, p.bevelFrac * shortSide));
+    }
     g.tint = nigor_glass::rgb(t.bg);
     g.dark = nigor_glass::luminance(g.tint) < 0.4;
     // Sem ARGB a margem à volta do vidro mostra o próprio fundo, nítido (com a sombra exterior).
     const Image raw = argb ? Image{} : behind;
     boxBlur(behind, blurRadius(p.preBlur));
-    behind = displace(behind, p);
+    if (!p.lens) behind = displace(behind, p);   // a lente não «derrete» o fundo: só o bisel refrata
     boxBlur(behind, blurRadius(p.blur));   // passo 4
     if (p.saturation != 1.0) saturate(behind, p.saturation);
     if (p.veil > 0)
@@ -289,7 +323,14 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
                 g.out[(size_t)y * g.w + x] = pack(nigor_glass::over(glass, cover, rgbOf(raw.at(x, y))));
                 continue;
             }
-            if (-d < p.bezel) g.rim.push_back({x, y, (float)gx, (float)gy, (float)-d, (float)cover});
+            if (-d < g.p.bezel) {
+                Glass::Rim r{x, y, (float)gx, (float)gy, (float)-d, (float)cover};
+                if (p.lens) {
+                    r.shift = (float)lensShift(-d, g.p.bezel, g.p.thickness * g.p.bezel, g.p.ior);
+                    r.edge = (float)std::pow(1.0 + d / g.p.bezel, 2.0);
+                }
+                g.rim.push_back(r);
+            }
             else g.out[(size_t)y * g.w + x] = finish(g, nigor_glass::over(g.tint, g.alpha, rgbOf(g.back.at(x, y))), cover);
         }
     g.base = g.out;
@@ -317,6 +358,28 @@ inline double rimLight(double t, double gx, double gy, bool dark, bool dock = fa
 // Pinta o rebordo: as sombras interiores (força `strength`, 1 = normal; a animação de
 // abrir usa-a) e um brilho suave que segue o ponteiro em (px, py).
 inline void light(Glass& g, double strength = 1.0, double px = -1e9, double py = -1e9) {
+    if (g.p.lens) {   // lente: refração no bisel com dispersão, luz especular, Fresnel e brilho do ponteiro
+        const double lx = std::cos(g.p.lightDeg * M_PI / 180), ly = std::sin(g.p.lightDeg * M_PI / 180);
+        for (const Glass::Rim& r : g.rim) {
+            const double sh = r.shift * std::clamp(strength, 0.0, 1.5);
+            auto sample = [&](double k) { return g.back.at((int)std::lround(r.x - r.gx * sh * k), (int)std::lround(r.y - r.gy * sh * k)); };
+            const uint32_t mid = sample(1.0), red = sample(1.0 - g.p.chroma), blue = sample(1.0 + g.p.chroma);
+            Rgb c{((red >> 16) & 255) / 255.0, ((mid >> 8) & 255) / 255.0, (blue & 255) / 255.0};
+            c = nigor_glass::over(g.tint, g.alpha, c);
+            const double edge = r.edge;   // (1 - t/bisel)^2: mais luz junto à aresta
+            const double facing = r.gx * lx + r.gy * ly;
+            const double f = std::max(0.0, facing), b = std::max(0.0, -facing);
+            double spec = g.p.specular * edge * (f * f * f + 0.35 * b * b * b);
+            spec += 0.16 * edge;                                          // Fresnel: aresta sempre um pouco acesa
+            spec += 0.45 * std::clamp(1.3 - r.t, 0.0, 1.0);               // fio de 1 px no contorno
+            const double dx = r.x - px, dy = r.y - py, d2 = dx * dx + dy * dy;
+            if (d2 < 280.0 * 280.0) spec += 0.5 * edge * std::exp(-d2 / (2.0 * 70.0 * 70.0));
+            spec = std::clamp(spec, 0.0, 1.0) * std::min(1.0, std::max(0.0, strength));
+            c = {c.r + (1 - c.r) * spec, c.g + (1 - c.g) * spec, c.b + (1 - c.b) * spec};
+            g.out[(size_t)r.y * g.w + r.x] = finish(g, c, r.cover);
+        }
+        return;
+    }
     const Rgb ink = g.dark || g.p.dock ? Rgb{1, 1, 1} : Rgb{0, 0, 0};
     for (const Glass::Rim& r : g.rim) {
         Rgb c = nigor_glass::over(g.tint, g.alpha, rgbOf(g.back.at(r.x, r.y)));

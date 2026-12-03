@@ -2485,6 +2485,20 @@ int runSelfTest() {
             check(L::cardAlpha(1) > 0 && L::cardAlpha(6) > L::cardAlpha(1) && L::cardAlpha(3) < 0,
                   "cartão de vidro: só cartões, cursor e sombras ficam translúcidos; o acento fica sólido");
         }
+        {   // Lente à Apple: refração só no bisel, mais forte na aresta, zero no meio; Dock fica no ruído
+            const double b0 = L::lensShift(0, 20, 22, 1.5), bm = L::lensShift(10, 20, 22, 1.5), be = L::lensShift(20, 20, 22, 1.5);
+            check(b0 > bm && bm > 0 && be == 0, "lente: o bisel desvia mais na aresta e nada a partir do fim do bisel");
+            L::Image st{200, 80, std::vector<uint32_t>(16000)};
+            for (int i = 0; i < 16000; ++i) st.px[(size_t)i] = (i % 200) / 10 % 2 ? 0x8A1030u : 0x103A6Au;   // riscas escuras: o texto lê-se sem escurecer
+            L::Glass lg;
+            L::build(lg, st, L::preset(M::Regular), tk, false);
+            check(lg.p.lens && std::abs(lg.p.bezel - std::max(10.0, 0.21 * 80)) < 1e-6 && !L::preset(M::Dock).lens,
+                  "lente: bisel de 21 % do lado mais curto (mín. 10 px); o GlassDock continua no ruído");
+            // No meio, o vidro é limpo: as riscas continuam a ver-se (contraste alto entre colunas).
+            const uint32_t pa = lg.pixel(115, 40), pb = lg.pixel(105, 40);   // uma risca vermelha e uma azul
+            check(((pa >> 16) & 255) > ((pb >> 16) & 255) + 40 && (pb & 255) > (pa & 255) + 40 && lg.alpha < 0.45,
+                  "lente: no centro as cores de trás veem-se nítidas (vidro limpo, tom baixo)");
+        }
         {   // Janelas de aplicação: o vidro só se refaz 150 ms depois de a janela parar
             L::WindowGlass wg;
             const bool idle = wg.wait() == -1;
