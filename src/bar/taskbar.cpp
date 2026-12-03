@@ -18,6 +18,7 @@
 // --icondebug: imprime no stderr, por janela, qual foi a fonte do ícone usada
 // (propriedade, ficheiro do tema ou substituto) — instrumentação de teste,
 // necessária para saber o que a barra escolheu sem inferir dos píxeis.
+#include <gio/gio.h>
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
 #include <X11/Xatom.h>
@@ -42,12 +43,15 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <map>
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <string>
 #include <thread>
@@ -287,12 +291,16 @@ bool blitEnsure(int box, BlitCache& cache) {
 void blitIcon(Drawable dst, const Image& glyph, int x, int y, int box, unsigned long bgPixel, BlitCache& cache=gIconBlit) {
     if (!glyph.ok() || !gVis.trueColor || !blitEnsure(box,cache)) return;
     // Sobre o vidro líquido o fundo muda píxel a píxel: lê-se do próprio vidro.
+    const bool vertical = barPos == "left" || barPos == "right";
     const bool overGlass = gLiquid.ready() && bgPixel == cBg && dst == gBarTarget;
     auto bgAt = [&](int px, int py) -> unsigned long {
-        if (!overGlass || py < 0 || py >= gLiquid.h) return bgPixel;
-        if (px >= gCaps.appsX && px - gCaps.appsX < gLiquid.w) return gLiquid.pixel(px - gCaps.appsX, py);
-        if (gLiquidStatus.ready() && px >= gCaps.statusX && px - gCaps.statusX < gLiquidStatus.w)
-            return gLiquidStatus.pixel(px - gCaps.statusX, py);
+        if (!overGlass) return bgPixel;
+        const int along = vertical ? py : px, cross = vertical ? px : py;
+        if (cross < 0 || cross >= barH) return bgPixel;
+        const int apps = along - gCaps.appsX, status = along - gCaps.statusX;
+        if (apps >= 0 && apps < gCaps.appsW) return vertical ? gLiquid.pixel(cross, apps) : gLiquid.pixel(apps, cross);
+        if (gLiquidStatus.ready() && status >= 0 && status < gCaps.statusW)
+            return vertical ? gLiquidStatus.pixel(cross, status) : gLiquidStatus.pixel(status, cross);
         return bgPixel;
     };
     for (int j = 0; j < box; ++j)
@@ -437,13 +445,14 @@ ClassHint classOf(Window w) {
     return out;
 }
 struct DesktopEntry {
-    std::string name, icon, exec, wmClass;
+    std::string name, icon, exec, wmClass, path, mime;
     bool ok = false;
 };
 bool readDesktopEntry(const std::string& path, DesktopEntry& entry) {
     FILE* f = fopen(path.c_str(), "r");
     if (!f) return false;
     entry = DesktopEntry{};
+    entry.path = path;
     char line[1024];
     bool inEntry = false;
     while (fgets(line, sizeof line, f)) {
@@ -465,14 +474,100 @@ bool readDesktopEntry(const std::string& path, DesktopEntry& entry) {
         if (!strcmp(s, "Name") && entry.name.empty()) entry.name = value;
         else if (!strcmp(s, "Icon") && entry.icon.empty()) entry.icon = value;
         else if (!strcmp(s, "Exec") && entry.exec.empty()) entry.exec = value;
+        else if (!strcmp(s, "MimeType")) entry.mime = value;
         else if (!strcmp(s, "StartupWMClass") && entry.wmClass.empty()) entry.wmClass = value;
     }
     fclose(f);
     entry.ok = !entry.icon.empty() || !entry.name.empty();
     return entry.ok;
 }
+std::array<std::string, 5> desktopDirs() {
+    const char* home = getenv("HOME") ? getenv("HOME") : "";
+    const char* xdg = getenv("XDG_DATA_HOME");
+    const std::string dataHome = (xdg && *xdg) ? xdg : (std::string(home) + "/.local/share");
+    return {dataHome + "/applications",
+                                 std::string(home) + "/.local/share/flatpak/exports/share/applications",
+                                 "/var/lib/flatpak/exports/share/applications",
+                                 "/usr/local/share/applications",
+                                 "/usr/share/applications"};
+}
+
+struct DockPin { DesktopEntry entry; Image glyph; int size = 0; };
+std::map<std::string, DockPin> dockPins;
+std::vector<std::string> pinnedIds;
+nigor_dock::Align dockAlign = nigor_dock::Align::Center;
+int dockIconSize = 40;
+bool dockSizeExplicit = false;
+bool dockModelDirty = true;
+long dockDesktop = 0, dockDesktops = 1;
+Window dockActive = None;
+std::map<Window, ClassHint> dockClasses;
+std::map<std::string, Window> dockRecent;
+std::vector<nigor_dock::DockItem> dockModel;
+
+
+std::string pinnedPath() {
+    return (std::filesystem::path(nigor_appearance::configPath()).parent_path() / "dock.list").string();
+}
+
+bool readDesktopId(const std::string& id, DesktopEntry& entry) {
+    for (const auto& dir : desktopDirs())
+        if (readDesktopEntry(dir + "/" + id, entry)) return !entry.exec.empty();
+    return false;
+}
+
+void loadPins() {
+    std::ifstream input(pinnedPath());
+    if (input) {
+        std::ostringstream contents;
+        contents << input.rdbuf();
+        pinnedIds = nigor_dock::parsePinned(contents.str());
+    } else {
+        std::string defaults = cfg("dock", "pinned_default");
+        if (defaults.empty()) {
+            DesktopEntry browser;
+            const char* id = readDesktopId("firefox.desktop", browser) ? "firefox.desktop" : "chromium.desktop";
+            pinnedIds = {"nigor-files.desktop", id, "xterm.desktop", "nigor-appcenter.desktop", "nigor-settings.desktop"};
+        } else {
+            std::replace(defaults.begin(), defaults.end(), ',', '\n');
+            pinnedIds = nigor_dock::parsePinned(defaults);
+        }
+    }
+    dockModelDirty = true;
+    dockPins.clear();
+    for (const auto& id : pinnedIds) {
+        DesktopEntry entry;
+        if (readDesktopId(id, entry)) dockPins.emplace(id, DockPin{std::move(entry), {}, 0});
+    }
+}
+
+bool savePins(const std::vector<std::string>& ids) {
+    const std::string path = pinnedPath();
+    std::error_code error;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), error);
+    if (error) return false;
+    std::string temp = path + ".XXXXXX";
+    const int fd = mkstemp(temp.data());
+    if (fd < 0) return false;
+    FILE* out = fdopen(fd, "w");
+    bool ok = out != nullptr;
+    if (out) {
+        for (const auto& id : ids)
+            if (fprintf(out, "%s\n", id.c_str()) < 0) ok = false;
+        if (fclose(out) != 0) ok = false;
+    } else close(fd);
+    if (ok && rename(temp.c_str(), path.c_str()) == 0) {
+        loadPins();
+        XChangeProperty(dpy, RootWindow(dpy, scr), XInternAtom(dpy, "_NIGOR_DOCK_PINS_CHANGED", False),
+                        XA_CARDINAL, 32, PropModeReplace, nullptr, 0);
+        return true;
+    }
+    unlink(temp.c_str());
+    return false;
+}
+
 struct AppInfo {
-    std::string name, icon;
+    std::string name, icon, id;
     bool ok = false;
 };
 // WM_CLASS -> ficheiro .desktop. Preferência: StartupWMClass exato, nome do
@@ -480,16 +575,11 @@ struct AppInfo {
 bool appInfoForClass(const ClassHint& hint, AppInfo& out) {
     const std::string cls = lower(hint.cls), inst = lower(hint.instance);
     if (cls.empty() && inst.empty()) return false;
-    const char* home = getenv("HOME") ? getenv("HOME") : "";
-    const char* xdg = getenv("XDG_DATA_HOME");
-    const std::string dataHome = (xdg && *xdg) ? xdg : (std::string(home) + "/.local/share");
-    const std::string dirs[4] = {dataHome + "/applications",
-                                 std::string(home) + "/.local/share/flatpak/exports/share/applications",
-                                 "/usr/local/share/applications",
-                                 "/usr/share/applications"};
     int best = 99;
     DesktopEntry found;
-    for (const std::string& dir : dirs) {
+    std::set<std::string> visited;
+    bool ambiguous = false;
+    for (const std::string& dir : desktopDirs()) {
         DIR* d = opendir(dir.c_str());
         if (!d) continue;
         std::vector<std::string> files;
@@ -502,8 +592,9 @@ bool appInfoForClass(const ClassHint& hint, AppInfo& out) {
         closedir(d);
         std::sort(files.begin(), files.end());
         for (const std::string& file : files) {
+            if (!visited.insert(file).second) continue;
             DesktopEntry entry;
-            if (!readDesktopEntry(dir + "/" + file, entry) || entry.icon.empty()) continue;
+            if (!readDesktopEntry(dir + "/" + file, entry)) continue;
             const std::string stem = lower(file.substr(0, file.size() - 8));
             const std::string argv0 = lower(baseName(firstToken(entry.exec)));
             const std::string wm = lower(entry.wmClass);
@@ -514,10 +605,13 @@ bool appInfoForClass(const ClassHint& hint, AppInfo& out) {
             if (rank < best) {
                 best = rank;
                 found = entry;
-            }
+                out.id = file;
+                ambiguous = false;
+            } else if (rank == best && rank < 99) ambiguous = true;
         }
     }
     if (best >= 99) return false;
+    if (ambiguous) out.id.clear();
     out.name = found.name;
     out.icon = found.icon;
     out.ok = true;
@@ -736,7 +830,14 @@ bool barHidden() {
 // ---- geometria das células de tarefa ----
 // Uma célula por aplicação: `wins` são as janelas do grupo (pela ordem da lista do
 // WM) e `win` a que um clique simples traz à frente.
-struct Cell { int x, w; Window win; std::vector<Window> wins; };
+struct Cell {
+    int x, w;
+    Window win;
+    std::vector<Window> wins;
+    std::string id, name;
+};
+std::vector<nigor_dock::DockItem> overflowItems;
+std::map<std::string, std::chrono::steady_clock::time_point> launching;
 std::vector<Cell> cells;
 
 // Agrupa índices de janelas pela chave da aplicação, pela ordem em que cada
@@ -949,16 +1050,19 @@ void launchDetached(const char* path, const char* argv0) {
 
 // Resolve the button in root coordinates at click time; no shell or guessed
 // resolution. The second invocation forwards these same data to the owner.
+bool verticalDock();
+int dockOffset();
+
 void launchAnchored(const char* path, const char* argv0, const HitBox& box) {
     XWindowAttributes attributes{};Window child=None;int x=0,y=0;
     if (!XGetWindowAttributes(dpy,barWin,&attributes) ||
-        !XTranslateCoordinates(dpy,barWin,RootWindow(dpy,scr),box.x,0,&x,&y,&child))return;
+        !XTranslateCoordinates(dpy,barWin,RootWindow(dpy,scr),verticalDock() ? dockOffset() : box.x,verticalDock() ? box.x : dockOffset(),&x,&y,&child))return;
     const auto sx=std::to_string(x),sy=std::to_string(y);
-    const auto sw=std::to_string(box.w),sh=std::to_string(attributes.height);
+    const auto sw=std::to_string(verticalDock() ? barH : box.w),sh=std::to_string(verticalDock() ? box.w : barH);
     const pid_t pid=fork();
     if(pid==0){
         execl(path,argv0,"--anchor",sx.c_str(),sy.c_str(),
-              sw.c_str(),sh.c_str(),barPos=="top"?"top":"bottom",(char*)nullptr);
+              sw.c_str(),sh.c_str(),barPos.c_str(),(char*)nullptr);
         _exit(127);
     }
 }
@@ -971,9 +1075,9 @@ void launchAnchoredMixer() { launchAnchored(NIGOR_MIXER_EXECUTABLE, "nigor-mixer
 void launchAnchoredNetwork() {
     XWindowAttributes attributes{};Window child=None;int x=0,y=0;
     if (!XGetWindowAttributes(dpy,barWin,&attributes) ||
-        !XTranslateCoordinates(dpy,barWin,RootWindow(dpy,scr),gWifiBox.x,0,&x,&y,&child))return;
+        !XTranslateCoordinates(dpy,barWin,RootWindow(dpy,scr),verticalDock() ? dockOffset() : gWifiBox.x,verticalDock() ? gWifiBox.x : dockOffset(),&x,&y,&child))return;
     const auto sx=std::to_string(x),sy=std::to_string(y);
-    const auto sw=std::to_string(gWifiBox.w),sh=std::to_string(attributes.height);
+    const auto sw=std::to_string(verticalDock() ? barH : gWifiBox.w),sh=std::to_string(verticalDock() ? gWifiBox.w : barH);
     int descriptors[2];
     if (pipe2(descriptors,O_CLOEXEC)!=0){
         fprintf(stderr,"nigor-bar: sem pipe para lançar nigor-network (errno %d: %s)\n",
@@ -990,7 +1094,7 @@ void launchAnchoredNetwork() {
     if(pid==0){
         close(descriptors[0]);
         execl(NIGOR_NETWORK_EXECUTABLE,"nigor-network","--anchor",sx.c_str(),sy.c_str(),
-              sw.c_str(),sh.c_str(),barPos=="top"?"top":"bottom",(char*)nullptr);
+              sw.c_str(),sh.c_str(),barPos.c_str(),(char*)nullptr);
         const int failure=errno;
         const ssize_t sent=write(descriptors[1],&failure,sizeof failure);
         (void)sent;
@@ -1185,10 +1289,29 @@ void paintTip() {
     tipPaintAt = std::chrono::steady_clock::now();
 }
 
+bool dockTooltips = true, dockPreviews = true, dockMagnify = true, dockNeighbours = true;
+double dockScale = 1.6, dockPower = 0, dockPointer = -1;
+int dockMotionMs = 160;
+auto dockMotion = nigor_appearance::Motion::Normal;
+std::chrono::steady_clock::time_point dockLastFrame{};
+std::chrono::steady_clock::time_point dockReorderStart{};
+std::map<std::string, int> dockPriorCentres;
+Window nameTip = None;
+std::string shownName;
+int dockExtra() {
+    return gSurf.argb && dockMagnify && dockMotion != nigor_appearance::Motion::Off ?
+           int(std::ceil((dockScale - 1) * dockIconSize)) : 0;
+}
+int dockOffset() { return barPos == "bottom" || barPos == "right" ? dockExtra() : 0; }
+bool verticalDock();
+std::pair<int, int> dockPopup(int axis, int w, int h, int gap);
+
 void openTip(int index) {
     using namespace nigor_appearance;
+    if (nameTip) XUnmapWindow(dpy, nameTip);
+    shownName.clear();
     tipWins = cells[(size_t)index].wins;
-    if (tipWins.empty()) tipWins = {cells[(size_t)index].win};
+    if (tipWins.empty()) { closeTip(); return; }
     std::vector<double> aspects;
     for (const Window w : tipWins) {
         XWindowAttributes wa{};
@@ -1205,9 +1328,8 @@ void openTip(int index) {
         const auto [cx, cw] = g.cards[i];
         tipCards.push_back({cx, s2, cw, headH + g.thumbH + s2 * 2, tipWins[i], cx + cw - s1 - cs, s2 + (headH - cs) / 2, cs});
     }
-    int x = cells[(size_t)index].x + cells[(size_t)index].w / 2 - tipW / 2;
-    x = std::clamp(x, 4, std::max(4, screenW - tipW - 4)) + barX;
-    const int y = barY + (barPos == "top" ? barH + 6 : screenH - barH - tipH - 6);
+    const auto& cell = cells[(size_t)index];
+    const auto [x, y] = dockPopup(cell.x + cell.w / 2, tipW, tipH, dockExtra() + 6);
     if (!tipWin) {
         XSetWindowAttributes attr{};
         attr.override_redirect = True;
@@ -1233,26 +1355,63 @@ void openTip(int index) {
     paintTip();
 }
 
+void closeNameTip() {
+    if (!shownName.empty()) XUnmapWindow(dpy, nameTip);
+    shownName.clear();
+}
+
+void showNameTip(const Cell& cell) {
+    if (cell.name.empty() || cell.name == shownName) return;
+    const int h = font.height() + 14;
+    const int w = std::min(screenW - 8, textW(cell.name) + 22);
+    const auto [x, y] = dockPopup(cell.x + cell.w / 2, w, h, dockExtra() + 5);
+    if (!nameTip) {
+        XSetWindowAttributes attr{};
+        attr.override_redirect = True;
+        nameTip = nigor_glass::create(dpy, RootWindow(dpy, scr), x, y, w, h, gSurf, attr, CWOverrideRedirect);
+        XShapeCombineRectangles(dpy, nameTip, ShapeInput, 0, 0, nullptr, 0, ShapeSet, Unsorted);
+        XStoreName(dpy, nameTip, "NigorOS Nome da aplicação");
+    }
+    XMoveResizeWindow(dpy, nameTip, x, y, w, h);
+    XMapRaised(dpy, nameTip);
+    XSetForeground(dpy, gc, cRaised);
+    XFillRectangle(dpy, nameTip, gc, 0, 0, w, h);
+    XSetForeground(dpy, gc, cText);
+    nigor_text::draw(dpy, nameTip, gc, font, 11, nigor_text::baseline(0, h, font),
+                     nigor_text::fit(dpy, font, cell.name, w - 22));
+    shownName = cell.name;
+}
+
 // Chamado quando muda o botão sob o rato (-1 = nenhum).
 void updateTooltip(int index) {
+    closeNameTip();
     if (index >= 0 && index < (int)cells.size()) {
         tipWanted = index;
         tipHoverAt = std::chrono::steady_clock::now();
-        if (tipShown >= 0) openTip(index);   // já aberta: segue o rato sem esperar
+        if (tipShown >= 0) closeTip();
     } else {
         tipWanted = -1;
         tipLeaveAt = std::chrono::steady_clock::now();
         if (index < -1) closeTip();          // -2: fechar já (lista do grupo, barra escondida)
     }
 }
-bool tipActive() { return tipWanted >= 0 || tipShown >= 0; }
+bool tipActive() {
+    if (tipShown >= 0) return true;
+    if (tipWanted < 0 || tipWanted >= (int)cells.size()) return false;
+    return (dockTooltips && shownName.empty()) || (dockPreviews && !cells[tipWanted].wins.empty());
+}
 // Batimento do ciclo da barra: atrasos de abrir/fechar e imagem ao vivo.
 void tipTick() {
     using clock = std::chrono::steady_clock;
     const auto now = clock::now();
-    if (tipShown < 0 && tipWanted >= 0 && tipWanted < (int)cells.size() &&
-        now - tipHoverAt >= std::chrono::milliseconds(350))
-        openTip(tipWanted);
+    if (tipShown < 0 && tipWanted >= 0 && tipWanted < (int)cells.size()) {
+        const auto& cell = cells[(size_t)tipWanted];
+        const auto elapsed = now - tipHoverAt;
+        if (dockPreviews && !cell.wins.empty() && elapsed >= std::chrono::milliseconds(700))
+            openTip(tipWanted);
+        else if (dockTooltips && elapsed >= std::chrono::milliseconds(400))
+            showNameTip(cell);
+    }
     else if (tipShown >= 0 && tipWanted < 0 && !tipPointerIn && now - tipLeaveAt >= std::chrono::milliseconds(300))
         closeTip();
     else if (tipShown >= 0 && now - tipPaintAt >= std::chrono::milliseconds(500))
@@ -1316,44 +1475,72 @@ bool tipEvent(const XEvent& ev) {
 // desenha nem recebe cliques (vão para o que está por baixo). Com vidro (ARGB ou líquido) o
 // recorte é o retângulo de cada cápsula, para a sombra exterior caber; no sólido sem compositor,
 // a própria pílula. Só refaz quando a geometria muda.
-void applyCapsuleShape(int m) {
-    static std::array<int, 6> applied{-1, -1, -1, -1, -1, -1};
-    const bool pill = !gSurf.argb && !gSurf.liquid;
-    const std::array<int, 6> want{gCaps.appsX, gCaps.appsW, gCaps.statusX, gCaps.statusW, barH, pill ? m : -1};
-    if (want == applied || screenW <= 0 || barH <= 0) return;
-    applied = want;
-    const Pixmap mask = XCreatePixmap(dpy, barWin, (unsigned)screenW, (unsigned)barH, 1);
-    GC mgc = XCreateGC(dpy, mask, 0, nullptr);
-    XSetForeground(dpy, mgc, 0);
-    XFillRectangle(dpy, mask, mgc, 0, 0, (unsigned)screenW, (unsigned)barH);
-    XSetForeground(dpy, mgc, 1);
-    for (const auto [cx, cw] : {std::pair{gCaps.appsX, gCaps.appsW}, std::pair{gCaps.statusX, gCaps.statusW}}) {
-        if (cw <= 0) continue;
-        if (!pill) { XFillRectangle(dpy, mask, mgc, cx, 0, (unsigned)cw, (unsigned)barH); continue; }
-        const int h = barH - 2 * m, d = h;
-        if (cw - 2 * m <= d) { XFillArc(dpy, mask, mgc, cx + m, m, (unsigned)(cw - 2 * m), (unsigned)h, 0, 360 * 64); continue; }
-        XFillArc(dpy, mask, mgc, cx + m, m, (unsigned)d, (unsigned)d, 0, 360 * 64);
-        XFillArc(dpy, mask, mgc, cx + cw - m - d, m, (unsigned)d, (unsigned)d, 0, 360 * 64);
-        XFillRectangle(dpy, mask, mgc, cx + m + d / 2, m, (unsigned)(cw - 2 * m - d), (unsigned)h);
+bool verticalDock() { return barPos == "left" || barPos == "right"; }
+int dockAxis(int x, int y) { return verticalDock() ? y : x; }
+int dockCross(int x, int y) { return (verticalDock() ? x : y) - dockOffset(); }
+
+std::pair<int, int> dockPopup(int axis, int w, int h, int gap) {
+    if (verticalDock()) {
+        const int x = barPos == "left" ? barX + barH + gap : barX + screenW - barH - w - gap;
+        return {x, barY + std::clamp(axis - h / 2, 4, std::max(4, screenH - h - 4))};
     }
-    XShapeCombineMask(dpy, barWin, ShapeBounding, 0, 0, mask, ShapeSet);
-    XShapeCombineMask(dpy, barWin, ShapeInput, 0, 0, mask, ShapeSet);
+    const int x = barX + std::clamp(axis - w / 2, 4, std::max(4, screenW - w - 4));
+    return {x, barY + (barPos == "top" ? barH + gap : screenH - barH - h - gap)};
+}
+
+void applyCapsuleShape(int m) {
+    static std::array<int, 10> applied{};
+    const bool pill = !gSurf.argb;
+    const bool vertical = verticalDock();
+    const int width = vertical ? barH : screenW, height = vertical ? screenH : barH;
+    const std::array<int, 10> want{gCaps.appsX, gCaps.appsW, gCaps.statusX, gCaps.statusW,
+                                  width, height, pill ? m : -1, vertical, dockExtra(), dockOffset()};
+    if (want == applied) return;
+    applied = want;
+    const Pixmap mask = XCreatePixmap(dpy, barWin, width, height, 1);
+    const GC mgc = XCreateGC(dpy, mask, 0, nullptr);
+    XSetForeground(dpy, mgc, 0);
+    XFillRectangle(dpy, mask, mgc, 0, 0, width, height);
+    for (const auto& [start, length] : {std::pair{gCaps.appsX, gCaps.appsW}, std::pair{gCaps.statusX, gCaps.statusW}}) {
+        const int inset = pill ? m : 0;
+        if (length <= 2 * inset || barH <= 2 * inset) continue;
+        const int x = (vertical ? 0 : start) + inset, y = (vertical ? start : 0) + inset;
+        const int w = (vertical ? barH : length) - 2 * inset, h = (vertical ? length : barH) - 2 * inset;
+        if (pill) ember::rounded(dpy, mask, mgc, x, y, w, h, std::min(w, h) / 2, 1);
+        else { XSetForeground(dpy, mgc, 1); XFillRectangle(dpy, mask, mgc, x, y, w, h); }
+    }
+    if (dockExtra()) {
+        std::vector<XRectangle> bounds;
+        if (gCaps.appsW > 0) {
+            const int start = std::max(0, gCaps.appsX - dockExtra());
+            const int end = std::min(vertical ? screenH : screenW, gCaps.appsX + gCaps.appsW + dockExtra());
+            bounds.push_back({short(vertical ? 0 : start), short(vertical ? start : 0),
+                              (unsigned short)(vertical ? barH + dockExtra() : end - start),
+                              (unsigned short)(vertical ? end - start : barH + dockExtra())});
+        }
+        if (gCaps.statusW > 0)
+            bounds.push_back({short(vertical ? dockOffset() : gCaps.statusX), short(vertical ? gCaps.statusX : dockOffset()),
+                              (unsigned short)(vertical ? barH : gCaps.statusW), (unsigned short)(vertical ? gCaps.statusW : barH)});
+        XShapeCombineRectangles(dpy, barWin, ShapeBounding, 0, 0, bounds.data(), (int)bounds.size(), ShapeSet, Unsorted);
+    } else XShapeCombineMask(dpy, barWin, ShapeBounding, 0, 0, mask, ShapeSet);
+    XShapeCombineMask(dpy, barWin, ShapeInput, vertical ? dockOffset() : 0, vertical ? 0 : dockOffset(), mask, ShapeSet);
     XFreeGC(dpy, mgc);
     XFreePixmap(dpy, mask);
 }
 
 void drawBar() {
-    refreshBarLayout();
-    const int pad = gBar.pad, sh = barH - 2 * pad;
-    (void)sh;
+    const int pad = gBar.pad;
+    const bool vertical = verticalDock();
+    const int axisLen = vertical ? screenH : screenW;
+    const int width = vertical ? barH : screenW, height = vertical ? screenH : barH;
     // Todo o desenho vai primeiro para um buffer fora do ecrã e só no fim é
     // copiado de uma vez. Sem isto, o XClearWindow e o reenchimento davam um
     // flash visível sempre que a barra redesenhava.
-    const Drawable target = XCreatePixmap(dpy, barWin, screenW, barH, (unsigned)gSurf.depth);
+    const Drawable target = XCreatePixmap(dpy, barWin, width, height, (unsigned)gSurf.depth);
     gBarTarget = target;
     // Fora das cápsulas: transparente (ARGB) ou cortado pelo recorte XShape (applyCapsuleShape).
     XSetForeground(dpy, gc, gSurf.argb ? 0 : cBg);
-    XFillRectangle(dpy, target, gc, 0, 0, screenW, barH);
+    XFillRectangle(dpy, target, gc, 0, 0, width, height);
 
     // ---- 1. medir a cápsula de estado (leituras da direita) ----
     char buf[64];
@@ -1429,78 +1616,114 @@ void drawBar() {
     }
     const int m = liquidInset();                       // margem do vidro dentro de cada cápsula
     const int statusPad = m + (barH - 2 * m) / 3;      // longe da curva da ponta
-    const int statusW = 2 * statusPad + statusContent + (mediaW ? mediaW + gBar.glyphGap : 0);
+    const int statusRow = std::max(24, barH / 2);
+    const int statusRows = 2 + !clock.empty() + gBattery.present + trayShown + gSecurityIcon.ok() + 3 * !gPlaying.bus.empty();
+    const int statusW = vertical ? std::min(axisLen * 3 / 4, 2 * statusPad + statusRows * statusRow) :
+                                  2 * statusPad + statusContent + (mediaW ? mediaW + gBar.glyphGap : 0);
 
     // ---- 2. medir a cápsula das aplicações ----
     cells.clear();
-    const long desktop = readCardinal(RootWindow(dpy, scr), aCurDesktop, 0);
-    const long desktops = readCardinal(RootWindow(dpy, scr), aNumDesktops, 1);
-    std::vector<Window> clients;
-    for (const Window w : clientList())   // sem _NET_WM_DESKTOP (ou -1 = todas) aparece sempre
-        if (const long d = readCardinal(w, aWmDesktop, -1); d < 0 || d == desktop || d == 0xFFFFFFFF)
-            clients.push_back(w);
-    const Window act = activeWindow();
-    syncIconSubscriptions(clients);
-    pruneWindowIcons(clients);
-    // As células ficam dentro do vidro, longe do rebordo (em todos os materiais: as cápsulas flutuam).
-    const int inset = std::max(gBar.cellInset, m + 3), cellCh = barH - 2 * inset;
-    const int iconPx = std::max(8, cellCh - 2 * std::max(2, gBar.cellGap / 2));
-    std::vector<std::string> appKeys;
-    for (const Window w : clients) {
-        const ClassHint hint = classOf(w);
-        appKeys.push_back(lower(hint.cls.empty() ? hint.instance : hint.cls));
+    if (dockModelDirty) {
+        dockModelDirty = false;
+        const Window root = RootWindow(dpy, scr);
+        dockDesktop = readCardinal(root, aCurDesktop, 0);
+        dockDesktops = readCardinal(root, aNumDesktops, 1);
+        dockActive = activeWindow();
+        const auto allWindows = clientList();
+        std::vector<Window> clients;
+        std::vector<std::pair<Window, std::string>> windowApps;
+        dockClasses.clear();
+        for (const Window win : allWindows) {
+            const long desktop = readCardinal(win, aWmDesktop, -1);
+            if (desktop >= 0 && desktop != dockDesktop && desktop != 0xFFFFFFFF) continue;
+            clients.push_back(win);
+            const auto hint = classOf(win);
+            dockClasses.emplace(win, hint);
+            AppInfo info;
+            lookupAppInfo(hint, info);
+            const std::string cls = lower(hint.cls.empty() ? hint.instance : hint.cls);
+            const auto id = !info.id.empty() ? info.id : !cls.empty() ? "wm:" + cls : "win:" + std::to_string(win);
+            windowApps.emplace_back(win, id);
+            if (win == dockActive) dockRecent[id] = win;
+        }
+        const std::set<Window> live(allWindows.begin(), allWindows.end());
+        std::erase_if(dockRecent, [&](const auto& app) { return !live.count(app.second); });
+        syncIconSubscriptions(allWindows);
+        pruneWindowIcons(clients);
+        std::vector<std::string> availablePins;
+        for (const auto& id : pinnedIds)
+            if (dockPins.count(id)) availablePins.push_back(id);
+        dockModel = nigor_dock::dockItems(availablePins, windowApps);
     }
-    const auto groups = groupByApp(appKeys);
+    const auto& items = dockModel;
+    const auto act = dockActive;
+    const auto desktop = dockDesktop, desktops = dockDesktops;
+    const int inset = std::max(gBar.cellInset, m + 3), cellCh = barH - 2 * inset;
     const std::string where = desktops > 1 ? std::to_string(desktop + 1) + "/" + std::to_string(desktops) : "";
-    const int whereW = where.empty() ? 0 : textW(where) + gBar.cellGap * 2;
-    // Só o emblema: um círculo. Com células: o último botão fica tão longe da ponta como o emblema.
-    const int appsW = groups.empty() ? std::max(barH, gBar.startW + whereW)
-                    : gBar.startW + gBar.cellGap + whereW + (int)groups.size() * (cellCh + gBar.cellGap) - gBar.cellGap + inset;
+    const int whereW = where.empty() ? 0 : vertical ? font.height() + gBar.cellGap : textW(where) + gBar.cellGap * 2;
+    const int margin = std::max(0, 10 - m);
+    const int chrome = gBar.startW + whereW + inset;
+    const int limit = std::min(axisLen * 9 / 10, axisLen - statusW - 2 * margin - 12);
+    int shown = 0;
+    const int cw = nigor_dock::fitIcon((int)items.size(), std::min(dockIconSize + 4, cellCh),
+                                      gBar.cellGap, limit - chrome, shown);
+    const int iconPx = std::max(8, std::min(dockIconSize, cw - 4));
+    overflowItems.assign(items.begin() + (shown < (int)items.size() && shown > 0 ? shown - 1 : shown), items.end());
+    const int appsW = std::max(barH, chrome + shown * (cw + gBar.cellGap));
 
     // ---- 3. posicionar: aplicações ao centro do ecrã inteiro, estado no canto ----
-    gCaps = nigor_dock::layoutCapsules(screenW, appsW, statusW, std::max(0, 10 - m), 12, nigor_dock::Align::Center);
+    gCaps = nigor_dock::layoutCapsules(axisLen, appsW, statusW, margin, 12, dockAlign);
 
     // ---- 4. fundo de cada cápsula ----
     if (gSurf.liquid) {
         // Cada cápsula refrata o papel de parede que tem por trás (refeita só quando muda de
         // sítio, de tamanho ou de papel de parede). A superfície do componente Spotlight.
         const int wy = barY + (barPos == "top" ? 0 : screenH - barH);
-        const auto tokens = nigor_appearance::tokens(nigor_appearance::light());
-        auto glass = [&](nigor_liquid::Glass& g, int& builtX, int x, int w) {
-            if (!gLiquidStale && g.w == w && g.h == barH && builtX == x) return;
-            nigor_liquid::Params lp = nigor_liquid::preset(nigor_liquid::Material::Spotlight);
+        const int wx = barX + (barPos == "right" ? screenW - barH : 0);
+        auto glass = [&](nigor_liquid::Glass& g, int& builtX, int pos, int length) {
+            const int w = vertical ? barH : length, h = vertical ? length : barH;
+            if (w <= 0 || h <= 0) { g = {}; return; }
+            if (!gLiquidStale && g.w == w && g.h == h && builtX == pos) return;
+            auto lp = nigor_liquid::preset(nigor_liquid::Material::Spotlight);
             lp.inset = m;
             lp.radius = (barH - 2 * lp.inset) / 2.0;
             lp.bezel = std::min(lp.bezel, lp.radius);
-            nigor_liquid::Image back = nigor_liquid::wallpaper(dpy, scr, barX + x, wy, w, barH);
-            if (back.px.empty()) back = {w, barH, std::vector<uint32_t>((size_t)w * barH, pixelToRgb(cBg))};
+            auto back = nigor_liquid::wallpaper(dpy, scr, vertical ? wx : barX + pos,
+                                                vertical ? barY + pos : wy, w, h);
+            if (back.px.empty()) back = {w, h, std::vector<uint32_t>((size_t)w * h, pixelToRgb(cBg))};
+            const auto tokens = nigor_appearance::tokens(nigor_appearance::light());
             nigor_liquid::build(g, std::move(back), lp, tokens, gSurf.argb);
-            builtX = x;
+            // O rebordo Spotlight é estático. Só a gota e a luz mudam depois disto.
+            nigor_liquid::light(g);
+            g.base = g.out;
+            builtX = pos;
         };
         glass(gLiquid, gLiquidX, gCaps.appsX, gCaps.appsW);
         glass(gLiquidStatus, gLiquidStatusX, gCaps.statusX, gCaps.statusW);
         gLiquidStale = false;
-        cMuted = hexColor(gLiquid.dim.c_str(), cText);
+        if (gLiquid.ready()) cMuted = hexColor(gLiquid.dim.c_str(), cText);
     }
     if (gLiquid.ready()) {   // Liquid Glass: rebordo, gota sob a janela ativa e feixe do ponteiro
         nigor_liquid::restore(gLiquid);
-        nigor_liquid::light(gLiquid, 1.0, gPointerX - gCaps.appsX, gPointerY);
         if (gDropTarget >= 0 && gDrop.toX >= 0) {
             const int dh = barH - 2 * inset;
             double sx = 1, sy = 1;
             if (gSurf.animate) nigor_liquid::squash(gDrop.tSquash, sx, sy);
-            nigor_liquid::drop(gLiquid, gDrop.x(), inset, gDrop.w(), dh, gSpot, sx, sy);
+            if (vertical) nigor_liquid::drop(gLiquid, inset, gDrop.x(), dh, gDrop.w(), gSpot, sy, sx);
+            else nigor_liquid::drop(gLiquid, gDrop.x(), inset, gDrop.w(), dh, gSpot, sx, sy);
         }
-        if (gSurf.animate) nigor_liquid::beam(gLiquid, gLight, gSpot, (int)gLiquid.p.inset);
-        nigor_liquid::put(dpy, target, gc, gLiquid, gSurf.visual, gSurf.depth, gCaps.appsX, 0);
-        nigor_liquid::restore(gLiquidStatus);
-        nigor_liquid::light(gLiquidStatus, 1.0, gPointerX - gCaps.statusX, gPointerY);
-        nigor_liquid::put(dpy, target, gc, gLiquidStatus, gSurf.visual, gSurf.depth, gCaps.statusX, 0);
+        if (gSurf.animate && !vertical) nigor_liquid::beam(gLiquid, gLight, gSpot, (int)gLiquid.p.inset);
+        nigor_liquid::put(dpy, target, gc, gLiquid, gSurf.visual, gSurf.depth, vertical ? 0 : gCaps.appsX, vertical ? gCaps.appsX : 0);
+        nigor_liquid::put(dpy, target, gc, gLiquidStatus, gSurf.visual, gSurf.depth, vertical ? 0 : gCaps.statusX, vertical ? gCaps.statusX : 0);
     } else {
         // Sólido ou translúcido do picom: a mesma pílula, com o fio de luz em cima.
         const int r = (barH - 2 * m) / 2;
         for (const auto [cx, cw] : {std::pair{gCaps.appsX, gCaps.appsW}, std::pair{gCaps.statusX, gCaps.statusW}}) {
             if (cw <= 2 * m) continue;
+            if (vertical) {
+                ember::rounded(dpy, target, gc, m, cx + m, barH - 2 * m, cw - 2 * m, r, cBg);
+                continue;
+            }
             ember::rounded(dpy, target, gc, cx + m, m, cw - 2 * m, barH - 2 * m, r, cBg);
             if (gSurf.argb) nigor_glass::rim(dpy, target, gc, gSurf, gTint.c_str(), cx + m + r, m, cw - 2 * m - 2 * r, std::max(4, barH / 7));
             else { XSetForeground(dpy, gc, cSheen); XDrawLine(dpy, target, gc, cx + m + r, m, cx + cw - m - r, m); }
@@ -1512,11 +1735,12 @@ void drawBar() {
         const int d = barH - 2 * m;
         const int box = std::max(8, d * 62 / 100);
         const Image fitted = fitToBox(gStartLogo, box);
-        blitIcon(target, fitted, gCaps.appsX + m + (d - box) / 2, m + (d - box) / 2, box, cBg);
+        const int offset = m + (d - box) / 2;
+        blitIcon(target, fitted, offset + (vertical ? 0 : gCaps.appsX), offset + (vertical ? gCaps.appsX : 0), box, cBg);
     } else {
-        ember::mark(dpy,target,gc,gCaps.appsX+pad+2,barH/2-8,cRibbonHi);
+        ember::mark(dpy,target,gc,vertical ? barH/2-8 : gCaps.appsX+pad+2,barH/2-8+(vertical ? gCaps.appsX : 0),cRibbonHi);
         XSetForeground(dpy,gc,cText);
-        nigor_text::draw(dpy,target,gc,font,gCaps.appsX+gBar.labelX,nigor_text::baseline(0,barH,font),"NigorOS");
+        if (!vertical) nigor_text::draw(dpy,target,gc,font,gCaps.appsX+gBar.labelX,nigor_text::baseline(0,barH,font),"NigorOS");
     }
 
     // ---- 5. células das aplicações ----
@@ -1526,63 +1750,100 @@ void drawBar() {
     if (!where.empty()) {
         // Indicador da área: "2/4", logo a seguir ao emblema.
         XSetForeground(dpy, gc, cMuted);
-        nigor_text::draw(dpy, target, gc, font, x, nigor_text::baseline(0, barH, font), where);
+        nigor_text::draw(dpy, target, gc, font, vertical ? (barH-textW(where))/2 : x,
+                         vertical ? x + font.ascent : nigor_text::baseline(0, barH, font), where);
         x += whereW;
     }
+    std::vector<int> nominalCenters;
+    for (int i = 0; i < shown; ++i) nominalCenters.push_back(x + i * (cw + gBar.cellGap) + cw / 2);
+    std::vector<double> drawCenters;
+    const double scale = gSurf.argb ? dockScale : std::min(dockScale, 1.15);
+    const auto scales = nigor_dock::magnify(nominalCenters, cw + gBar.cellGap, dockPointer,
+        1 + dockPower * (scale - 1), dockNeighbours, drawCenters);
+    const int reorderMs = nigor_appearance::motionMs(180, dockMotion);
+    double rearrange = 1;
+    if (!dockPriorCentres.empty() && reorderMs > 0) {
+        const double elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - dockReorderStart).count();
+        rearrange = nigor_appearance::easeOutCubic(elapsed / reorderMs);
+    }
+    if (rearrange >= 1) dockPriorCentres.clear();
+    struct EnlargedIcon { Image glyph; int x, y, size; };
+    std::vector<EnlargedIcon> enlarged;
     double dropTarget = -1;
-    for (size_t index = 0; index < groups.size(); ++index) {
-        std::vector<Window> wins;
-        for (const size_t i : groups[index]) wins.push_back(clients[i]);
-        // Representante: a janela ativa, se for deste grupo; senão a mais recente.
+    for (int index = 0; index < shown; ++index) {
+        const auto& item = items[index];
+        const bool overflow = index == shown - 1 && !overflowItems.empty();
+        const auto wins = overflow ? std::vector<Window>{} : item.wins;
         const bool active = std::find(wins.begin(), wins.end(), act) != wins.end();
-        const Window w = active ? act : wins.back();
+        const auto recent = dockRecent.find(item.id);
+        Window w = active ? act : wins.empty() ? None : wins.back();
+        if (!active && recent != dockRecent.end() && std::find(wins.begin(), wins.end(), recent->second) != wins.end())
+            w = recent->second;
+        const std::string id = overflow ? "" : item.id;
         std::string appName;
-        const Image glyph = glyphForWindow(w, classOf(w), iconPx, appName);
-        const int cw = cellCh;   // botões quadrados: tamanho uniforme
-        if (x + cw > gCaps.appsX + gCaps.appsW - inset) break;   // ecrã estreito: a cápsula encolheu
+        Image glyph;
+        if (w != None) {
+            launching.erase(id);
+            glyph = glyphForWindow(w, dockClasses.at(w), iconPx, appName);
+        } else if (auto pin = dockPins.find(id); pin != dockPins.end()) {
+            auto& data = pin->second;
+            appName = data.entry.name;
+            if (data.size != iconPx) {
+                Image image;
+                const auto path = iconFileForName(data.entry.icon, iconPx);
+                data.glyph = loadImageFile(path, image) ? fitToBox(image, iconPx) : Image{};
+                data.size = iconPx;
+            }
+            glyph = data.glyph;
+        }
+        if (appName.empty()) appName = overflow ? "Mais aplicações" : w != None ? windowName(w) : id;
+        if (x + cw > gCaps.appsX + gCaps.appsW - inset) break;
         const bool hovered = ((int)index == hoverIndex);
         // Com vidro líquido a célula ativa não tem fundo próprio: é a gota (desenhada no vidro).
         const bool dropCell = active && gLiquid.ready();
         if (dropCell) { dropTarget = x - gCaps.appsX; gDropW = cw; }   // coordenadas do vidro
         const unsigned long fill = (active || hovered) && !dropCell ? cRaised : cBg;
         if ((active || hovered) && !dropCell) {
-            ember::rounded(dpy,target,gc,x,inset,cw,cellCh,nigor_appearance::r1,fill);
+            ember::rounded(dpy,target,gc,vertical ? inset : x,vertical ? x : inset,vertical ? cellCh : cw,vertical ? cw : cellCh,nigor_appearance::r1,fill);
             XSetForeground(dpy, gc, cSheen);
-            XDrawLine(dpy, target, gc, x + nigor_appearance::r1, inset,
+            if (!vertical) XDrawLine(dpy, target, gc, x + nigor_appearance::r1, inset,
                       x + cw - nigor_appearance::r1 - 1, inset);
         }
-        if (active && !dropCell) {
-            // A fita: 3 px na base da barra, corpo no acento e fio especular por cima.
-            const int rx0 = x + nigor_appearance::s1, rw = std::max(1, cw - 2 * nigor_appearance::s1);
-            XSetForeground(dpy, gc, cRibbon);
-            XFillRectangle(dpy, target, gc, rx0, barH - inset, rw, 3);   // dentro da pílula
-            XSetForeground(dpy, gc, cRibbonHi);
-            XDrawLine(dpy, target, gc, rx0, barH - inset, rx0 + rw - 1, barH - inset);
-        }
-        const int ix = x + (cw - iconPx) / 2, iy = inset + (cellCh - iconPx) / 2;
-        if (wins.size() > 1) {
-            // Grupo: duas lâminas atrás do ícone, como cartas empilhadas.
-            XSetForeground(dpy, gc, cOutline);
-            for (int k = 1; k <= 2; ++k)
-                XDrawLine(dpy, target, gc, ix + iconPx + k * 2, iy + k * 2,
-                          ix + iconPx + k * 2, iy + iconPx - 2);
-        }
-        if (glyph.ok())
-            blitIcon(target, glyph, ix, iy, iconPx, fill);
-        else
-            drawFallbackGlyph(target, ix, iy, iconPx, active ? cText : cMuted, fill);
-        if (wins.size() > 1) {
-            // Número de janelas, num pequeno círculo no canto superior direito.
-            const std::string n = wins.size() > 9 ? "9+" : std::to_string(wins.size());
-            const int bw = std::max(textW(n) + 6, font.height() * 3 / 4);
-            const int bh = font.height() * 3 / 4;
-            const int bx = x + cw - bw, by = inset;
-            ember::rounded(dpy, target, gc, bx, by, bw, bh, bh / 2, cRibbon);
+        const int scaled = overflow ? iconPx : std::max(iconPx, 2 * int(std::lround(iconPx * scales[index] / 2)));
+        double destination = drawCenters[index];
+        if (const auto previous = dockPriorCentres.find(id); previous != dockPriorCentres.end())
+            destination = previous->second + rearrange * (destination - previous->second);
+        const int center = std::clamp(int(std::lround(destination)), scaled / 2, std::max(scaled / 2, axisLen - scaled / 2));
+        const int along = center - scaled / 2;
+        const int cross = (barH - scaled) / 2 + (scaled - iconPx) / 2 *
+            (barPos == "bottom" || barPos == "right" ? -1 : 1);
+        const int ix = vertical ? cross : along, iy = vertical ? along : cross;
+        if (overflow) {
             XSetForeground(dpy, gc, cText);
-            nigor_text::draw(dpy, target, gc, font, bx + (bw - textW(n)) / 2,
-                             nigor_text::baseline(by, bh, font), n);
+            nigor_text::draw(dpy, target, gc, font, vertical ? (barH - textW("»")) / 2 : x + (cw - textW("»")) / 2,
+                             vertical ? nigor_text::baseline(x, cw, font) : nigor_text::baseline(0, barH, font), "»");
+        } else if (glyph.ok()) {
+            if (dockExtra() && scaled > iconPx)
+                enlarged.push_back({fitToBox(glyph, scaled), ix + (vertical ? dockOffset() : 0),
+                                    iy + (vertical ? 0 : dockOffset()), scaled});
+            else blitIcon(target, scaled == iconPx ? glyph : fitToBox(glyph, scaled), ix, iy, scaled, fill);
+        } else {
+            drawFallbackGlyph(target, ix, iy, scaled, active ? cText : cMuted, fill);
         }
-        cells.push_back({x, cw, w, wins});
+        const auto pending = launching.find(id);
+        const bool pulse = pending != launching.end() && (dockMotion == nigor_appearance::Motion::Off ||
+            std::chrono::duration_cast<std::chrono::milliseconds>(pending->second - std::chrono::steady_clock::now()).count() % 600 > 300);
+        if (w != None || pulse) {
+            XSetForeground(dpy, gc, cRibbonHi);
+            const int size = active ? 14 : 4;
+            if (vertical) {
+                const int edge = barPos == "left" ? barH - m - 5 : m + 2;
+                ember::rounded(dpy, target, gc, edge, x + (cw - size) / 2, active ? 3 : 4, size, 2, cRibbonHi);
+            } else ember::rounded(dpy, target, gc, x + (cw - size) / 2, barH - inset - 2, size, active ? 3 : 4, 2, cRibbonHi);
+        }
+        const int hit = std::max(cw, scaled);
+        cells.push_back({center - hit / 2, hit, w, wins, id, appName});
         x += cw + gBar.cellGap;
     }
     // A gota vai para a célula ativa no próximo passo da mola; sem janela ativa, desaparece.
@@ -1593,20 +1854,56 @@ void drawBar() {
     }
     if (!gPointerIn)   // em repouso, a luz fica sobre a gota a meia força (sem janela ativa, apaga-se)
         gLight.target(dropTarget >= 0 ? dropTarget + gDropW / 2 : gLight.gx, barH / 2.0, dropTarget >= 0 ? 0.5 : 0);
-    if (cells.empty()) {
-        XDeleteProperty(dpy, barWin, aCells);
-    } else {
-        std::vector<unsigned long> layout;
-        layout.reserve(cells.size() * 2);
-        for (const Cell& c : cells) {
-            layout.push_back((unsigned long)c.x);
-            layout.push_back((unsigned long)c.w);
-        }
+    static std::vector<unsigned long> publishedCells;
+    static bool publishedOnce = false;
+    std::vector<unsigned long> layout;
+    layout.reserve(cells.size() * 2);
+    for (const auto& cell : cells) {
+        layout.push_back((unsigned long)cell.x);
+        layout.push_back((unsigned long)cell.w);
+    }
+    if (!publishedOnce || publishedCells != layout) {
         XChangeProperty(dpy, barWin, aCells, XA_CARDINAL, 32, PropModeReplace,
-                        reinterpret_cast<unsigned char*>(layout.data()),
-                        (int)layout.size());
+                        reinterpret_cast<unsigned char*>(layout.data()), (int)layout.size());
+        publishedCells = std::move(layout);
+        publishedOnce = true;
     }
 
+    if (vertical) {
+        int position = gCaps.statusX + statusPad;
+        auto row = [&](HitBox& box) {
+            const int top = position;
+            position += statusRow;
+            box = position <= gCaps.statusX + gCaps.statusW - m ? HitBox{top, statusRow} : HitBox{0, 0};
+            return box.w > 0;
+        };
+        auto label = [&](HitBox& box, const std::string& value) {
+            if (value.empty() || !row(box)) return;
+            const auto text = nigor_text::fit(dpy, font, value, barH - 2 * m - 4);
+            XSetForeground(dpy, gc, cText);
+            nigor_text::draw(dpy, target, gc, font, (barH - textW(text)) / 2,
+                             nigor_text::baseline(box.x, box.w, font), text);
+        };
+        auto icon = [&](HitBox& box, const Image& glyph, int size) {
+            if (row(box)) blitIcon(target, glyph, (barH - size) / 2, box.x + (box.w - size) / 2, size, cBg);
+        };
+        gSpeakerBox = gWifiBox = gClockBox = gBatteryBox = gSecurityBox = gTrayBox = {0, 0};
+        gMediaPrevBox = gMediaBox = gMediaNextBox = {0, 0};
+        const auto* output = audio.master();
+        const int size = std::min(statusRow - 2, wifiW);
+        if (!gPlaying.bus.empty()) {
+            label(gMediaPrevBox, "<<");
+            label(gMediaBox, gPlaying.status == "Playing" ? "II" : ">");
+            label(gMediaNextBox, ">>");
+        }
+        if (trayShown) label(gTrayBox, "...");
+        if (gSecurityIcon.ok()) icon(gSecurityBox, fitToBox(gSecurityIcon, size), size);
+        icon(gSpeakerBox, volumeGlyph(nigor_volume_icon::state(output != nullptr, output && output->muted,
+                      output ? nigor_audio::level(output->volume) : 0.0), size), size);
+        icon(gWifiBox, networkGlyph(network.icon(), size), size);
+        label(gBatteryBox, batteryText);
+        label(gClockBox, clock);
+    } else {
     // direita: relógio, glifos e leituras, com recuos derivados da fonte
     const int base = nigor_text::baseline(0, barH, font);
     int rx = gCaps.statusX + gCaps.statusW - statusPad;
@@ -1777,8 +2074,28 @@ void drawBar() {
             gMediaBox = {gMediaPrevBox.x + gMediaPrevBox.w, gMediaNextBox.x - gMediaPrevBox.x - gMediaPrevBox.w};
         }
     }
+    }
     applyCapsuleShape(m);
-    XCopyArea(dpy, target, barWin, gc, 0, 0, screenW, barH, 0, 0);
+    if (dockExtra()) {
+        XSetForeground(dpy, gc, 0);
+        XFillRectangle(dpy, barWin, gc, 0, 0, width + (vertical ? dockExtra() : 0),
+                       height + (vertical ? 0 : dockExtra()));
+    }
+    XCopyArea(dpy, target, barWin, gc, 0, 0, width, height,
+              vertical ? dockOffset() : 0, vertical ? 0 : dockOffset());
+    if (!enlarged.empty()) {
+        const auto* format = XRenderFindVisualFormat(dpy, gSurf.visual);
+        const Picture dest = XRenderCreatePicture(dpy, barWin, format, 0, nullptr);
+        for (const auto& icon : enlarged) {
+            const Pixmap pix = XCreatePixmap(dpy, barWin, icon.size, icon.size, gSurf.depth);
+            blitIcon(pix, icon.glyph, 0, 0, icon.size, 0);
+            const Picture source = XRenderCreatePicture(dpy, pix, format, 0, nullptr);
+            XRenderComposite(dpy, PictOpOver, source, None, dest, 0, 0, 0, 0, icon.x, icon.y, icon.size, icon.size);
+            XRenderFreePicture(dpy, source);
+            XFreePixmap(dpy, pix);
+        }
+        XRenderFreePicture(dpy, dest);
+    }
     XFreePixmap(dpy, target);
     XFlush(dpy);
 }
@@ -1840,6 +2157,7 @@ Window listWin = 0;   // lista de janelas agrupadas (aberta pelo botão de um gr
 // bandeja, relógio, bateria, CyberSafe...) conta como "rato na barra". Recuperado
 // da execução 6 de 18/11, cujo fonte se perdeu: só o binário em ~/.local/bin o tinha.
 bool popupWindowMapped() {
+    if (listWin) return true;
     Window rr = None, pr = None, *children = nullptr;
     unsigned int count = 0;
     if (!XQueryTree(dpy, RootWindow(dpy, scr), &rr, &pr, &children, &count)) return false;
@@ -1847,7 +2165,7 @@ bool popupWindowMapped() {
     const int barTop = barY + (barPos == "top" ? 0 : screenH - barH);
     for (unsigned int i = 0; i < count && !found; ++i) {
         const Window w = children[i];
-        if (w == barWin || w == tipWin || w == listWin) continue;   // as da própria barra
+        if (w == barWin || w == tipWin || w == nameTip) continue;   // as da própria barra
         XWindowAttributes attrs{};
         holdWindowGone = false;
         XErrorHandler prev = XSetErrorHandler(holdProbeError);
@@ -1881,9 +2199,10 @@ void updateAutoHide() {
                        &rootX, &rootY, &windowX, &windowY, &mask)) return;
     rootX -= barX; rootY -= barY;
     const bool onMonitor = rootX >= 0 && rootX < screenW && rootY >= 0 && rootY < screenH;
-    const bool atBarEdge = onMonitor && (barPos == "top" ? rootY < 1 : rootY >= screenH - 1);
-    const bool overVisibleBar = !barHidden() && onMonitor &&
-        (barPos == "top" ? rootY < barH : rootY >= screenH - barH);
+    const int distance = barPos == "left" ? rootX : barPos == "right" ? screenW - 1 - rootX :
+                         barPos == "top" ? rootY : screenH - 1 - rootY;
+    const bool atBarEdge = onMonitor && distance < 1;
+    const bool overVisibleBar = !barHidden() && onMonitor && distance < barH;
     // Num jogo em ecrã inteiro o rato encosta à borda a toda a hora: a barra não aparece.
     if ((atBarEdge || overVisibleBar) && !activeIsFullscreen()) {
         autoHideAwayTiming = false;
@@ -1963,6 +2282,8 @@ nigor_display::Rect barMonitor() {
         if (m.x == gMonX && m.y == gMonY && !nigor_display::same(m, main)) return m;
     // O ecrã já não existe: a barra sai e deixa de reservar espaço.
     XDeleteProperty(dpy, RootWindow(dpy, scr), aHidden);
+    const std::string name = "_NIGOR_BAR_RECT_" + std::to_string(gMonX) + "_" + std::to_string(gMonY);
+    XDeleteProperty(dpy, RootWindow(dpy, scr), XInternAtom(dpy, name.c_str(), False));
     XCloseDisplay(dpy);
     _exit(0);
 }
@@ -1971,13 +2292,15 @@ void updateBarGeometry() {
     const auto monitor = barMonitor();
     barX=monitor.x; barY=monitor.y; screenW=monitor.w; screenH=monitor.h;
     rootH=nigor_display::rootRect(dpy).h;
-    int y = barY + ((barPos == "top") ? 0 : screenH - barH);
+    const bool vertical = verticalDock();
+    const int x = barX + (barPos == "right" ? screenW - barH : 0);
+    const int y = barY + (barPos == "bottom" ? screenH - barH : 0);
     bool hidden = probeMode ? false : barHidden();
     XWindowChanges wc{};
-    wc.x = barX;
-    wc.y = hidden ? rootH : y;
-    wc.width = screenW;
-    wc.height = barH;
+    wc.x = x - (vertical ? dockOffset() : 0);
+    wc.y = hidden ? rootH : y - (vertical ? 0 : dockOffset());
+    wc.width = vertical ? barH + dockExtra() : screenW;
+    wc.height = vertical ? screenH : barH + dockExtra();
     XConfigureWindow(dpy, barWin, CWX | CWY | CWWidth | CWHeight, &wc);
     if (!hidden && !activeIsFullscreen()) XRaiseWindow(dpy, barWin);   // nunca por cima de um jogo
     unsigned long autoValue = autoHide ? 1 : 0;
@@ -1991,26 +2314,35 @@ void updateBarGeometry() {
         PropModeReplace,reinterpret_cast<unsigned char*>(&autoValue),1);
     long strut[12] = {0};
     if (!probeMode) {
-        if (!autoHide && !hidden && barPos == "top" && barY == 0) {
+        if (!autoHide && !hidden && vertical) {
+            const int rootWidth = nigor_display::rootRect(dpy).w;
+            if (barPos == "left" && barX == 0) {
+                strut[0] = barH;
+                strut[4] = barY; strut[5] = barY + screenH - 1;
+            } else if (barPos == "right" && barX + screenW == rootWidth) {
+                strut[1] = barH;
+                strut[6] = barY; strut[7] = barY + screenH - 1;
+            }
+        } else if (!autoHide && !hidden && barPos == "top" && barY == 0) {
             strut[2] = barH;
             strut[8] = barX; strut[9] = barX + screenW - 1;  // top_end_x
-        } else if (!autoHide && !hidden && barY + screenH == rootH) {
+        } else if (!autoHide && !hidden && barPos == "bottom" && barY + screenH == rootH) {
             strut[3] = barH;
             strut[10] = barX; strut[11] = barX + screenW - 1;  // bottom_end_x
         }
         XChangeProperty(dpy, barWin, aStrutPartial, XA_CARDINAL, 32,
                         PropModeReplace, (unsigned char*)strut, 12);
-        long simple[4] = {0, 0, strut[2], strut[3]};
+        long simple[4] = {strut[0], strut[1], strut[2], strut[3]};
         XChangeProperty(dpy, barWin, aStrut, XA_CARDINAL, 32, PropModeReplace,
                         (unsigned char*)simple, 4);
     }
-    if (!probeMode && !gSecondary) {
-        // Geometria real da barra (recuperado de 18/11): a altura desenhada é
-        // >= gBar.minHeight da tipografia, por isso quem ancora popups (menu) e o
-        // WM (área útil) leem-na daqui em vez do settings.conf.
-        long rect[4] = {barX, hidden ? rootH : y, screenW, barH};
-        XChangeProperty(dpy, RootWindow(dpy, scr), XInternAtom(dpy, "_NIGOR_BAR_RECT", False), XA_CARDINAL, 32,
-                        PropModeReplace, reinterpret_cast<unsigned char*>(rect), 4);
+    if (!probeMode) {
+        const std::string name = gSecondary ?
+            "_NIGOR_BAR_RECT_" + std::to_string(gMonX) + "_" + std::to_string(gMonY) : "_NIGOR_BAR_RECT";
+        long rect[5] = {x, hidden ? rootH : y, vertical ? barH : screenW, vertical ? screenH : barH,
+                        barPos == "top" ? 1 : barPos == "left" ? 2 : barPos == "right" ? 3 : 0};
+        XChangeProperty(dpy, RootWindow(dpy, scr), XInternAtom(dpy, name.c_str(), False), XA_CARDINAL, 32,
+                        PropModeReplace, reinterpret_cast<unsigned char*>(rect), 5);
     }
     if (hidden || probeMode) {
         // Sem barra visível não há botão sob o rato: a pré-visualização sai do ecrã.
@@ -2024,38 +2356,56 @@ void restoreOrFocusWindow(Window w);
 // Lista das janelas de um grupo, acima do botão. Enquanto está aberta agarra o
 // ponteiro: um clique numa linha escolhe a janela, um clique fora fecha.
 // listWin: declarada antes do popupWindowMapped
+int listScroll = 0, listVisible = 0;
+nigor_liquid::Glass listGlass;
+std::vector<std::string> listLabels;
+std::vector<nigor_dock::Act> listActions;
+Cell listCell{};
+std::vector<nigor_dock::DockItem> listHiddenItems;
+void launchDockApp(const std::string& id, const std::vector<std::string>& files = {});
 std::vector<Window> listWins;
 int listHover = -1, listRowH = 0, listW = 0;
 void closeGroupList() {
     if (!listWin) return;
     XUngrabPointer(dpy, CurrentTime);
+    XUngrabKeyboard(dpy, CurrentTime);
     XDestroyWindow(dpy, listWin);
     listWin = 0;
     listWins.clear();
+    listLabels.clear();
+    listActions.clear();
+    listScroll = listVisible = 0;
+    listGlass = {};
+    listHiddenItems.clear();
     listHover = -1;
 }
 void drawGroupList() {
     if (!listWin) return;
     const int pad = nigor_appearance::s3;
-    const int h = (int)listWins.size() * listRowH + 2 * nigor_appearance::s1;
-    XSetForeground(dpy, gc, cOutline);
-    XFillRectangle(dpy, listWin, gc, 0, 0, listW, h);
-    XSetForeground(dpy, gc, cRaised);
-    XFillRectangle(dpy, listWin, gc, 1, 1, listW - 2, h - 2);
-    XSetForeground(dpy, gc, cSheen);
-    XDrawLine(dpy, listWin, gc, 1, 1, listW - 2, 1);
+    const int h = listVisible * listRowH + 2 * nigor_appearance::s1;
+    if (listGlass.ready()) {
+        nigor_liquid::put(dpy, listWin, gc, listGlass, gSurf.visual, gSurf.depth);
+    } else {
+        XSetForeground(dpy, gc, cOutline);
+        XFillRectangle(dpy, listWin, gc, 0, 0, listW, h);
+        XSetForeground(dpy, gc, cRaised);
+        XFillRectangle(dpy, listWin, gc, 1, 1, listW - 2, h - 2);
+        XSetForeground(dpy, gc, cSheen);
+        XDrawLine(dpy, listWin, gc, 1, 1, listW - 2, 1);
+    }
     const Window act = activeWindow();
-    for (size_t i = 0; i < listWins.size(); ++i) {
-        const int y = nigor_appearance::s1 + (int)i * listRowH;
+    for (int row = 0; row < listVisible; ++row) {
+        const auto i = (size_t)(listScroll + row);
+        const int y = nigor_appearance::s1 + row * listRowH;
         if ((int)i == listHover) {
             XSetForeground(dpy, gc, cOutline);
             XFillRectangle(dpy, listWin, gc, 2, y, listW - 4, listRowH);
         }
-        if (listWins[i] == act) {   // a fita marca a janela ativa
+        if (i < listWins.size() && listWins[i] == act) {   // a fita marca a janela ativa
             XSetForeground(dpy, gc, cRibbon);
             XFillRectangle(dpy, listWin, gc, 2, y + 4, 3, listRowH - 8);
         }
-        std::string title = windowName(listWins[i]);
+        std::string title = listLabels[i];
         if (title.empty()) title = "Janela sem título";
         XSetForeground(dpy, gc, cText);
         nigor_text::draw(dpy, listWin, gc, font, pad,
@@ -2064,43 +2414,115 @@ void drawGroupList() {
     }
     XFlush(dpy);
 }
-void openGroupList(const Cell& cell) {
+void openDockList(const Cell& cell, bool context = false) {
     closeGroupList();
     updateTooltip(-2);
-    listWins = cell.wins;
+    listCell = cell;
+    if (context) {
+        DesktopEntry entry;
+        const bool launchable = !cell.id.empty() && cell.id.ends_with(".desktop") && readDesktopId(cell.id, entry);
+        listActions = nigor_dock::contextActions(dockPins.count(cell.id), cell.wins.size(), launchable);
+        static const char* labels[] = {"Abrir", "Nova janela", "Mostrar todas as janelas",
+            "Fixar na Dock", "Retirar da Dock", "Fechar janela", "Fechar todas as janelas"};
+        for (const auto action : listActions) listLabels.emplace_back(labels[int(action)]);
+    } else if (cell.id.empty() && cell.wins.empty()) {
+        listHiddenItems = overflowItems;
+        for (const auto& item : listHiddenItems) {
+            DesktopEntry entry;
+            if (item.id.ends_with(".desktop") && readDesktopId(item.id, entry)) listLabels.push_back(entry.name);
+            else listLabels.push_back(item.wins.empty() ? item.id : windowName(item.wins.back()));
+        }
+    } else {
+        listWins = cell.wins;
+        for (const Window w : listWins) listLabels.push_back(windowName(w));
+    }
+    if (listLabels.empty()) return;
     listRowH = font.height() + 2 * nigor_appearance::s2;
     int widest = 0;
-    for (const Window w : listWins) widest = std::max(widest, textW(windowName(w)));
+    for (const auto& label : listLabels) widest = std::max(widest, textW(label));
     listW = std::clamp(widest + 2 * nigor_appearance::s3, 180, 420);
-    const int h = (int)listWins.size() * listRowH + 2 * nigor_appearance::s1;
-    int x = std::clamp(cell.x + cell.w / 2 - listW / 2, 2, screenW - listW - 2) + barX;
-    const int y = barY + (barPos == "top" ? barH + 4 : screenH - barH - h - 4);
+    const int room = verticalDock() ? screenH - 12 : screenH - barH - 12;
+    listVisible = std::clamp((room - 2 * nigor_appearance::s1) / listRowH, 1, (int)listLabels.size());
+    const int h = listVisible * listRowH + 2 * nigor_appearance::s1;
+    const auto [x, y] = dockPopup(cell.x + cell.w / 2, listW, h, dockExtra() + 4);
+    if (context && gSurf.liquid) {
+        auto background = nigor_liquid::screen(dpy, scr, x, y, listW, h);
+        if (!background.px.empty()) {
+            auto params = nigor_liquid::preset(nigor_liquid::Material::Control);
+            params.radius = nigor_appearance::r2;
+            nigor_liquid::build(listGlass, std::move(background), params,
+                               nigor_appearance::tokens(nigor_appearance::light()), gSurf.argb);
+            nigor_liquid::light(listGlass);
+        }
+    }
     XSetWindowAttributes attr{};
     attr.override_redirect = True;
-    attr.event_mask = ExposureMask | ButtonPressMask | PointerMotionMask;
+    attr.event_mask = ExposureMask | ButtonPressMask | PointerMotionMask | KeyPressMask;
     listWin = nigor_glass::create(dpy, RootWindow(dpy, scr), x, y, listW, h, gSurf, attr,
                                   CWOverrideRedirect | CWEventMask);
-    XStoreName(dpy, listWin, "NigorOS Janelas");
+    XStoreName(dpy, listWin, context ? "NigorOS Dock" : "NigorOS Janelas");
     XMapRaised(dpy, listWin);
     XGrabPointer(dpy, listWin, False, ButtonPressMask | PointerMotionMask, GrabModeAsync,
                  GrabModeAsync, None, None, CurrentTime);
+    XGrabKeyboard(dpy, listWin, False, GrabModeAsync, GrabModeAsync, CurrentTime);
     drawGroupList();
 }
 // Trata um evento da lista; devolve true se o evento era dela.
 bool groupListEvent(const XEvent& ev) {
     if (!listWin || ev.xany.window != listWin) return false;
     if (ev.type == Expose) drawGroupList();
+    if (ev.type == KeyPress && XLookupKeysym(const_cast<XKeyEvent*>(&ev.xkey), 0) == XK_Escape)
+        closeGroupList();
+    if (ev.type != ButtonPress && ev.type != MotionNotify) return true;
     const int px = ev.type == ButtonPress ? ev.xbutton.x : ev.xmotion.x;
     const int py = ev.type == ButtonPress ? ev.xbutton.y : ev.xmotion.y;
-    const int h = (int)listWins.size() * listRowH + 2 * nigor_appearance::s1;
-    const bool inside = px >= 0 && px < listW && py >= 0 && py < h;
-    const int row = inside ? (py - nigor_appearance::s1) / std::max(1, listRowH) : -1;
-    const int picked = row >= 0 && row < (int)listWins.size() ? row : -1;
+    const int y = py - nigor_appearance::s1;
+    const int row = px >= 0 && px < listW && y >= 0 ? y / listRowH : -1;
+    const int picked = row >= 0 && row < listVisible ? listScroll + row : -1;
     if (ev.type == MotionNotify && picked != listHover) { listHover = picked; drawGroupList(); }
     if (ev.type == ButtonPress) {
-        const Window chosen = picked >= 0 ? listWins[(size_t)picked] : None;
-        closeGroupList();
-        if (chosen != None) restoreOrFocusWindow(chosen);
+        if (ev.xbutton.button == Button4 || ev.xbutton.button == Button5) {
+            listScroll = std::clamp(listScroll + (ev.xbutton.button == Button4 ? -1 : 1),
+                                    0, (int)listLabels.size() - listVisible);
+            listHover = -1;
+            drawGroupList();
+            return true;
+        }
+        const auto cell = listCell;
+        if (picked < 0) { closeGroupList(); return true; }
+        if (!listHiddenItems.empty()) {
+            const auto item = listHiddenItems[picked];
+            closeGroupList();
+            if (item.wins.empty()) launchDockApp(item.id);
+            else if (item.wins.size() == 1) restoreOrFocusWindow(item.wins.back());
+            else openDockList({cell.x, cell.w, item.wins.back(), item.wins, item.id, ""});
+        } else if (!listActions.empty()) {
+            using nigor_dock::Act;
+            const auto action = listActions[picked];
+            closeGroupList();
+            if (action == Act::Open || action == Act::NewWindow) launchDockApp(cell.id);
+            else if (action == Act::ShowAll) openDockList(cell);
+            else if (action == Act::Pin || action == Act::Unpin) {
+                loadPins();
+                auto ids = pinnedIds;
+                std::erase(ids, cell.id);
+                if (action == Act::Pin) ids.push_back(cell.id);
+                savePins(ids);
+            } else {
+                for (const Window win : cell.wins) {
+                    XEvent message{};
+                    message.xclient = {ClientMessage, 0, False, dpy, win,
+                                       XInternAtom(dpy, "_NET_CLOSE_WINDOW", False), 32, {}};
+                    message.xclient.data.l[1] = 2;
+                    XSendEvent(dpy, RootWindow(dpy, scr), False,
+                               SubstructureRedirectMask | SubstructureNotifyMask, &message);
+                }
+            }
+        } else {
+            const Window chosen = listWins[picked];
+            closeGroupList();
+            restoreOrFocusWindow(chosen);
+        }
     }
     return true;
 }
@@ -2120,12 +2542,200 @@ void restoreOrFocusWindow(Window w) {
     XFlush(dpy);
 }
 
+void placePin(const std::string& id, int pointer) {
+    DesktopEntry entry;
+    if (nigor_dock::parsePinned(id) != std::vector<std::string>{id} || !readDesktopId(id, entry)) return;
+    loadPins();
+    auto ids = pinnedIds;
+    std::erase(ids, id);
+    auto before = ids.end();
+    for (const auto& cell : cells) {
+        if (cell.id == id || pointer >= cell.x + cell.w / 2) continue;
+        const auto it = std::find(ids.begin(), ids.end(), cell.id);
+        if (it != ids.end()) { before = it; break; }
+    }
+    ids.insert(before, id);
+    if (ids == pinnedIds) return;
+    if (!savePins(ids)) {
+        fprintf(stderr, "nigor-bar: não foi possível guardar a Dock\n");
+        return;
+    }
+    dockPriorCentres.clear();
+    for (const auto& cell : cells)
+        if (!cell.id.empty()) dockPriorCentres.emplace(cell.id, cell.x + cell.w / 2);
+    dockReorderStart = std::chrono::steady_clock::now();
+}
+
+void activateDockCell(const Cell& cell) {
+    if (cell.id.empty()) { openDockList(cell); return; }
+    if (cell.wins.empty()) { launchDockApp(cell.id); return; }
+    const Window active = activeWindow();
+    if (cell.win != active) { restoreOrFocusWindow(cell.win); return; }
+    const auto action = cfg("dock", "active_click");
+    if (action == "none") return;
+    if (action == "cycle") {
+        if (cell.wins.size() > 1) {
+            const auto next = std::find(cell.wins.begin(), cell.wins.end(), active) + 1;
+            restoreOrFocusWindow(next == cell.wins.end() ? cell.wins.front() : *next);
+        }
+    } else XIconifyWindow(dpy, cell.win, scr);
+}
+
+int cellAt(int axis) {
+    int selected = -1, distance = INT_MAX;
+    for (size_t i = 0; i < cells.size(); ++i) {
+        const auto& cell = cells[i];
+        if (axis < cell.x || axis >= cell.x + cell.w) continue;
+        const int fromCentre = std::abs(axis - (cell.x + cell.w / 2));
+        if (fromCentre < distance) { distance = fromCentre; selected = (int)i; }
+    }
+    return selected;
+}
+
+// A origem fornece os URI através da seleção depois de receber XdndDrop.
+struct DockDrop {
+    Window source = None;
+    bool uriList = false, waiting = false;
+    std::string id;
+    std::chrono::steady_clock::time_point deadline;
+
+    static Atom atom(const char* name) { return XInternAtom(dpy, name, False); }
+    void reply(const char* kind, bool accepted) const {
+        XEvent message{};
+        message.xclient = {ClientMessage, 0, False, dpy, source, atom(kind), 32, {}};
+        message.xclient.data.l[0] = (long)barWin;
+        message.xclient.data.l[1] = accepted;
+        message.xclient.data.l[std::strcmp(kind, "XdndFinished") == 0 ? 2 : 4] =
+            accepted ? (long)atom("XdndActionCopy") : 0;
+        XSendEvent(dpy, source, False, NoEventMask, &message);
+    }
+
+    bool event(const XEvent& event) {
+        if (event.type != ClientMessage && event.type != SelectionNotify) return false;
+        static const Atom uri = atom("text/uri-list");
+        static const Atom property = atom("_NIGOR_DOCK_DROP");
+        if (event.type == SelectionNotify && waiting && event.xselection.requestor == barWin &&
+            event.xselection.selection == atom("XdndSelection")) {
+            Atom type = None; int format; unsigned long count, remaining;
+            unsigned char* data = nullptr;
+            std::vector<std::string> files;
+            if (event.xselection.property == property &&
+                XGetWindowProperty(dpy, barWin, property, 0, 16384, True, uri, &type,
+                                   &format, &count, &remaining, &data) == Success &&
+                type == uri && format == 8 && !remaining && data) {
+                DesktopEntry entry;
+                if (readDesktopId(id, entry)) {
+                    const std::string mimes = ";" + entry.mime + ";";
+                    std::istringstream input(std::string((char*)data, count));
+                    for (std::string line; std::getline(input, line);) {
+                        line = nigor_appearance::trim(line);
+                        if (line.empty() || line[0] == '#') continue;
+                        gchar* host = nullptr;
+                        gchar* path = g_filename_from_uri(line.c_str(), &host, nullptr);
+                        bool accepted = false;
+                        if (path && (!host || !strcmp(host, "localhost"))) {
+                            GFile* file = g_file_new_for_path(path);
+                            GFileInfo* info = g_file_query_info(file, G_FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
+                                                              G_FILE_QUERY_INFO_NONE, nullptr, nullptr);
+                            const gchar* mime = info ? g_file_info_get_content_type(info) : nullptr;
+                            accepted = mime && mimes.find(std::string(";") + mime + ";") != std::string::npos;
+                            if (accepted) files.emplace_back(path);
+                            if (info) g_object_unref(info);
+                            g_object_unref(file);
+                        }
+                        g_free(path);
+                        g_free(host);
+                        if (!accepted) { files.clear(); break; }
+                    }
+                }
+            }
+            if (data) XFree(data);
+            XDeleteProperty(dpy, barWin, property);
+            if (!files.empty()) launchDockApp(id, files);
+            reply("XdndFinished", !files.empty());
+            *this = {};
+            return true;
+        }
+        if (event.type != ClientMessage || event.xclient.window != barWin || event.xclient.format != 32)
+            return false;
+        const auto& message = event.xclient;
+        const Window sender = (Window)message.data.l[0];
+        if (message.message_type == atom("XdndEnter")) {
+            *this = {};
+            if ((message.data.l[1] >> 24) < 3) return true;
+            source = sender;
+            if (message.data.l[1] & 1) {
+                Atom type = None; int format; unsigned long n, remaining; unsigned char* data = nullptr;
+                if (XGetWindowProperty(dpy, sender, atom("XdndTypeList"), 0, 256, False,
+                    XA_ATOM, &type, &format, &n, &remaining, &data) == Success && type == XA_ATOM && format == 32 && data) {
+                    const auto* atoms = reinterpret_cast<const Atom*>(data);
+                    uriList = std::find(atoms, atoms + n, uri) != atoms + n;
+                }
+                if (data) XFree(data);
+            } else {
+                for (int i = 2; i < 5; ++i) uriList |= (Atom)message.data.l[i] == uri;
+            }
+        } else if (source && sender == source && message.message_type == atom("XdndPosition")) {
+            const int rx = short(message.data.l[2] >> 16), ry = short(message.data.l[2] & 0xffff);
+            Window child;
+            int x, y;
+            XTranslateCoordinates(dpy, RootWindow(dpy, scr), barWin, rx, ry, &x, &y, &child);
+            const int index = cellAt(dockAxis(x, y));
+            id.clear();
+            DesktopEntry entry;
+            if (uriList && index >= 0 && dockCross(x, y) >= 0 && dockCross(x, y) < barH &&
+                cells[index].id.ends_with(".desktop") && readDesktopId(cells[index].id, entry) && !entry.mime.empty())
+                id = cells[index].id;
+            reply("XdndStatus", !id.empty());
+        } else if (source && sender == source && message.message_type == atom("XdndDrop")) {
+            if (id.empty()) { reply("XdndFinished", false); *this = {}; }
+            else {
+                waiting = true;
+                deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                XConvertSelection(dpy, atom("XdndSelection"), uri, property, barWin, (Time)message.data.l[2]);
+            }
+        } else if (source && sender == source && message.message_type == atom("XdndLeave")) {
+            *this = {};
+        } else return false;
+        return true;
+    }
+};
+
+void launchDockApp(const std::string& id, const std::vector<std::string>& files) {
+    DesktopEntry entry;
+    if (!readDesktopId(id, entry)) return;
+    std::vector<std::string> args{"/usr/bin/gio", "launch", entry.path};
+    args.insert(args.end(), files.begin(), files.end());
+    nigor_security::spawnDetached(args);
+    launching[id] = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    dirty = true;
+}
+
 void loadConfig() {
     std::string v;
     v = cfg("taskbar", "height");
-    if (!v.empty()) barH = atoi(v.c_str()) > 0 ? atoi(v.c_str()) : 30;
-    v = cfg("taskbar", "position");
-    if (v == "top" || v == "bottom") barPos = v;
+    barH = v.empty() ? 30 : std::clamp(atoi(v.c_str()), 18, 160);
+    v = cfg("dock", "position");
+    if (v.empty()) v = cfg("taskbar", "position");
+    barPos = v == "top" || v == "left" || v == "right" ? v : "bottom";
+    const auto align = cfg("dock", "align");
+    dockAlign = align == "start" ? nigor_dock::Align::Start :
+                align == "end" ? nigor_dock::Align::End : nigor_dock::Align::Center;
+    v = cfg("dock", "icon_size");
+    dockSizeExplicit = !v.empty();
+    dockIconSize = v.empty() ? 40 : std::clamp(atoi(v.c_str()), 28, 64);
+    loadPins();
+    dockMotion = nigor_appearance::motion();
+    dockTooltips = cfg("dock", "tooltip") != "false";
+    dockPreviews = cfg("dock", "previews") != "false";
+    dockMagnify = cfg("dock", "magnify") != "false";
+    dockNeighbours = dockMotion == nigor_appearance::Motion::Normal && cfg("dock", "magnify_neighbours") != "false";
+    v = cfg("dock", "magnify_scale");
+    dockScale = v.empty() ? 1.6 : std::strtod(v.c_str(), nullptr);
+    dockScale = std::isfinite(dockScale) ? std::clamp(dockScale, 1.2, 2.0) : 1.6;
+    if (dockMotion == nigor_appearance::Motion::Reduced) dockScale = std::min(1.2, dockScale);
+    v = cfg("dock", "magnify_ms");
+    dockMotionMs = nigor_appearance::motionMs(v.empty() ? 160 : std::clamp(atoi(v.c_str()), 60, 500), dockMotion);
     auto boolean = [&](const char* k, bool def) {
         std::string s = cfg("taskbar", k);
         if (s == "true") return true;
@@ -2179,10 +2789,14 @@ void reloadBarConfig() {
             // shortcut: o visual de uma janela X não muda depois de criada; trocar
             // entre vidro e sólido reinicia a barra com os mesmos argumentos.
             if (gArgv) execv("/proc/self/exe", gArgv);
-        } else if (gSurf.argb) {
+        } else {
             gSurf.alpha = next.alpha;
             gSurf.blur = next.blur;
-            if (next.cmap != gSurf.cmap) XFreeColormap(dpy, next.cmap);
+            gSurf.dim = next.dim;
+            gSurf.animate = next.animate;
+            gSurf.liquid = next.liquid;
+            if (next.argb && next.cmap != gSurf.cmap) XFreeColormap(dpy, next.cmap);
+            if (!gSurf.liquid) { gLiquid = {}; gLiquidStatus = {}; }
             nigor_glass::mark(dpy, barWin, gSurf);
         }
     }
@@ -2195,7 +2809,8 @@ void reloadBarConfig() {
         font = nextFont;
     }
     refreshBarLayout();
-    if (font && barH < gBar.minHeight) barH = gBar.minHeight;
+    barH = std::max({barH, gBar.minHeight, (dockSizeExplicit ? (dockIconSize + 10) * 9 / 7 + 1 : 0)});
+    refreshBarLayout();
     updateBarGeometry();
     autoHideAwayTiming = false;
     if (!autoHide && !probeMode) setAutoHidden(false);
@@ -2627,6 +3242,21 @@ int runSelfTest() {
               "mpris: capa quadrada no tamanho pedido, com cantos arredondados");
     }
     {   // Dock: duas cápsulas (aplicações centradas no ecrã inteiro, estado no canto)
+        using namespace nigor_dock;
+        check(parsePinned("a.desktop\n\n# comentário\nb.desktop\na.desktop\n../mal.desktop\n") ==
+              std::vector<std::string>{"a.desktop", "b.desktop"}, "Dock: pins válidos por ordem");
+        const auto items = dockItems({"a.desktop", "b.desktop"}, {{1, "b.desktop"}, {2, "wm:c"}, {3, "wm:c"}});
+        check(items.size() == 3 && items[0].wins.empty() && items[1].wins == std::vector<unsigned long>{1}
+              && items[2].wins == std::vector<unsigned long>{2, 3}, "Dock: fixadas abertas e fechadas");
+        int shown = 0;
+        check(fitIcon(30, 40, 8, 900, shown) == 28 && shown < 30, "Dock: excesso de aplicações");
+        std::vector<double> positions;
+        const auto scales = magnify({20, 60, 100, 140, 180, 220, 260}, 40, 140, 1.6, true, positions);
+        check(std::abs(scales[3] - 1.6) < .001 && positions[3] == 140 && scales[0] == 1 &&
+              scales[2] > 1.3 && scales[2] < 1.45 && scales[1] > 1.05 && scales[1] < 1.2,
+              "Dock: ampliação simétrica sem deslocar o ícone sob o rato");
+        check(contextActions(true, 3, false) == std::vector{Act::ShowAll, Act::Unpin, Act::CloseAll},
+              "Dock: ações de contexto conforme as capacidades");
         using nigor_dock::Align; using nigor_dock::layoutCapsules;
         const auto c = layoutCapsules(1920, 400, 300, 10, 12, Align::Center);
         check(c.appsX == 760 && c.appsW == 400 && c.statusX == 1610 && c.statusW == 300,
@@ -2751,7 +3381,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     refreshBarLayout();
-    if (barH < gBar.minHeight) barH = gBar.minHeight;
+    barH = std::max({barH, gBar.minHeight, (dockSizeExplicit ? (dockIconSize + 10) * 9 / 7 + 1 : 0)});
+    refreshBarLayout();
 
     XSetWindowAttributes barAttr{};
     barAttr.background_pixel = cBg;
@@ -2761,24 +3392,35 @@ int main(int argc, char** argv) {
     XSetClassHint(dpy, barWin, new XClassHint{const_cast<char*>("nigor-bar"),
                                               const_cast<char*>("NigorBar")});
     gc = XCreateGC(dpy, barWin, 0, nullptr);
-    XSelectInput(dpy, barWin, ExposureMask | ButtonPressMask | StructureNotifyMask |
+    XSetGraphicsExposures(dpy, gc, False);
+    XSelectInput(dpy, barWin, ExposureMask | ButtonPressMask | ButtonReleaseMask | StructureNotifyMask |
                                  PointerMotionMask | LeaveWindowMask);
     XSelectInput(dpy, RootWindow(dpy, scr),
                  PropertyChangeMask | SubstructureNotifyMask | StructureNotifyMask);
     XChangeProperty(dpy, barWin, aType, XA_ATOM, 32, PropModeReplace,
                     (unsigned char*)&aTypeDock, 1);
     updateBarGeometry();
+    unsigned long xdndVersion = 5;
+    XChangeProperty(dpy, barWin, DockDrop::atom("XdndAware"), XA_ATOM, 32, PropModeReplace,
+                    reinterpret_cast<unsigned char*>(&xdndVersion), 1);
+    DockDrop dockDrop;
     XMapWindow(dpy, barWin);
     if (!probeMode) setAutoHidden(false);
 
     auto deadline = std::chrono::steady_clock::now() +
                     std::chrono::seconds(probeMode ? 3 : 3600 * 24 * 365);
+    auto lastDraw = std::chrono::steady_clock::time_point{};
+    Cell pressed{};
+    bool armed = false;
+    int pressX = 0, pressY = 0;
+    const auto pinRequest = XInternAtom(dpy, "_NIGOR_DOCK_PIN", False);
+    const auto pinsChanged = XInternAtom(dpy, "_NIGOR_DOCK_PINS_CHANGED", False);
     for (;;) {
         reapChildren();
         while (XPending(dpy)) {
             XEvent ev;
             XNextEvent(dpy, &ev);
-            if (groupListEvent(ev)) continue;
+            if (dockDrop.event(ev) || groupListEvent(ev)) continue;
             if (tipEvent(ev)) continue;
             if (nigor_appearance::changed(dpy,ev)) reloadFlag = 1;
             if (nigor_display::changed(dpy,ev,randrBase)) {
@@ -2813,6 +3455,15 @@ int main(int argc, char** argv) {
                 readTrayCount();
                 dirty = true;
             }
+            if (ev.type == PropertyNotify &&
+                ((ev.xproperty.window == RootWindow(dpy, scr) &&
+                   (ev.xproperty.atom == aActive || ev.xproperty.atom == aClientList ||
+                    ev.xproperty.atom == aCurDesktop || ev.xproperty.atom == aNumDesktops)) ||
+                 (iconSubscriptions.count(ev.xproperty.window) &&
+                   (ev.xproperty.atom == XA_WM_CLASS || ev.xproperty.atom == aWmDesktop)))) {
+                dockModelDirty = true;
+                dirty = true;
+            }
             if (ev.type == PropertyNotify && iconSubscriptions.count(ev.xproperty.window) &&
                 ev.xproperty.atom == aNetWmIcon) {
                 // A aplicação mudou o próprio ícone: refazer só esta entrada, sem
@@ -2830,8 +3481,8 @@ int main(int argc, char** argv) {
                 const auto now = std::chrono::steady_clock::now();
                 if (now - last >= std::chrono::milliseconds(33)) {   // brilho do rebordo: ≤ 30 por segundo
                     last = now;
-                    gPointerX = ev.xmotion.x;
-                    gPointerY = ev.xmotion.y;
+                    gPointerX = dockAxis(ev.xmotion.x, ev.xmotion.y);
+                    gPointerY = dockCross(ev.xmotion.x, ev.xmotion.y);
                     gPointerIn = true;
                     gLight.target(gPointerX - gCaps.appsX, gPointerY, 1.0);   // a luz vive no vidro das aplicações
                     dirty = true;
@@ -2845,12 +3496,25 @@ int main(int argc, char** argv) {
                 dirty = true;
             }
             if (ev.type == MotionNotify && ev.xmotion.window == barWin) {
-                int found = -1;
-                for (size_t i = 0; i < cells.size(); ++i)
-                    if (ev.xmotion.x >= cells[i].x && ev.xmotion.x < cells[i].x + cells[i].w) {
-                        found = (int)i;
-                        break;
+                const int axis = dockAxis(ev.xmotion.x, ev.xmotion.y);
+                const int found = cellAt(axis);
+                if (dockMagnify && dockMotion != nigor_appearance::Motion::Off && found >= 0) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (dockPointer < 0 || now - dockLastFrame >= std::chrono::milliseconds(16)) {
+                        dockPointer = axis;
+                        dockLastFrame = now;
+                        dirty = true;
                     }
+                }
+                static Time lastTime = 0;
+                static int lastAxis = 0;
+                const auto dt = ev.xmotion.time - lastTime;
+                if (dt && dt < 250 && std::abs(axis - lastAxis) * 1000.0 / dt > 600) {
+                    tipHoverAt = std::chrono::steady_clock::now();
+                    closeNameTip();
+                }
+                lastTime = ev.xmotion.time;
+                lastAxis = axis;
                 if (found != hoverIndex) {
                     hoverIndex = found;
                     updateTooltip(found);
@@ -2880,43 +3544,93 @@ int main(int argc, char** argv) {
                 if (now - lastCheck >= std::chrono::milliseconds(250)) { lastCheck = now; pauseSecurityForGames(); }
                 else gameCheckPending = true;
             }
-            if (ev.type == ButtonPress) {
-                for (auto& c : cells)
-                    if (ev.xbutton.x >= c.x && ev.xbutton.x < c.x + c.w) {
-                        if (c.wins.size() > 1) openGroupList(c);
-                        else restoreOrFocusWindow(c.win);
-                        break;
+            if (ev.type == PropertyNotify && ev.xproperty.window == RootWindow(dpy, scr) &&
+                ev.xproperty.atom == pinsChanged) {
+                if (!listHiddenItems.empty()) closeGroupList();
+                loadPins();
+                dirty = true;
+            }
+            if (ev.type == ClientMessage && ev.xclient.window == barWin &&
+                ev.xclient.message_type == pinRequest && ev.xclient.format == 32) {
+                Atom type = None; int format; unsigned long count, remaining;
+                unsigned char* data = nullptr;
+                if (XGetWindowProperty(dpy, barWin, pinRequest, 0, 256, True, XA_STRING,
+                    &type, &format, &count, &remaining, &data) == Success && type == XA_STRING &&
+                    format == 8 && !remaining && data) {
+                    const int axis = (int)ev.xclient.data.l[0];
+                    if (axis >= gCaps.appsX && axis < gCaps.appsX + gCaps.appsW)
+                        placePin(std::string((char*)data, count), axis);
+                }
+                if (data) XFree(data);
+                continue;
+            }
+            if (ev.type == ButtonRelease && ev.xbutton.window == barWin && ev.xbutton.button == Button1 && armed) {
+                armed = false;
+                const int dx = ev.xbutton.x - pressX, dy = ev.xbutton.y - pressY;
+                const int axis = dockAxis(ev.xbutton.x, ev.xbutton.y);
+                const int cross = dockCross(ev.xbutton.x, ev.xbutton.y);
+                if (dx * dx + dy * dy > 36 && cross >= 0 && cross < barH &&
+                    axis >= gCaps.appsX && axis < gCaps.appsX + gCaps.appsW) {
+                    if (!pressed.id.empty()) placePin(pressed.id, axis);
+                } else if (dx * dx + dy * dy <= 36) {
+                    const int index = cellAt(axis);
+                    if (index >= 0 && cells[index].id == pressed.id) {
+                        activateDockCell(cells[index]);
+                        updateTooltip(index);
                     }
-                if (boxHit(gMediaNextBox, ev.xbutton.x)) {
+                }
+                continue;
+            }
+            if (ev.type == ButtonPress && ev.xbutton.window == barWin) {
+                const int axis = dockAxis(ev.xbutton.x, ev.xbutton.y);
+                const int index = cellAt(axis);
+                if (index >= 0) {
+                    const auto& cell = cells[index];
+                    if (ev.xbutton.button == Button3) openDockList(cell, !cell.id.empty());
+                    else if (ev.xbutton.button == Button1) {
+                        armed = true;
+                        updateTooltip(-2);
+                        pressed = cell;
+                        pressX = ev.xbutton.x;
+                        pressY = ev.xbutton.y;
+                    }
+                    continue;
+                }
+                if (ev.xbutton.button != Button1) continue;
+                if (boxHit(gMediaNextBox, axis)) {
                     gMedia.command("Next");
-                } else if (boxHit(gMediaPrevBox, ev.xbutton.x)) {
+                } else if (boxHit(gMediaPrevBox, axis)) {
                     gMedia.command("Previous");
-                } else if (boxHit(gMediaBox, ev.xbutton.x)) {
+                } else if (boxHit(gMediaBox, axis)) {
                     gMedia.command("PlayPause");
-                } else if (ev.xbutton.x >= gCaps.appsX && ev.xbutton.x < gCaps.appsX + startW) {
+                } else if (axis >= gCaps.appsX && axis < gCaps.appsX + startW) {
                     // Emblema: abre o menu; se ja estiver aberto, fecha-o (toggle).
                     if (!closeStartMenu())
                         launchDetached("/nigor/bin/nigor-menu", "nigor-menu");
-                } else if (boxHit(gSpeakerBox, ev.xbutton.x)) {
+                } else if (boxHit(gSpeakerBox, axis)) {
                     // som: painel de volume, como no ELF original
                     launchAnchoredMixer();
-                } else if (boxHit(gWifiBox, ev.xbutton.x)) {
+                } else if (boxHit(gWifiBox, axis)) {
                     // rede: painel Network Flow ancorado acima deste ícone
                     launchAnchoredNetwork();
-                } else if (boxHit(gTrayBox, ev.xbutton.x)) {
+                } else if (boxHit(gTrayBox, axis)) {
                     // programas em segundo plano: o nigor-tray mostra ou esconde o painel
                     launchAnchored(NIGOR_TRAY_EXECUTABLE, "nigor-tray", gTrayBox);
-                } else if (boxHit(gBatteryBox, ev.xbutton.x)) {
+                } else if (boxHit(gBatteryBox, axis)) {
                     // bateria: portátil e dispositivos sem fios (clicar fora fecha)
                     launchAnchored("/nigor/bin/nigor-power", "nigor-power", gBatteryBox);
-                } else if (boxHit(gClockBox, ev.xbutton.x)) {
+                } else if (boxHit(gClockBox, axis)) {
                     // relógio: painel do nigor-notify (como a data/hora no Windows)
                     if (fork() == 0) { setsid(); execl("/nigor/bin/nigor-notify", "nigor-notify", "--painel", (char*)nullptr); _exit(127); }
-                } else if (boxHit(gSecurityBox, ev.xbutton.x)) {
+                } else if (boxHit(gSecurityBox, axis)) {
                     // CyberSafe: painel de estado; um segundo clique fecha-o
                     launchAnchored(NIGOR_SECURITY_EXECUTABLE, "nigor-security", gSecurityBox);
                 }
             }
+        }
+        if (dockDrop.waiting && std::chrono::steady_clock::now() >= dockDrop.deadline) {
+            dockDrop.reply("XdndFinished", false);
+            dockDrop = {};
         }
         if (reloadFlag) {
             reloadFlag = 0;
@@ -2943,26 +3657,47 @@ int main(int argc, char** argv) {
         }
         updateAutoHide();
         // Gota: avança a mola até assentar (só enquanto se mexe; parada não custa nada).
-        bool dropMoving = false;
+        bool dropMoving = !dockPriorCentres.empty();
+        if (dropMoving) dirty = true;
         {
             static auto lastStep = std::chrono::steady_clock::now();
             const auto now = std::chrono::steady_clock::now();
             const double dt = std::min(0.05, std::chrono::duration<double>(now - lastStep).count());
             lastStep = now;
-            if (gDrop.t < 1 || gDrop.tSquash < 1) { dropMoving = gDrop.step(dt); dirty = true; }
-            if (gSurf.animate && gLiquid.ready() && gLight.step(dt, nigor_appearance::motion() != nigor_appearance::Motion::Normal)) {
+            const double goal = dockMagnify && dockMotionMs && hoverIndex >= 0 && !armed ? 1 : 0;
+            if (std::abs(goal - dockPower) > .001) {
+                dockPower = std::clamp(dockPower + (goal > dockPower ? 1 : -1) *
+                                       1000 * dt / std::max(1, dockMotionMs), 0.0, 1.0);
+                dropMoving = true;
+                dirty = true;
+            }
+            if (gDrop.t < 1 || gDrop.tSquash < 1) { dropMoving |= gDrop.step(dt); dirty = true; }
+            if (gSurf.animate && gLiquid.ready() && gLight.step(dt, dockMotion != nigor_appearance::Motion::Normal)) {
                 dropMoving = true;
                 dirty = true;
             }
         }
         if (readSecurityTone()) dirty = true;
         if (batteryTick()) dirty = true;
-        if (dirty) {
+        if (!launching.empty()) {
+            static auto lastPulse = std::chrono::steady_clock::time_point{};
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastPulse >= std::chrono::milliseconds(dockMotion == nigor_appearance::Motion::Off ? 500 : 150)) {
+                std::erase_if(launching, [&](const auto& pair) { return pair.second <= now; });
+                lastPulse = now;
+                dirty = true;
+            }
+        }
+        // XRender transport has the same budget as the CPU rendering, even while the pointer floods X.
+        const auto frameDue = lastDraw + std::chrono::milliseconds(dropMoving || dockPower > 0 ? 40 : 16);
+        const auto frameNow = std::chrono::steady_clock::now();
+        if (dirty && frameNow >= frameDue) {
             dirty = false;
+            lastDraw = frameNow;
             drawBar();
             // As células acabaram de mudar: a pré-visualização segue (ou fecha se o botão sumiu).
-            if (tipShown >= 0 && tipShown < (int)cells.size()) openTip(tipShown);
-            else if (tipShown >= 0) updateTooltip(-2);
+            if (tipShown >= 0 && tipShown < (int)cells.size() && cells[tipShown].wins != tipWins) openTip(tipShown);
+            else if (tipShown >= (int)cells.size()) updateTooltip(-2);
         }
         int fd = ConnectionNumber(dpy);
         if (gameCheckPending) { gameCheckPending = false; pauseSecurityForGames(); }
@@ -2970,8 +3705,10 @@ int main(int argc, char** argv) {
         // Acordar só o necessário: escondida, espreita a borda a cada 100 ms; visível,
         // o rato a sair da barra (LeaveNotify) acorda o ciclo e o temporizador de 150 ms
         // corre a 50 ms; parada, 500 ms chegam para o relógio e as leituras.
-        const int wakeMs = dropMoving ? 16
-                         : tipActive() || (autoHide && autoHideAwayTiming) ? 50
+        const int wakeMs = dirty ? std::max(1, (int)std::chrono::ceil<std::chrono::milliseconds>(
+                            frameDue - std::chrono::steady_clock::now()).count())
+                         : dropMoving ? 16
+                         : tipActive() || (autoHide && autoHideAwayTiming) || !launching.empty() ? 50
                          : autoHide && barHidden() ? 100 : 500;
         audio.wait(fd, wakeMs);
         if (std::chrono::steady_clock::now() > deadline) {

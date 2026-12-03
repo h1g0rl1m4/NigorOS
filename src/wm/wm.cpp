@@ -214,7 +214,7 @@ void focusNextVisible(Window skip);
 void setActiveWindow(Window c);
 
 // config (loadWmConfig)
-bool gBarTop = false;
+int gBarEdge = 0;
 int gBorderWidth = 2, gTitlebarH = 22;
 // window_manager.titlebar_height é o mínimo pedido pelo utilizador; a altura
 // efetiva cresce quando a letra configurada não cabe (applyTitlebarMetrics).
@@ -281,8 +281,9 @@ void loadWmConfig() {
     if (!v.empty()) gInactive = v;
     v = cfg("taskbar", "height");
     if (!v.empty() && atoi(v.c_str()) > 0) gBarH = atoi(v.c_str());
-    v = cfg("taskbar", "position");
-    gBarTop = (v == "top");
+    v = cfg("dock", "position");
+    if (v.empty()) v = cfg("taskbar", "position");
+    gBarEdge = v == "top" ? 1 : v == "left" ? 2 : v == "right" ? 3 : 0;
 }
 
 unsigned long hexColor(const char* hex) {
@@ -354,7 +355,8 @@ bool isSecondaryBarAtom(Atom a) {
     const auto hit = gBarAtomCache.find(a);
     if (hit != gBarAtomCache.end()) return hit->second;
     char* name = XGetAtomName(dpy, a);
-    const bool yes = name && std::strncmp(name, "_NIGOR_BAR_HIDDEN_", 18) == 0;
+    const bool yes = name && (std::strncmp(name, "_NIGOR_BAR_HIDDEN_", 18) == 0 ||
+                              std::strncmp(name, "_NIGOR_BAR_RECT_", 16) == 0);
     if (name) XFree(name);
     return gBarAtomCache[a] = yes;
 }
@@ -373,26 +375,40 @@ bool secondaryBarVisible(nigor_display::Rect monitor) {
 // Altura que a barra principal desenha de facto (_NIGOR_BAR_RECT, publicada
 // pela barra): pode ser maior que [taskbar] height (gBar.minHeight da letra).
 // Sem a propriedade (barra antiga ou ausente) vale a configuração.
-int barReserve() {
+std::pair<int, int> barReserve(Atom property) {
     Atom got; int fmt = 0; unsigned long n = 0, after = 0; unsigned char* p = nullptr;
-    int h = gBarH;
-    if (XGetWindowProperty(dpy, root, aBarRect, 0, 4, False, XA_CARDINAL, &got, &fmt, &n, &after, &p) == Success &&
-        p) {
+    int size = gBarH, edge = gBarEdge;
+    if (XGetWindowProperty(dpy, root, property, 0, 5, False, XA_CARDINAL, &got, &fmt, &n, &after, &p) == Success && p) {
         const auto* v = reinterpret_cast<unsigned long*>(p);
-        if (got == XA_CARDINAL && fmt == 32 && n == 4 && v[3] >= 18 && v[3] <= 200) h = (int)v[3];
+        if (got == XA_CARDINAL && fmt == 32 && n >= 4) {
+            if (n == 5 && v[4] <= 3) edge = (int)v[4];
+            const unsigned long thickness = v[n == 5 && edge >= 2 ? 2 : 3];
+            if (thickness >= 18 && thickness <= 200) size = (int)thickness;
+        }
         XFree(p);
     }
-    return h;
+    return {size, edge};
 }
-nigor_display::Rect workArea(nigor_display::Rect window) {
-    auto area=nigor_display::containing(dpy,window);
-    const bool isPrimary=nigor_display::same(area,nigor_display::primary(dpy));
-    if((isPrimary && !readBarVisibility()) || (!isPrimary && secondaryBarVisible(area))) {
-        const int reserved=std::min(isPrimary ? barReserve() : gBarH,area.h-1);
-        if(gBarTop) area.y+=reserved;
-        area.h-=reserved;
+nigor_display::Rect reserveDock(nigor_display::Rect area, int size, int edge) {
+    if (edge >= 2) {
+        const int reserved = std::clamp(size, 0, std::max(0, area.w - 1));
+        if (edge == 2) area.x += reserved;
+        area.w -= reserved;
+    } else {
+        const int reserved = std::clamp(size, 0, std::max(0, area.h - 1));
+        if (edge == 1) area.y += reserved;
+        area.h -= reserved;
     }
     return area;
+}
+nigor_display::Rect workArea(nigor_display::Rect window) {
+    auto area = nigor_display::containing(dpy, window);
+    const bool primary = nigor_display::same(area, nigor_display::primary(dpy));
+    if ((primary && readBarVisibility()) || (!primary && !secondaryBarVisible(area))) return area;
+    const auto property = primary ? aBarRect : XInternAtom(dpy,
+        ("_NIGOR_BAR_RECT_" + std::to_string(area.x) + "_" + std::to_string(area.y)).c_str(), True);
+    const auto [size, edge] = property == None ? std::pair{gBarH, gBarEdge} : barReserve(property);
+    return reserveDock(area, size, edge);
 }
 int workY() { return workArea(nigor_display::primary(dpy)).y; }
 
@@ -1598,6 +1614,11 @@ static int selftest() {
         check(engineLibrary("/usr/lib/libSDL2-2.0.so.0") && engineLibrary("/x/natives/liblwjgl_glfw.so") &&
               engineLibrary("/g/UnityPlayer.so") && !engineLibrary("/usr/lib/libGL.so.1") &&
               !engineLibrary("/usr/lib/libgdk-3.so"), "jogo: bibliotecas de motor");
+    }
+    const auto left = reserveDock({100, 50, 900, 600}, 48, 2);
+    if (left.x != 148 || left.y != 50 || left.w != 852 || left.h != 600) {
+        ++fails;
+        puts("FAIL Dock à esquerda: reserva da área útil");
     }
     printf("wm selftest: %d falhas\n", fails);
     return fails ? 1 : 0;

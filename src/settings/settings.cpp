@@ -22,6 +22,7 @@
 #include <csignal>
 #include <dirent.h>
 #include <string>
+#include <map>
 #include <vector>
 
 #include <sys/stat.h>
@@ -111,6 +112,17 @@ std::string get(const std::string& sec, const std::string& key,
                 const std::string& def = "") {
     for (auto& c : conf)
         if (c.sec == sec && c.key == key) return c.val;
+    if (sec == "dock") {
+        if (key == "position") return get("taskbar", key, "bottom");
+        if (key == "align") return "center";
+        if (key == "icon_size") return "40";
+        if (key == "active_click") return "minimize";
+        if (key == "magnify_scale") return "1.6";
+        if (key == "magnify_ms") return "160";
+        if (key == "magnify" || key == "magnify_neighbours" || key == "tooltip" || key == "previews")
+            return "true";
+    }
+    if (sec == "appearance" && key == "motion") return "normal";
     return def;
 }
 
@@ -359,10 +371,29 @@ void buildPages() {
         pages.push_back(p);
     }
     {
-        Page p{"Barra de tarefas", "Posição e conteúdo", {}};
-        p.rows.push_back({"Posição da barra", "onde a barra fica no ecrã",
-                          "taskbar", "position", "", {"bottom", "top"}, 0, 0,
-                          1, CHOICE});
+        Page p{"Dock", "Posição, aparência e interação", {}};
+        p.rows.push_back({"Posição", "Borda do ecrã", "taskbar", "position",
+                          "", {"bottom", "top", "left", "right"}, 0, 0, 1, CHOICE});
+        p.rows.push_back({"Alinhamento das aplicações", "", "dock", "align",
+                          "", {"center", "start", "end"}, 0, 0, 1, CHOICE});
+        p.rows.push_back({"Tamanho dos ícones", "Em píxeis", "dock", "icon_size",
+                          "px", {}, 28, 64, 2, STEPPER});
+        p.rows.push_back({"Ampliar ícones", "A ampliação completa requer compositor", "dock", "magnify",
+                          "", {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Ampliar ícones vizinhos", "", "dock", "magnify_neighbours",
+                          "", {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Ampliação máxima", "", "dock", "magnify_scale",
+                          "", {"1.2", "1.4", "1.6", "1.8", "2.0"}, 0, 0, 1, CHOICE});
+        p.rows.push_back({"Duração da ampliação", "", "dock", "magnify_ms",
+                          "ms", {}, 60, 500, 20, STEPPER});
+        p.rows.push_back({"Movimento do sistema", "Também se aplica ao menu e aos painéis", "appearance", "motion",
+                          "", {"normal", "reduced", "off"}, 0, 0, 1, CHOICE});
+        p.rows.push_back({"Mostrar nome da aplicação", "", "dock", "tooltip",
+                          "", {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Pré-visualizar janelas", "", "dock", "previews",
+                          "", {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Clique na aplicação ativa", "", "dock", "active_click",
+                          "", {"minimize", "none", "cycle"}, 0, 0, 1, CHOICE});
         p.rows.push_back({"Altura da barra", "em píxeis", "taskbar", "height",
                           "", {}, 22, 56, 2, STEPPER});
         p.rows.push_back({"Mostrar relógio", "hora no canto da barra",
@@ -484,6 +515,15 @@ std::string valueLabel(const Row& r) {
     std::string v = get(r.sec, r.key);
     if (r.type == TOGGLE) return v == "true" ? "ON" : "OFF";
     if (r.type == STEPPER) return v + " " + r.unit;
+    if (r.sec == "dock" || (r.sec == "appearance" && r.key == "motion")) {
+        static const std::map<std::string, std::string> labels{
+            {"bottom", "Inferior"}, {"top", "Superior"}, {"left", "Esquerda"}, {"right", "Direita"},
+            {"center", "Centro"}, {"start", "Início"}, {"end", "Fim"}, {"minimize", "Minimizar"},
+            {"none", "Sem ação"}, {"cycle", "Alternar janelas"},
+            {"normal", "Normal"}, {"reduced", "Reduzido"}, {"off", "Desligado"}};
+        if (const auto it = labels.find(v); it != labels.end()) return it->second;
+        if (r.key == "magnify_scale") return v + "×";
+    }
     if (r.sec == "mime" && v.size() > 8 && v.compare(v.size() - 8, 8, ".desktop") == 0) return v.substr(0, v.size() - 8);
     return v;
 }
@@ -881,7 +921,9 @@ static int selftest() {
               "conteudo da pagina nao seleciona abas");
         curPage = (int)page;
         for (size_t row = 0; row < pages[page].rows.size(); ++row) {
-            int y = 84 + (int)row * (ROWH + 8) + 16;
+            const int visible = std::max(1, (H - 84 - 48) / (ROWH + 8));
+            scrollRows = std::max(0, (int)row - visible + 1);
+            int y = 84 + ((int)row - scrollRows) * (ROWH + 8) + 16;
             check(navAt(W - 200 + 10, y) == -1 &&
                       rowAt(W - 200 + 10, y) == (int)row,
                   "clique na opcao pertence a linha, nao ao menu");
@@ -985,7 +1027,8 @@ int main(int argc, char** argv) {
     for (int a = 1; a + 1 < argc; ++a)
         if (!strcmp(argv[a], "--pagina"))
             for (size_t k = 0; k < pages.size(); ++k)
-                if (!strcasecmp(pages[k].name.c_str(), argv[a + 1])) curPage = (int)k;
+                if (!strcasecmp(pages[k].name.c_str(), argv[a + 1]) ||
+                    (pages[k].name == "Dock" && !strcasecmp("Barra de tarefas", argv[a + 1]))) curPage = (int)k;
     dpy = XOpenDisplay(nullptr);
     if (!dpy) { fprintf(stderr, "nigor-settings: sem display\n"); return 1; }
     scr = DefaultScreen(dpy);

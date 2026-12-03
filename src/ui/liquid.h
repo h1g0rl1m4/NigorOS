@@ -614,30 +614,54 @@ inline void drop(Glass& g, double x, double y, double w, double h, const Spotlig
 inline void beam(Glass& g, const Light& L, const Spotlight& s, int top = 0) {
     if (!g.ready() || L.power <= 0.004) return;
     const double power = L.power * s.beam;
-    const int x0 = std::max(0, (int)(L.x - 110)), x1 = std::min(g.w, (int)(L.x + 110));
+    const int origin = (int)std::lround(L.x), pointerY = (int)std::lround(L.y);
+    const int x0 = std::max(0, origin - 110), x1 = std::min(g.w, origin + 110);
     const double hgt = std::max(1, g.h - top);
-    for (int py = top; py < g.h; ++py)
-        for (int px = x0; px < x1; ++px) {
-            uint32_t& o = g.out[(size_t)py * g.w + px];
-            if (g.argb && (o >> 24) < 255) continue;
-            const double dx = px + 0.5 - L.x, dy = py + 0.5 - top;
-            double a = 0;
-            // cone
-            const double ang = std::abs(std::atan2(dx, std::max(0.01, dy))) * 180 / M_PI;
-            const double wedge = ang <= 10 ? 1 : ang >= 32 ? 0 : 1 - (ang - 10) / 22;
+    // A geometria da fonte e do cone só muda quando a cápsula muda de altura.
+    constexpr int half = 110, stride = half + 1;
+    struct BeamWeights {
+        int height = 0;
+        std::vector<float> cone, source;
+        std::array<float, 56 * 56> glow{};
+    };
+    thread_local BeamWeights weights;
+    if (weights.height != g.h - top) {
+        weights.height = g.h - top;
+        weights.cone.resize((size_t)weights.height * stride);
+        weights.source.resize(weights.cone.size());
+        for (int y = 0; y < weights.height; ++y) {
+            const double dy = y + .5;
             const double fade = std::clamp(1 - dy / (hgt * 1.15), 0.0, 1.0);
-            a += wedge * fade * power * 0.5;
-            // brilho no ponteiro: radial 56 px, a 50 % da cor
-            const double rr = std::hypot(px + 0.5 - L.x, py + 0.5 - L.y);
-            a += 0.5 * std::max(0.0, 1 - rr / 56) * power * 0.28;
-            // fonte: 34×3 px colada ao topo, com brilho à volta
-            const double ex = std::max(0.0, std::abs(dx) - 17), ey = std::max(0.0, dy - 3);
-            const double src = std::hypot(ex, ey) < 0.5 ? 1 : 0.8 * std::exp(-std::hypot(ex, ey) / 5);
-            a += src * std::min(1.0, power * 1.4);
-            a = std::clamp(a, 0.0, 1.0);
-            if (a < 0.003) continue;
-            o = finish(g, nigor_glass::over(s.light, a, rgbOf(o & 0xFFFFFFu)), 1);
+            for (int x = 0; x <= half; ++x) {
+                const double angle = std::atan2(x, dy) * 180 / M_PI;
+                const double distance = std::hypot(std::max(0, x - 17), std::max(0.0, dy - 3));
+                weights.cone[(size_t)y * stride + x] = std::clamp((32 - angle) / 22, 0.0, 1.0) * fade * .5;
+                weights.source[(size_t)y * stride + x] = distance < .5 ? 1 : .8 * std::exp(-distance / 5);
+            }
         }
+        for (int y = 0; y < 56; ++y)
+            for (int x = 0; x < 56; ++x)
+                weights.glow[y * 56 + x] = .14 * std::max(0.0, 1 - std::hypot(x, y) / 56);
+    }
+    const double core = std::min(1.0, power * 1.4);
+    const int red = std::lround(255 * s.light.r), green = std::lround(255 * s.light.g), blue = std::lround(255 * s.light.b);
+    for (int py = top; py < g.h; ++py) {
+        const auto row = (size_t)(py - top) * stride;
+        const int gy = std::abs(py - pointerY);
+        for (int px = x0; px < x1; ++px) {
+            uint32_t& pixel = g.out[(size_t)py * g.w + px];
+            if (g.argb && (pixel >> 24) < 255) continue;
+            const int dx = std::abs(px - origin);
+            double alpha = weights.cone[row + dx] * power + weights.source[row + dx] * core;
+            if (gy < 56 && dx < 56) alpha += weights.glow[gy * 56 + dx] * power;
+            const int a = (int)(std::clamp(alpha, 0.0, 1.0) * 255 + .5);
+            if (!a) continue;
+            auto mix = [&](int base, int ink) { return (base * (255 - a) + ink * a + 127) / 255; };
+            pixel = (pixel & 0xFF000000u) |
+                    (mix((pixel >> 16) & 255, red) << 16) |
+                    (mix((pixel >> 8) & 255, green) << 8) | mix(pixel & 255, blue);
+        }
+    }
 }
 
 // ---- X ----

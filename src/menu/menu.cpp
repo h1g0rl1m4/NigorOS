@@ -282,7 +282,7 @@ void addSettingsPages(std::vector<App>& apps) {
         {"Atualizações", "atualizar update pacman sistema"},
         {"Pesquisa e privacidade", "index indice pesquisa procurar ficheiros excluir pastas privacidade"},
         {"Área de trabalho", "imagem de fundo wallpaper icones grelha"},
-        {"Barra de tarefas", "barra posicao ocultar relogio"},
+        {"Dock", "barra de tarefas posicao ocultar relogio"},
         {"Janelas", "molduras barra de titulo gelatina wobbly alt tab"},
         {"Sistema", "ecra ecras monitor resolucao segundo ecra hdmi sessao"},
         {"Segurança", "cybersafe antivirus firewall seguranca"},
@@ -387,8 +387,7 @@ std::vector<App> loadApps(int pinnedCount) {
                                 std::string(home) + "/.local/share/flatpak/exports/share/applications",
                                 "/var/lib/flatpak/exports/share/applications", "/usr/local/share/applications",
                                 "/usr/share/applications"};
-    std::set<std::string> seen, pinnedProgs;
-    for (const App& p : apps) pinnedProgs.insert(execBase(p.exec));
+    std::set<std::string> seen;
     std::vector<App> found;
     const std::string lang = userLang();
     for (const std::string& dir : dirs) {
@@ -401,8 +400,13 @@ std::vector<App> loadApps(int pinnedCount) {
             std::string text((std::istreambuf_iterator<char>(in)), {});
             App a;
             a.id = f;
-            if (text.size() < 64 * 1024 && parseDesktop(text, lang, a) && !pinnedProgs.count(execBase(a.exec)))
-                found.push_back(a);
+            if (text.size() >= 64 * 1024 || !parseDesktop(text, lang, a)) continue;
+            const auto pinned = std::find_if(apps.begin(), apps.end(), [&](const App& item) {
+                return execBase(item.exec) == execBase(a.exec);
+            });
+            if (pinned == apps.end()) found.push_back(a);
+            else if (pinned->id.empty() && execBase(pinned->exec) == a.id.substr(0, a.id.size() - 8))
+                pinned->id = a.id;
         }
         closedir(d);
     }
@@ -448,7 +452,7 @@ bool grabMenu() {
     // two seconds while a button is held; never proceed without a valid grab.
     for (int attempt = 0; attempt < 200; ++attempt) {
         pointerStatus = XGrabPointer(dpy, root, True,
-            ButtonPressMask | PointerMotionMask, GrabModeAsync, GrabModeAsync,
+            ButtonPressMask | ButtonReleaseMask | PointerMotionMask, GrabModeAsync, GrabModeAsync,
             None, None, CurrentTime);
         if (pointerStatus != AlreadyGrabbed) break;
         Window rr, child; int rx, ry, wx, wy; unsigned int buttons = 0;
@@ -855,10 +859,13 @@ Window readWindowProp(Window w, const char* name) {
 int barEffectiveHeight(int configured) {
     Atom got; int fmt = 0; unsigned long n = 0, after = 0; unsigned char* p = nullptr;
     int height = configured;
-    if (XGetWindowProperty(dpy, root, XInternAtom(dpy, "_NIGOR_BAR_RECT", False), 0, 4, False, XA_CARDINAL, &got,
+    if (XGetWindowProperty(dpy, root, XInternAtom(dpy, "_NIGOR_BAR_RECT", False), 0, 5, False, XA_CARDINAL, &got,
                            &fmt, &n, &after, &p) == Success && p) {
         const auto* v = reinterpret_cast<unsigned long*>(p);
-        if (got == XA_CARDINAL && fmt == 32 && n == 4 && v[3] >= 18 && v[3] <= 200) height = (int)v[3];
+        if (got == XA_CARDINAL && fmt == 32 && n >= 4) {
+            const unsigned long thickness = v[n == 5 && (v[4] == 2 || v[4] == 3) ? 2 : 3];
+            if (thickness >= 18 && thickness <= 200) height = (int)thickness;
+        }
         XFree(p);
     }
     return height;
@@ -1101,10 +1108,13 @@ int main(int argc, char** argv) {
     previousActive = readWindowProp(root, "_NET_ACTIVE_WINDOW");
     const auto place = [&](int& x, int& y) {
         const auto m = nigor_display::primary(dpy);
-        mw = std::min(460 + 2 * (px - 13) * 8, m.w - 16);
-        mh = std::min(640, m.h - barH - 16);
-        x = m.x + 8;
-        y = std::max(m.y, m.y + (cfg("position") == "top" ? barH + 8 : m.h - barH - mh - 8));
+        auto side = nigor_appearance::setting("dock", "position");
+        if (side.empty()) side = cfg("position");
+        const bool lateral = side == "left" || side == "right";
+        mw = std::clamp(460 + 2 * (px - 13) * 8, 1, std::max(1, m.w - (lateral ? barH : 0) - 16));
+        mh = std::max(1, std::min(640, m.h - (lateral ? 0 : barH) - 16));
+        x = m.x + (side == "left" ? barH + 8 : side == "right" ? m.w - mw - barH - 8 : 8);
+        y = m.y + (lateral ? (m.h - mh) / 2 : side == "top" ? barH + 8 : m.h - barH - mh - 8);
     };
     int x = 0, y = 0;
     place(x, y);
@@ -1125,7 +1135,7 @@ int main(int argc, char** argv) {
     XSetWindowAttributes swa{};
     swa.background_pixel = liquid.ready() && surf.argb ? 0 : c.surface;
     swa.override_redirect = True;
-    swa.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | PointerMotionMask;
+    swa.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask;
     win = nigor_glass::create(dpy, root, x, y, mw, mh, surf, swa, CWBackPixel | CWOverrideRedirect | CWEventMask);
     nigor_glass::mark(dpy, win, surf);
     XClassHint ch{const_cast<char*>("nigor-menu"), const_cast<char*>("Nigor-menu")};
@@ -1218,6 +1228,8 @@ int main(int argc, char** argv) {
             if (lx >= h.x && lx < h.x + h.w && ly >= h.y && ly < h.y + h.h) return &h;
         return nullptr;
     };
+    int pressedTarget = -1, pressX = 0, pressY = 0;
+    std::string pressedId;
     for (;;) {
         XEvent ev;
         XNextEvent(dpy, &ev);
@@ -1299,6 +1311,34 @@ int main(int argc, char** argv) {
                 const auto now = std::chrono::steady_clock::now();
                 if (now - last >= std::chrono::milliseconds(16)) { last = now; draw(); }
             }
+        } else if (ev.type == ButtonRelease && ev.xbutton.button == Button1 && pressedTarget >= 0) {
+            const int target = pressedTarget;
+            pressedTarget = -1;
+            const int dx = ev.xbutton.x_root - pressX, dy = ev.xbutton.y_root - pressY;
+            if (dx * dx + dy * dy <= 36) {
+                activateTarget(target);
+                draw();
+            } else if (pressedId.ends_with(".desktop")) {
+                Window child;
+                int x, y;
+                if (XTranslateCoordinates(dpy, root, root, ev.xbutton.x_root, ev.xbutton.y_root, &x, &y, &child) && child) {
+                    XWindowAttributes attr{};
+                    const Atom cells = XInternAtom(dpy, "_NIGOR_BAR_CELLS", False);
+                    Atom type = None; int format; unsigned long n, remaining; unsigned char* data = nullptr;
+                    XGetWindowProperty(dpy, child, cells, 0, 1, False, XA_CARDINAL, &type, &format, &n, &remaining, &data);
+                    if (data) XFree(data);
+                    if (type == XA_CARDINAL && XGetWindowAttributes(dpy, child, &attr)) {
+                        const Atom pin = XInternAtom(dpy, "_NIGOR_DOCK_PIN", False);
+                        XChangeProperty(dpy, child, pin, XA_STRING, 8, PropModeReplace,
+                                        reinterpret_cast<const unsigned char*>(pressedId.data()), (int)pressedId.size());
+                        XEvent message{};
+                        message.xclient = {ClientMessage, 0, False, dpy, child, pin, 32, {}};
+                        message.xclient.data.l[0] = attr.width > attr.height ? x - attr.x : y - attr.y;
+                        XSendEvent(dpy, child, False, NoEventMask, &message);
+                        return closeMenu();
+                    }
+                }
+            }
         } else if (ev.type == ButtonPress) {
             int lx = 0, ly = 0;
             local(ev.xbutton.x_root, ev.xbutton.y_root, lx, ly);
@@ -1311,7 +1351,13 @@ int main(int argc, char** argv) {
             if (lx < 0 || ly < 0 || lx >= mw || ly >= mh) return closeMenu();   // clique fora fecha
             const Hit* h = hitAt(lx, ly);
             if (!h) continue;
-            if (h->target >= 0 && !confirmKind) activateTarget(h->target);
+            if (h->target >= 0 && !confirmKind && ev.xbutton.button == Button1) {
+                pressedTarget = h->target;
+                pressX = ev.xbutton.x_root;
+                pressY = ev.xbutton.y_root;
+                const auto options = targets();
+                pressedId = h->target < (int)options.size() ? apps[options[h->target]].id : "";
+            }
             else if (h->target == -1 || h->target == -2) confirmKind = -h->target;
             else if (h->target == -5) powerMenu = !powerMenu;
             else if (h->target == -3) lockScreen(false);

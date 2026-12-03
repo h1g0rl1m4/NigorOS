@@ -34,8 +34,8 @@ $(OUT)/nigor-settings: src/settings/settings.cpp $(UI)
 $(OUT)/nigor-wobbly: src/wobbly/wobbly.cpp src/ui/appearance.h
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ -lX11 -lXext -lXcomposite -lGL
 $(OUT)/nigor-bar: src/bar/taskbar.cpp src/bar/dock.h $(NET) $(UI) $(wildcard src/network/*.h) $(SEC_DEPS)
-	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(CYBERSAFE) $(XFT_C) $$(pkg-config --cflags libnm libpulse) \
-	    src/bar/taskbar.cpp $(NET) -o $@ $$(pkg-config --libs libnm libpulse zlib libsystemd libturbojpeg) $(X11) -lXrender $(XFT_L)
+	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(CYBERSAFE) $(XFT_C) $$(pkg-config --cflags libnm libpulse gio-2.0) \
+	    src/bar/taskbar.cpp $(NET) -o $@ $$(pkg-config --libs libnm libpulse gio-2.0 zlib libsystemd libturbojpeg) $(X11) -lXrender $(XFT_L)
 # Painel de rede: o fonte reproduz o binário de 30/10 em texto e comportamento
 # (não byte a byte: as opções de compilação originais não são conhecidas).
 $(OUT)/nigor-network: src/network/network_panel.cpp $(NET) $(UI) $(wildcard src/network/*.h)
@@ -100,6 +100,9 @@ $(OUT)/nigor-index-watch: src/index/watch.cpp
 $(OUT)/nigor-display: src/display/display.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 
+# Devolve o erro do autoteste mesmo quando só se mostra a última linha.
+check: private SHELL := /bin/bash
+check: private .SHELLFLAGS := -o pipefail -c
 check: all
 	$(OUT)/nigor-wm --selftest | tail -1
 	$(OUT)/nigor-switcher --selftest | tail -1
