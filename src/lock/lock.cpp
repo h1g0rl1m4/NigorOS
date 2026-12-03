@@ -235,12 +235,19 @@ int main(int argc, char** argv) {
     XSync(dpy, False);
     if (suspend && fork() == 0) { execl("/usr/bin/systemctl", "systemctl", "suspend", (char*)nullptr); _exit(127); }
 
-    nigor_text::Font font = nigor_text::open(dpy, 16), small = nigor_text::open(dpy, 14), big;
-    // O relógio é maior do que o teto de nigor_text::open (feito para janelas normais).
-    const std::string clockFont = std::string(monoFamily) + ":pixelsize=80:weight=200";
-    big.xft = XftFontOpenName(dpy, DefaultScreen(dpy), clockFont.c_str());
-    if (big.xft) { big.ascent = big.xft->ascent; big.descent = big.xft->descent; }
-    else big = nigor_text::open(dpy, 20, true);
+    nigor_text::Font font = nigor_text::open(dpy, 16), small = nigor_text::open(dpy, 14), big, dateFont, nameFont, initialFont;
+    // Relógio e data como na referência: Noto Sans fina, o relógio a ~18 % da altura do ecrã.
+    // (Maiores do que o teto de nigor_text::open, feito para janelas normais.)
+    auto xft = [&](nigor_text::Font& f, int px, const char* weight, bool bold) {
+        const std::string name = std::string(nigor_appearance::interfaceFamily) + ":pixelsize=" + std::to_string(px) + weight;
+        f.xft = XftFontOpenName(dpy, DefaultScreen(dpy), name.c_str());
+        if (f.xft) { f.ascent = f.xft->ascent; f.descent = f.xft->descent; }
+        else f = nigor_text::open(dpy, std::min(px, 28), bold);
+    };
+    xft(big, std::clamp(mon.h * 176 / 1000, 72, 260), ":weight=40", false);
+    xft(dateFont, std::clamp(mon.h / 41, 18, 34), ":weight=50", false);
+    xft(nameFont, 22, ":bold", true);
+    xft(initialFont, 38, ":bold", true);
     const GC gc = XCreateGC(dpy, win, 0, nullptr);
     std::string pw, message;
     bool checking = false, reveal = false;
@@ -254,13 +261,13 @@ int main(int argc, char** argv) {
     } else {
         nigor_liquid::boxBlur(wall, 28);
         const auto base = nigor_glass::rgb(t.bg);
-        for (uint32_t& px : wall.px) px = nigor_liquid::pack(nigor_glass::over(base, 0.55, nigor_liquid::rgbOf(px)));
+        for (uint32_t& px : wall.px) px = nigor_liquid::pack(nigor_glass::over(base, 0.38, nigor_liquid::rgbOf(px)));
         nigor_liquid::Glass shown;
         shown.w = wall.w; shown.h = wall.h; shown.out = wall.px;
         nigor_liquid::put(dpy, backdrop, gc, shown, visual, depth);
     }
     // Cartão do utilizador em vidro espesso (Material::Thick) sobre o fundo real.
-    const int cardW = 420, cardH = 236, cardX = (mon.w - cardW) / 2, cardY = mon.h / 2 + 10;
+    const int cardW = 420, cardH = 230, cardX = (mon.w - cardW) / 2, cardY = mon.h * 565 / 1000;
     nigor_liquid::Glass card;
     if (!wall.px.empty()) {
         nigor_liquid::Image under{cardW, cardH, std::vector<uint32_t>((size_t)cardW * cardH)};
@@ -294,30 +301,49 @@ int main(int argc, char** argv) {
         static const char* meses[] = {"janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto",
                                       "setembro", "outubro", "novembro", "dezembro"};
         std::snprintf(date, sizeof date, "%s, %d de %s", dias[lt.tm_wday], lt.tm_mday, meses[lt.tm_mon]);
-        int y = cardY - big.height() - font.height() - s5 - 40;
-        const int logo = std::clamp(mon.h / 18, 24, 48);
-        nigor_icon::paintRedVelvetIcon(dpy, buf, "nigor-emblem", logo, (mon.w - logo) / 2, std::max(12, mon.h / 13 - logo / 2));
+        int y = mon.h * 14 / 100;
+        const int logo = std::clamp(mon.h / 23, 24, 48);
+        nigor_icon::paintRedVelvetIcon(dpy, buf, "nigor-emblem", logo, (mon.w - logo) / 2, std::max(12, mon.h * 52 / 1000));
         centered(big, t.text, hm, y);
-        y += big.height() + s2;
-        centered(font, t.textDim, date, y);
+        y += big.height() - big.descent / 2;
+        centered(dateFont, t.text, date, y);
         // Cartão: vidro espesso (ou laca, sem papel de parede).
         if (card.ready()) nigor_liquid::put(dpy, buf, gc, card, visual, depth, cardX, cardY);
         else ember::rounded(dpy, buf, gc, cardX, cardY, cardW, cardH, r2, ember::color(dpy, t.surface));
-        // Avatar neutro para a conta.
-        const int av = 64, ax = (mon.w - av) / 2, ay = cardY + s4;
+        // Avatar com a inicial, a sair do topo do cartão (referência), num anel carmesim.
+        const int av = 96, ax = (mon.w - av) / 2, ay = cardY - av * 3 / 5;
+        XSetForeground(dpy, gc, ember::color(dpy, t.accent));
+        XFillArc(dpy, buf, gc, ax - 3, ay - 3, av + 6, av + 6, 0, 360 * 64);
         XSetForeground(dpy, gc, ember::color(dpy, t.accentFill));
         XFillArc(dpy, buf, gc, ax, ay, av, av, 0, 360 * 64);
-        ember::userGlyph(dpy, buf, gc, ax, ay, av, ember::color(dpy,t.text));
+        {
+            const std::string initial = fullName.empty() ? "?" : std::string(1, (char)std::toupper((unsigned char)fullName[0]));
+            XSetForeground(dpy, gc, ember::color(dpy, t.text));
+            nigor_text::draw(dpy, buf, gc, initialFont, (mon.w - nigor_text::width(dpy, initialFont, initial)) / 2,
+                             ay + (av + initialFont.ascent - initialFont.descent) / 2, initial);
+        }
         y = ay + av + s3;
-        centered(font, t.text, fullName, y);
-        y += font.height() + s3;
-        const int bw = 320, bh = font.height() + 2 * s3, bx = (mon.w - bw) / 2;
-        ember::rounded(dpy, buf, gc, bx, y, bw, bh, bh / 2, ember::color(dpy, t.outline));
+        centered(nameFont, t.text, fullName, y);
+        y += nameFont.height();
+        centered(small, t.textDim, "Sessão bloqueada", y);
+        y += small.height() + s4;
+        const int bw = 356, bh = 52, bx = (mon.w - bw) / 2;
+        ember::rounded(dpy, buf, gc, bx - 2, y - 2, bw + 4, bh + 4, bh / 2 + 2, ember::color(dpy, t.accentFill));
+        ember::rounded(dpy, buf, gc, bx, y, bw, bh, bh / 2, ember::color(dpy, t.accent));
         ember::rounded(dpy, buf, gc, bx + 1, y + 1, bw - 2, bh - 2, bh / 2 - 1, ember::color(dpy, t.sunken));
-        XSetForeground(dpy, gc, ember::color(dpy, t.accent));   // a fita: foco no campo
-        XFillRectangle(dpy, buf, gc, bx + bh / 2, y + bh - 3, bw - bh, 2);
+        {   // botão redondo de entrar, com a seta (Enter)
+            const int gs = 38, gx = bx + bw - gs - 7, gy = y + (bh - gs) / 2;
+            XSetForeground(dpy, gc, ember::color(dpy, t.accentFill));
+            XFillArc(dpy, buf, gc, gx, gy, gs, gs, 0, 360 * 64);
+            XSetForeground(dpy, gc, ember::color(dpy, t.text));
+            XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
+            XDrawLine(dpy, buf, gc, gx + 11, gy + gs / 2, gx + gs - 11, gy + gs / 2);
+            XDrawLine(dpy, buf, gc, gx + gs - 17, gy + gs / 2 - 6, gx + gs - 11, gy + gs / 2);
+            XDrawLine(dpy, buf, gc, gx + gs - 17, gy + gs / 2 + 6, gx + gs - 11, gy + gs / 2);
+            XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
+        }
         // Olho (Tab mostra/esconde): aberto = a mostrar.
-        const int ex = bx + bw - bh / 2 - 10, ey = y + bh / 2;
+        const int ex = bx + bw - 38 - 7 - 22, ey = y + bh / 2;
         XSetForeground(dpy, gc, ember::color(dpy, reveal ? t.accent : t.textDim));
         XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
         XDrawArc(dpy, buf, gc, ex - 9, ey - 6, 18, 12, 0, 360 * 64);
@@ -338,11 +364,13 @@ int main(int argc, char** argv) {
         XkbGetIndicatorState(dpy, XkbUseCoreKbd, &caps);
         if (!message.empty()) centered(small, t.error, message, y);
         else if (caps & 1) centered(small, t.warn, "Caps Lock ativo", y);
-        // Rodapé: estado real (rede, bateria) e as teclas.
+        else centered(small, t.textDim, "Prima Enter para desbloquear · Tab mostra a palavra-passe", y);
+        // Rodapé: estado real (rede e bateria) em baixo à esquerda, como na referência.
         std::string status = networkText();
-        if (const std::string bat = batteryText(); !bat.empty()) status += "  ·  " + bat;
-        centered(small, t.textDim, status, mon.h - 86);
-        centered(small, t.textDim, "Enter desbloqueia · Tab mostra a palavra-passe · Esc limpa", mon.h - 60);
+        if (const std::string bat = batteryText(); !bat.empty()) status += "    " + bat;
+        XSetForeground(dpy, gc, ember::color(dpy, t.text));
+        nigor_text::draw(dpy, buf, gc, small, 40, mon.h - 40, status);
+        centered(small, t.textDim, "Esc limpa", mon.h - 40);
         XCopyArea(dpy, buf, win, gc, 0, 0, mon.w, mon.h, mon.x - all.x, mon.y - all.y);
         XFlush(dpy);
     };
