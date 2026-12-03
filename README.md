@@ -102,7 +102,7 @@ make OUT=build check    # autotestes (não abrem janelas)
 ```
 
 Dependências (Arch): `base-devel libx11 libxft libxrender libxext libxrandr libxfixes
-libxcomposite libxtst pam libpulse libnm systemd-libs zlib libjpeg-turbo libarchive`.
+libxcomposite libxdamage libxtst pam libpulse libnm systemd-libs zlib libjpeg-turbo libarchive`.
 Pormenores em [docs/BUILD.md](docs/BUILD.md).
 
 ## Testes
@@ -121,8 +121,11 @@ que foi ensaiado onde (autotestes, Xephyr, sessão real, máquina virtual, ISO).
 
 ## Limitações conhecidas
 
-- O Liquid Glass não é em tempo real: menus e painéis leem o ecrã quando abrem; a barra e
-  as janelas de aplicação leem só o papel de parede.
+- O menu Iniciar atualiza o Liquid Glass durante o movimento e quando o fundo muda.
+  Definições, Ficheiros e Centro de Aplicações partilham esse caminho. A barra e outras
+  superfícies ainda usam o papel de parede ou uma amostra na abertura, conforme o componente.
+- A Dock dispõe de um estilo em cápsula e de uma barra tradicional. Os dois usam as mesmas
+  aplicações e preferências, com intensidade de vidro e ampliação adequadas a cada estilo.
 - Executáveis sem código-fonte no repositório: calculadora, `nigor-picker`,
   `nigor-theme-xsettings`, `nigor-welcome`, `nigor-intro-player`. O `nigor-hotkeys` tem
   fonte, mas o binário em uso tem funções que o fonte não tem.
@@ -134,7 +137,7 @@ que foi ensaiado onde (autotestes, Xephyr, sessão real, máquina virtual, ISO).
 [Arquitetura](docs/ARCHITECTURE.md) · [Compilar](docs/BUILD.md) · [Testes](docs/TESTING.md) ·
 [Lançamentos](docs/RELEASE.md) · [Estado](docs/PROJECT-STATUS.md) · [Roteiro](ROADMAP.md) ·
 [Alterações](CHANGELOG.md) · [Instalar](INSTALL.md) · [Contribuir](CONTRIBUTING.md) ·
-[Segurança](SECURITY.md) · [Histórico do redesenho](REDESIGN.md)
+[Segurança](SECURITY.md) · [Histórico do redesenho](REDESIGN.md) · [Validação Red Velvet](docs/research/red-velvet/RESULTADOS.md)
 
 ## Componentes de terceiros
 

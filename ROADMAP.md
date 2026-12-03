@@ -9,12 +9,14 @@ Atualizado a 3/12/2026; o estado pormenorizado está em [docs/PROJECT-STATUS.md]
 
 | Prio. | Item | Estado | Validado em | Falta |
 |---|---|---|---|---|
-| P0 | Documentação e GitHub a refletir o estado real | EM DESENVOLVIMENTO | — | publicar (autorização), etiquetas e Issues |
+| P0 | Documentação e GitHub a refletir o estado real | NECESSITA DE VALIDAÇÃO | Guias do repositório | confirmar sincronização |
+| P0 | Vidro dinâmico | EM DESENVOLVIMENTO | Menu no Xephyr com XRender | alargar a outros componentes e validar a sessão física |
+| P1 | Dois estilos da barra | NECESSITA DE VALIDAÇÃO | Xephyr, alternância em tempo real e persistência | instalação e teste físico |
 | P1 | Som: estabilidade (reprodução longa, dispositivos) | NECESSITA DE VALIDAÇÃO | reconstrução igual ao binário; Xephyr (demo) | ensaio prolongado na sessão real |
 | P1 | Rede e Wi-Fi | NECESSITA DE VALIDAÇÃO | Xephyr (painel) | ligar/desligar/esquecer com hardware real |
 | P1 | Definições reorganizadas; barra de título própria | PENDENTE | — | categorias pedidas; cada opção com efeito real |
 | P1 | Centro de Aplicações | NECESSITA DE VALIDAÇÃO | autotestes (argumentos); Xephyr (pesquisa) | instalar/remover a sério numa VM |
-| P2 | Ícones Red Velvet | PENDENTE | — | localizar os SVG existentes e integrar |
+| P1 | Identidade Red Velvet | EM DESENVOLVIMENTO | paleta e aplicações nativas no Xephyr | rever restantes símbolos, painéis e arranque |
 | P2 | Papel de parede que segue a cor de destaque | PENDENTE | — | proposta técnica antes de implementar |
 | P2 | Pesquisa no conteúdo dos ficheiros | PENDENTE | — | manter leve |
 | P2 | Activity Bar: progresso e volume | PENDENTE | — | — |

@@ -34,3 +34,12 @@ make OUT=build && make OUT=build check
 ```
 Os componentes instalam-se em `/nigor` (ver `tools/instalar-recuperacao.sh`, que
 guarda as versões anteriores em `*.pre-recuperacao` e tem `tools/reverter-recuperacao.sh`).
+
+
+Para aplicar os binários e os recursos Red Velvet já compilados, usa um terminal com autenticação administrativa.
+
+```bash
+sudo ./tools/instalar-red-velvet.sh --sistema
+```
+
+O instalador preserva o binário substituído em `.anterior` e os recursos substituídos em `.pre-red-velvet`. A versão nova dos componentes de sessão entra no próximo login. Para instalar só os recursos gráficos na conta atual, usa `./tools/instalar-red-velvet.sh --utilizador`.

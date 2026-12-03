@@ -4,6 +4,13 @@ Formato: versões por data; cada entrada diz o que foi **testado** e como.
 
 ## [Por lançar] — dezembro de 2026
 
+### Red Velvet 2.0
+
+- Novo estilo tradicional e Dock em cápsula, com espaçamento ajustável e escolha ao vivo.
+- Indicador de execução ligado à geometria do ícone durante a ampliação.
+- Paleta global Red Velvet, ícones vetoriais nativos e partículas reutilizadas no ambiente de trabalho e bloqueio.
+- Fundo dinâmico do menu Iniciar, Definições, Ficheiros e Centro de Aplicações. A lente usa XComposite, XDamage e amostragem regional. O picom conserva a composição.
+
 ### Recuperado
 - Correções da barra de 18/11 que se tinham perdido: a barra não se esconde com o
   menu aberto, o emblema alterna o menu, sem bateria em secretárias, seta da bandeja.
