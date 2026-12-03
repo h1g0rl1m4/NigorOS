@@ -28,8 +28,17 @@ ALVOS='^(/nigor/bin/nigor-bar|/home/[^/]+/\.cache/nigor/nigor-bar-corrigida|/nig
 pkill -u "$U" -f "$ALVOS" || true
 i=0
 while pgrep -u "$U" -f "$ALVOS" >/dev/null && [ $i -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
-as_user setsid -f sh -c 'exec /nigor/bin/nigor-notify </dev/null >>/tmp/nigor-notify.log 2>&1'
-as_user setsid -f sh -c 'exec /nigor/bin/nigor-bar </dev/null >>/tmp/nigor-bar.log 2>&1'
-sleep 2
+# Arranque pelo gestor de serviços do utilizador (o arranque por «sudo -u … setsid» morria sem rasto
+# a seguir ao sudo); se não houver, fica o método antigo.
+arrancar() {
+    systemd-run --user --machine="$U@.host" --collect --quiet --unit="$1-$(date +%s)" \
+        --setenv=DISPLAY=:0 --setenv=XAUTHORITY="/home/$U/.Xauthority" --setenv=XDG_RUNTIME_DIR="$RUN" \
+        --setenv=DBUS_SESSION_BUS_ADDRESS="unix:path=$RUN/bus" --setenv=HOME="/home/$U" \
+        --setenv=XDG_CONFIG_HOME="/home/$U/.config" "/nigor/bin/$1" 2>/dev/null ||
+        as_user setsid -f sh -c "exec /nigor/bin/$1 </dev/null >>/tmp/$1.log 2>&1"
+}
+arrancar nigor-notify
+arrancar nigor-bar
+sleep 3
 pgrep -u "$U" -f '^/nigor/bin/nigor-bar$' >/dev/null && echo "barra: a correr" || echo "barra: NÃO arrancou (ver /tmp/nigor-bar.log)"
 pgrep -u "$U" -f '^/nigor/bin/nigor-notify$' >/dev/null && echo "notificações: a correr" || echo "notificações: NÃO arrancou"
