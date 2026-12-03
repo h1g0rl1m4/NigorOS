@@ -20,10 +20,12 @@ picom --config "$R/etc/nigor/picom.conf" --backend xrender >/dev/null 2>&1 & sle
 "$B/nigor-wm" >/dev/null 2>&1 & sleep 0.4
 "$B/nigor-bar" >"$CFG/bar.log" 2>&1 &
 sleep 0.8
-"$B/nigor-files" >/dev/null 2>&1 & sleep 0.6
-xterm -geometry 80x20+60+60 >/dev/null 2>&1 & sleep 0.4
-l3afpad >/dev/null 2>&1 & sleep 0.6
-[ -n "$EXTRA" ] && sh -c "$EXTRA" &
+if [ "${APPS:-1}" = 1 ]; then
+    "$B/nigor-files" >/dev/null 2>&1 & sleep 0.6
+    xterm -geometry 80x20+60+60 >/dev/null 2>&1 & sleep 0.4
+    l3afpad >/dev/null 2>&1 & sleep 0.6
+fi
+[ -n "$EXTRA" ] && sh -c "$EXTRA" >"${OUT%.png}.log" 2>&1 &
 sleep "${ESPERA:-3}"
 scrot -o "$OUT"
 kill $XP 2>/dev/null; wait 2>/dev/null; rm -rf "$CFG"

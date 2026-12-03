@@ -13,6 +13,7 @@
 #include "text.h"
 #include "glass.h"
 #include "dynamic_glass.h"
+#include "icon_image.h"
 #include <poll.h>
 
 #include <cstdio>
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <fstream>
 #include <pwd.h>
+#include <grp.h>
 #include <sstream>
 
 namespace {
@@ -550,10 +552,56 @@ int scr = 0;
 // (corpo da fita e toggle ligado); cRibbonHi é o fio de luz da fita.
 unsigned long cBg, cSurface, cStrong, cBorder, cText, cMuted, cAccent;
 unsigned long cRibbonHi, cError, cKnob;
-nigor_text::Font font, titleFont;
-int W = 820;
-int H = 640, scrollRows = 0;
-constexpr int NAVW = 190, ROWH = 40;
+nigor_text::Font font, titleFont, smallFont, boldFont;
+int W = 1520;
+int H = 820, scrollRows = 0;
+constexpr int ROWH = 62;   // altura de uma linha dentro dos cartões (referência)
+
+// ---- disposição (pura): o desenho e os cliques usam a mesma ----
+// Menu lateral em vidro à esquerda; à direita o título e as linhas em cartões de duas colunas.
+// Na Personalização, a linha do tema sai para um bloco de cima com a pré-visualização.
+struct Box { int x = 0, y = 0, w = 0, h = 0; };
+struct Layout {
+    int navX, navW, navTop, navRowH, contentX, contentW, rowsTop, cols, colW, heroRow = -1;
+    Box hero;
+    std::vector<Box> rows;   // h == 0: fora da vista (deslocada)
+    Box cards[2];
+};
+Layout layoutFor(int w, int h, const Page& pg, int scroll) {
+    Layout lo{};
+    lo.navX = 16;
+    lo.navW = w >= 1300 ? 330 : 230;
+    lo.navTop = 128;
+    lo.navRowH = 44;
+    lo.contentX = lo.navW + 42;
+    lo.contentW = std::max(200, w - lo.contentX - 42);
+    lo.cols = lo.contentW >= 900 ? 2 : 1;
+    lo.colW = lo.cols == 2 ? (lo.contentW - 16) / 2 : lo.contentW;
+    int top = 118;
+    for (size_t i = 0; i < pg.rows.size(); ++i)
+        if (pg.rows[i].sec == "appearance" && pg.rows[i].key == "theme") lo.heroRow = (int)i;
+    if (lo.heroRow >= 0) { lo.hero = {lo.contentX, top, lo.contentW, 250}; top += 250 + 20; }
+    lo.rowsTop = top;
+    std::vector<int> order;
+    for (size_t i = 0; i < pg.rows.size(); ++i) if ((int)i != lo.heroRow) order.push_back((int)i);
+    const int perCol = lo.cols == 2 ? (int)(order.size() + 1) / 2 : (int)order.size();
+    lo.rows.assign(pg.rows.size(), Box{});
+    const int bottom = h - 48;
+    for (int c = 0; c < lo.cols; ++c) {
+        const int x = lo.contentX + c * (lo.colW + 16);
+        int shown = 0;
+        for (int k = 0; k < perCol; ++k) {
+            const int idx = c * perCol + k;
+            if (idx >= (int)order.size()) break;
+            const int y = top + 6 + (k - scroll) * ROWH;
+            if (k < scroll || y + ROWH > bottom - 6) continue;
+            lo.rows[(size_t)order[(size_t)idx]] = {x, y, lo.colW, ROWH};
+            ++shown;
+        }
+        if (shown) lo.cards[c] = {x, top, lo.colW, shown * ROWH + 12};
+    }
+    return lo;
+}
 int curPage = 0;
 int colorPopupRow = -1;
 long toastUntil = 0;
@@ -611,131 +659,253 @@ bool saveAndApply(const std::string& sec, const std::string& key,
 bool toastApplyError = false;
 
 nigor_liquid::LiveWindowGlass gGlass{"settings"};   // o vidro do menu Iniciar sobre o papel de parede
+void colorPopupRect(int& x, int& y, int& cols, int& rows);
+struct CtrlHit { int x, y, w, h, row, opt; };   // opt >= 0 valor; -1 menos; -2 mais; -3 mais cores
+std::vector<CtrlHit> ctrlHits;
+
+// Glifo do menu lateral por página (traço de 2 px, como os da barra).
+void navGlyph(Pixmap buf, const std::string& name, int x, int y, unsigned long col) {
+    static const std::map<std::string, int> icons{{"Personalização", 1}, {"Acessibilidade", 5}, {"Som", 4}, {"Rede e Wi-Fi", 2},
+        {"Bluetooth", 6}, {"Contas", 8}, {"Aplicações", 3}, {"Segurança", 8}, {"Sistema", 5}, {"Barra de tarefas", 4}};
+    const auto it = icons.find(name);
+    ember::icon(dpy, buf, gc, it == icons.end() ? 6 : it->second, x, y, col);
+}
+
+std::string optionLabel(const Row& r, const std::string& v) {
+    Row probe = r;
+    const std::string keep = get(r.sec, r.key);
+    ref(r.sec, r.key) = v;
+    std::string label = valueLabel(probe);
+    ref(r.sec, r.key) = keep;
+    static const std::map<std::string, std::string> extra{{"dark", "Escuro"}, {"light", "Claro"}, {"contraste", "Contraste"},
+        {"premium", "Premium"}, {"equilibrado", "Equilibrado"}, {"desempenho", "Desempenho"}};
+    if (const auto e = extra.find(label); e != extra.end()) label = e->second;
+    return label;
+}
+
 void drawAll() {
+    using namespace nigor_appearance;
     Pixmap buf = XCreatePixmap(dpy, win, W, H, DefaultDepth(dpy, scr));
-    if (!gGlass.paint(dpy, buf, gc, W, H)) {
-        XSetForeground(dpy, gc, cBg);
-        XFillRectangle(dpy, buf, gc, 0, 0, W, H);
-        // nav
-        XSetForeground(dpy, gc, cSurface);
-        XFillRectangle(dpy, buf, gc, 0, 0, NAVW, H);
-    }
-    XSetForeground(dpy,gc,cBorder);
-    XDrawLine(dpy,buf,gc,NAVW-1,0,NAVW-1,H);
-    int ny = 40;
-    const int navIcons[] = {1,2,4,6,5,8};
-    for (size_t i = 0; i < pages.size(); i++) {
-        if ((int)i == curPage) {
-            XSetForeground(dpy, gc, cStrong);
-            XFillRectangle(dpy, buf, gc, 0, ny - 18, NAVW, ROWH);
-            XSetForeground(dpy, gc, cAccent);
-            XFillRectangle(dpy, buf, gc, 0, ny - 18, 3, ROWH);
-            XSetForeground(dpy, gc, cRibbonHi);
-            XDrawLine(dpy, buf, gc, 2, ny - 18, 2, ny - 18 + ROWH - 1);
-        }
-        ember::icon(dpy,buf,gc,navIcons[i],14,ny-12,
-                    (int)i == curPage ? cRibbonHi : cMuted);
-        drawStr(buf, 40, ny, pages[i].name,
-                (int)i == curPage ? cText : cMuted);
-        ny += ROWH;
-    }
-    // header página
     Page& pg = pages[curPage];
-    drawStr(buf, NAVW + 24, 34, pg.name, cText, titleFont);
-    drawStr(buf, NAVW + 24, 54, pg.sub, cMuted);
-    if(W>=760) {
-        const std::string motto = "O teu espaço, à tua maneira";
-        drawStr(buf,W-24-nigor_text::width(dpy,font,motto),39,motto,cMuted);
+    const Layout lo = layoutFor(W, H, pg, scrollRows);
+    // Menu lateral em vidro (ou sólido); o conteúdo é sempre sólido, para ler bem.
+    if (!gGlass.paint(dpy, buf, gc, W, H)) {
+        XSetForeground(dpy, gc, cSurface);
+        XFillRectangle(dpy, buf, gc, 0, 0, W, H);
     }
-    XSetForeground(dpy,gc,cAccent);
-    XFillRectangle(dpy,buf,gc,NAVW+24,65,32,3);
-    XSetForeground(dpy,gc,cRibbonHi);
-    XDrawLine(dpy,buf,gc,NAVW+24,65,NAVW+24+31,65);
+    XSetForeground(dpy, gc, cBg);
+    XFillRectangle(dpy, buf, gc, lo.navW, 0, W - lo.navW, H);
+    XSetForeground(dpy, gc, cBorder);
+    XDrawLine(dpy, buf, gc, lo.navW - 1, 0, lo.navW - 1, H);
+
+    // utilizador no topo do menu lateral
+    {
+        const passwd* pw = getpwuid(getuid());
+        std::string user = pw && pw->pw_gecos && *pw->pw_gecos ? pw->pw_gecos : pw ? pw->pw_name : "utilizador";
+        user = user.substr(0, user.find(','));
+        bool admin = false;
+        if (const group* g = getgrnam("wheel"); g && pw)
+            for (char** m = g->gr_mem; *m && !admin; ++m) admin = !strcmp(*m, pw->pw_name);
+        const int av = 52, ax = lo.navX + 10, ay = 24;
+        ember::rounded(dpy, buf, gc, ax - 2, ay - 2, av + 4, av + 4, av / 2 + 2, cRibbonHi);
+        ember::rounded(dpy, buf, gc, ax, ay, av, av, av / 2, cAccent);
+        const std::string initial = user.empty() ? "?" : std::string(1, (char)toupper((unsigned char)user[0]));
+        drawStr(buf, ax + (av - nigor_text::width(dpy, titleFont, initial)) / 2, ay + (av + titleFont.ascent - titleFont.descent) / 2, initial, cText, titleFont);
+        drawStr(buf, ax + av + 14, ay + 22, user, cText, boldFont);
+        drawStr(buf, ax + av + 14, ay + 42, admin ? "Conta local · Administrador" : "Conta local", cMuted, smallFont);
+        XSetForeground(dpy, gc, cBorder);
+        XDrawLine(dpy, buf, gc, lo.navX + 10, 104, lo.navW - 26, 104);
+    }
+    for (size_t i = 0; i < pages.size(); i++) {
+        const int y = lo.navTop + (int)i * lo.navRowH;
+        if (y + lo.navRowH > H - 8) break;
+        const bool on = (int)i == curPage;
+        if (on) {
+            ember::rounded(dpy, buf, gc, lo.navX, y + 2, lo.navW - 2 * lo.navX, lo.navRowH - 4, r2, cBorder);
+            ember::rounded(dpy, buf, gc, lo.navX + 1, y + 3, lo.navW - 2 * lo.navX - 2, lo.navRowH - 6, r2 - 1, cStrong);
+            ember::rounded(dpy, buf, gc, lo.navX, y + 12, 3, lo.navRowH - 24, 1, cRibbonHi);
+        }
+        navGlyph(buf, pages[i].name, lo.navX + 14, y + (lo.navRowH - 16) / 2, on ? cRibbonHi : cMuted);
+        drawStr(buf, lo.navX + 44, y + (lo.navRowH + font.ascent - font.descent) / 2, pages[i].name, on ? cText : cMuted);
+    }
+
+    // título da página
+    drawStr(buf, lo.contentX, 30 + titleFont.ascent, pg.name, cText, titleFont);
+    drawStr(buf, lo.contentX, 30 + titleFont.height() + 6 + font.ascent, pg.sub, cMuted);
     rowHits.clear();
-    int y = 84 - scrollRows * (ROWH + 8);
+    ctrlHits.clear();
+
+    // bloco do tema (Personalização): pré-visualização à esquerda, os temas à direita
+    if (lo.heroRow >= 0) {
+        const Box& hb = lo.hero;
+        ember::rounded(dpy, buf, gc, hb.x, hb.y, hb.w, hb.h, r2 + 6, cStrong);
+        const int pw2 = 360, ph2 = 202, px2 = hb.x + 24, py2 = hb.y + (hb.h - ph2) / 2;
+        static nigor_icon::Image thumb;
+        if (!thumb.ok()) {
+            const auto shot = nigor_liquid::wallpaper(dpy, scr, 0, 0, DisplayWidth(dpy, scr), DisplayHeight(dpy, scr));
+            if (!shot.px.empty()) {
+                nigor_icon::Image full; full.w = shot.w; full.h = shot.h;
+                full.px.resize(shot.px.size());
+                for (size_t k = 0; k < shot.px.size(); ++k) full.px[k] = 0xff000000u | shot.px[k];
+                thumb = nigor_icon::fitToBox(full, pw2);
+            }
+        }
+        if (thumb.ok()) {
+            std::vector<uint32_t> px(thumb.px.begin(), thumb.px.end());
+            XImage* img = XCreateImage(dpy, DefaultVisual(dpy, scr), DefaultDepth(dpy, scr), ZPixmap, 0,
+                                       reinterpret_cast<char*>(px.data()), thumb.w, thumb.h, 32, 0);
+            if (img) { XPutImage(dpy, buf, gc, img, 0, 0, px2, py2, thumb.w, thumb.h); img->data = nullptr; XDestroyImage(img); }
+        } else ember::rounded(dpy, buf, gc, px2, py2, pw2, ph2, r2, cSurface);
+        // a janela e a Dock em miniatura
+        ember::rounded(dpy, buf, gc, px2 + 70, py2 + 34, 210, 116, 8, cBg);
+        ember::rounded(dpy, buf, gc, px2 + 70, py2 + 34, 210, 14, 8, cSurface);
+        ember::rounded(dpy, buf, gc, px2 + pw2 / 2 - 75, py2 + ph2 - 32, 150, 22, 11, cBorder);
+        for (int k = 0; k < 5; ++k) ember::rounded(dpy, buf, gc, px2 + pw2 / 2 - 52 + k * 22, py2 + ph2 - 27, 13, 13, 4, cRibbonHi);
+        const Row& tr = pg.rows[(size_t)lo.heroRow];
+        const int tx = px2 + pw2 + 28;
+        drawStr(buf, tx, hb.y + 44, "Tema", cText, boldFont);
+        drawStr(buf, tx, hb.y + 66, "O vermelho marca o que está ativo", cMuted, smallFont);
+        const std::string cur = get(tr.sec, tr.key);
+        static const char* swatch[][2] = {{"#241018", "#57172E"}, {"#F1E4E9", "#E6BDCC"}, {"#050505", "#262626"}};
+        for (size_t o = 0; o < tr.options.size() && o < 3; ++o) {
+            const int cx = tx + (int)o * 146, cy = hb.y + 88, cw = 128, ch = 78;
+            const bool on = tr.options[o] == cur;
+            if (on) ember::rounded(dpy, buf, gc, cx - 3, cy - 3, cw + 6, ch + 6, r2 + 3, cRibbonHi);
+            ember::rounded(dpy, buf, gc, cx, cy, cw, ch, r2, hexColor(swatch[o][0], cBg));
+            ember::rounded(dpy, buf, gc, cx + cw / 2, cy + ch / 2, cw / 2 - 6, ch / 2 - 6, r1, hexColor(swatch[o][1], cBorder));
+            const std::string label = o == 0 ? "Red Velvet" : optionLabel(tr, tr.options[o]);
+            drawStr(buf, cx + (cw - nigor_text::width(dpy, smallFont, label)) / 2, cy + ch + 20, label, on ? cText : cMuted, smallFont);
+            ctrlHits.push_back({cx, cy, cw, ch + 26, lo.heroRow, (int)o});
+        }
+    }
+
+    // cartões das linhas
+    for (const Box& card : lo.cards) if (card.h) ember::rounded(dpy, buf, gc, card.x, card.y, card.w, card.h, r2 + 6, cStrong);
     for (size_t ri = 0; ri < pg.rows.size(); ri++) {
+        const Box& b = lo.rows[ri];
+        if (!b.h) continue;
         Row& r = pg.rows[ri];
-        if(y < 76 || y+42 > H-48) { y += ROWH+8;continue; }
-        XSetForeground(dpy,gc,cBorder);
-        XDrawLine(dpy,buf,gc,NAVW+24,y+44,W-24,y+44);
-        drawStr(buf, NAVW + 24, y + 17, r.label, cText);
-        if (!r.hint.empty()) drawStr(buf, NAVW + 24, y + 33, nigor_text::fit(dpy, font, r.hint, W - NAVW - 48), cMuted);
-        std::string val = valueLabel(r);
-        int cx = W - 200;
+        const int cy = b.y + b.h / 2;
+        if (b.y + b.h + 6 < lo.cards[b.x == lo.contentX ? 0 : 1].y + lo.cards[b.x == lo.contentX ? 0 : 1].h - 6) {
+            XSetForeground(dpy, gc, cBorder);
+            XDrawLine(dpy, buf, gc, b.x + 20, b.y + b.h, b.x + b.w - 20, b.y + b.h);
+        }
+        // ícone num quadrado de canto arredondado
+        ember::rounded(dpy, buf, gc, b.x + 20, cy - 19, 38, 38, 11, cSurface);
+        navGlyph(buf, pg.name, b.x + 31, cy - 8, cRibbonHi);
+        const int textX = b.x + 72;
+        int ctrlW = 0;
+        // controlo à direita
+        const std::string v = get(r.sec, r.key);
+        const int right = b.x + b.w - 20;
         switch (r.type) {
             case TOGGLE: {
-                bool on = get(r.sec, r.key) == "true";
-                ember::rounded(dpy,buf,gc,cx,y+8,44,22,11,on?cAccent:cBorder);
-                ember::rounded(dpy,buf,gc,on?cx+24:cx+3,y+11,17,16,8,on?cKnob:cMuted);
-                drawStr(buf,cx+58,y+24,on?"Ligado":"Desligado",on?cText:cMuted);
+                const bool on = v == "true";
+                ctrlW = 46;
+                ember::rounded(dpy, buf, gc, right - 46, cy - 13, 46, 26, 13, on ? cAccent : cBorder);
+                ember::rounded(dpy, buf, gc, on ? right - 23 : right - 43, cy - 10, 20, 20, 10, on ? cKnob : cMuted);
                 break;
             }
-            case STEPPER:
-                ember::rounded(dpy,buf,gc,cx,y+6,108,28,nigor_appearance::r1,cBorder);
-                ember::rounded(dpy,buf,gc,cx+1,y+7,106,26,nigor_appearance::r1-1,cStrong);
-                drawStr(buf, cx + 8, y + 23, "- ", cMuted);
-                drawStr(buf, cx + 32, y + 24, val, cText);
-                drawStr(buf, cx + 80, y + 24, " +", cText);
+            case CHOICE: {
+                if (r.options.size() >= 2 && r.options.size() <= 4 && r.sec != "mime") {
+                    std::vector<std::string> labels;
+                    int total = 8;
+                    for (const auto& o : r.options) { labels.push_back(optionLabel(r, o)); total += nigor_text::width(dpy, smallFont, labels.back()) + 28 + 4; }
+                    int sx = right - total;
+                    ctrlW = total;
+                    ember::rounded(dpy, buf, gc, sx, cy - 18, total, 36, 12, cSurface);
+                    sx += 4;
+                    for (size_t o = 0; o < labels.size(); ++o) {
+                        const int sw = nigor_text::width(dpy, smallFont, labels[o]) + 28;
+                        const bool on = r.options[o] == v;
+                        if (on) ember::rounded(dpy, buf, gc, sx, cy - 14, sw, 28, 9, cAccent);
+                        drawStr(buf, sx + 14, cy + (smallFont.ascent - smallFont.descent) / 2, labels[o], on ? cText : cMuted, smallFont);
+                        ctrlHits.push_back({sx, cy - 14, sw, 28, (int)ri, (int)o});
+                        sx += sw + 4;
+                    }
+                } else {
+                    const std::string val = valueLabel(r) + "  ›";
+                    ctrlW = nigor_text::width(dpy, smallFont, val) + 28;
+                    ember::rounded(dpy, buf, gc, right - ctrlW, cy - 15, ctrlW, 30, 10, cSurface);
+                    drawStr(buf, right - ctrlW + 14, cy + (smallFont.ascent - smallFont.descent) / 2, val, cText, smallFont);
+                }
                 break;
-            case CHOICE:
-                ember::rounded(dpy,buf,gc,cx,y+6,150,28,nigor_appearance::r1,cBorder);
-                ember::rounded(dpy,buf,gc,cx+1,y+7,148,26,nigor_appearance::r1-1,cStrong);
-                drawStr(buf, cx + 8, y + 23, val + " >", cText);
-                break;
+            }
             case COLOR: {
-                std::string v = get(r.sec, r.key);
-                XSetForeground(dpy, gc, hexColor(v.c_str(), cBorder));
-                XFillRectangle(dpy, buf, gc, cx, y + 6, 30, 24);
-                XSetForeground(dpy, gc, cBorder);
-                XDrawRectangle(dpy, buf, gc, cx, y + 6, 30, 24);
-                drawStr(buf, cx + 38, y + 23, v, cMuted);
+                static const int shown[] = {16, 13, 22, 14, 20};   // índices de kPalette: a família Red Velvet
+                int sx = right - 5 * 36 - 30;
+                ctrlW = 5 * 36 + 30;
+                for (int k = 0; k < 5; ++k, sx += 36) {
+                    const bool on = !strcasecmp(kPalette[shown[k]], v.c_str());
+                    if (on) ember::rounded(dpy, buf, gc, sx - 3, cy - 16, 32, 32, 16, cRibbonHi);
+                    ember::rounded(dpy, buf, gc, sx, cy - 13, 26, 26, 13, hexColor(kPalette[shown[k]], cBorder));
+                    ctrlHits.push_back({sx - 3, cy - 16, 32, 32, (int)ri, shown[k]});
+                }
+                ember::rounded(dpy, buf, gc, sx, cy - 13, 26, 26, 13, cSurface);   // «+»: todas as cores
+                drawStr(buf, sx + 9, cy + 5, "+", cText, boldFont);
+                ctrlHits.push_back({sx - 3, cy - 16, 32, 32, (int)ri, -3});
                 break;
             }
-            case ACTION:
-                ember::rounded(dpy,buf,gc,cx,y+6,150,28,nigor_appearance::r1,cBorder);
-                ember::rounded(dpy,buf,gc,cx+1,y+7,148,26,nigor_appearance::r1-1,cStrong);
-                drawStr(buf, cx + 12, y + 24, r.key == "center" || r.sec == "page" ? "Abrir" : r.sec == "run" ? r.key : "Escolher imagem", cText);
+            case STEPPER: {
+                const std::string val = valueLabel(r);
+                ctrlW = 120;
+                ember::rounded(dpy, buf, gc, right - 120, cy - 16, 120, 32, 11, cSurface);
+                drawStr(buf, right - 106, cy + 5, "−", cMuted, boldFont);
+                drawStr(buf, right - 60 - nigor_text::width(dpy, smallFont, val) / 2, cy + 4, val, cText, smallFont);
+                drawStr(buf, right - 22, cy + 5, "+", cText, boldFont);
+                ctrlHits.push_back({right - 120, cy - 16, 40, 32, (int)ri, -1});
+                ctrlHits.push_back({right - 40, cy - 16, 40, 32, (int)ri, -2});
                 break;
+            }
+            case ACTION: {
+                const std::string label = r.key == "center" || r.sec == "page" ? "Abrir" : r.sec == "run" ? r.key : "Escolher imagem";
+                ctrlW = nigor_text::width(dpy, smallFont, label) + 32;
+                ember::rounded(dpy, buf, gc, right - ctrlW, cy - 16, ctrlW, 32, 11, cAccent);
+                drawStr(buf, right - ctrlW + 16, cy + 4, label, cText, smallFont);
+                break;
+            }
             case INFO:
-                // Leituras do sistema («_info»): o valor já aparece debaixo do título.
-                if (r.sec != "_info") drawStr(buf, cx, y + 23, get(r.sec, r.key, r.hint), cMuted);
+                if (r.sec != "_info") {
+                    const std::string val = get(r.sec, r.key, r.hint);
+                    ctrlW = std::min(b.w / 2, nigor_text::width(dpy, smallFont, val));
+                    drawStr(buf, right - ctrlW, cy + 4, nigor_text::fit(dpy, smallFont, val, ctrlW), cMuted, smallFont);
+                }
                 break;
+        }
+        const int textW = std::max(40, right - ctrlW - 16 - textX);
+        if (r.hint.empty() || (r.type == INFO && r.sec != "_info")) {
+            drawStr(buf, textX, cy + (font.ascent - font.descent) / 2, nigor_text::fit(dpy, font, r.label, textW), cText);
+        } else {
+            drawStr(buf, textX, cy - 2, nigor_text::fit(dpy, font, r.label, textW), cText);
+            drawStr(buf, textX, cy + 16, nigor_text::fit(dpy, smallFont, r.hint, textW), cMuted, smallFont);
         }
         rowHits.push_back({curPage, (int)ri});
-        y += ROWH + 8;
     }
-    // popup de cor
+    // popup de cor (todas as cores)
     if (colorPopupRow >= 0) {
-        int px = W - 320, py = 60, cell = 28;
-        int cols = 6;
-        int rows = (nPalette + cols - 1) / cols;
-        XSetForeground(dpy, gc, cStrong);
-        XFillRectangle(dpy, buf, gc, px, py, cols * cell + 8,
-                       rows * cell + 8);
-        XSetForeground(dpy, gc, cBorder);
-        XDrawRectangle(dpy, buf, gc, px, py, cols * cell + 8, rows * cell + 8);
+        int px, py, cols, rows;
+        colorPopupRect(px, py, cols, rows);
+        const int cell = 28;
+        ember::rounded(dpy, buf, gc, px - 4, py - 4, cols * cell + 16, rows * cell + 16, r2, cBorder);
+        ember::rounded(dpy, buf, gc, px - 3, py - 3, cols * cell + 14, rows * cell + 14, r2, cStrong);
         for (int i = 0; i < nPalette; i++) {
             int bx = px + 4 + (i % cols) * cell, by = py + 4 + (i / cols) * cell;
-            XSetForeground(dpy, gc,
-                           hexColor(kPalette[i], BlackPixel(dpy, scr)));
-            XFillRectangle(dpy, buf, gc, bx, by, cell - 4, cell - 4);
+            ember::rounded(dpy, buf, gc, bx, by, cell - 4, cell - 4, (cell - 4) / 2, hexColor(kPalette[i], BlackPixel(dpy, scr)));
         }
     }
-    XSetForeground(dpy,gc,cBorder);
-    XDrawLine(dpy,buf,gc,NAVW+24,H-46,W-24,H-46);
-    // A single status line avoids painting toasts over the default message.
-    // toast
+    // linha de estado
     long now = time(nullptr);
+    const int sy = H - 18;
     if (now < toastErrorUntil)
-        drawStr(buf, NAVW + 20, H - 20,
-                toastApplyError ? "Guardado, mas não foi possível aplicar" :
-                                  "Não foi possível guardar; alteração desfeita",
-                cError);
+        drawStr(buf, lo.contentX, sy, toastApplyError ? "Guardado, mas não foi possível aplicar" :
+                                                        "Não foi possível guardar; alteração desfeita", cError, smallFont);
     else if (now < toastUntil)
-        drawStr(buf, NAVW + 24, H - 20, "Guardado e aplicado", cText);
-    else
-        drawStr(buf,NAVW+24,H-20,(int)pg.rows.size()*(ROWH+8)>H-132 ?
-            "Roda do rato: mais opções" : "As alterações são guardadas automaticamente",cMuted);
+        drawStr(buf, lo.contentX, sy, "Guardado e aplicado", cText, smallFont);
+    else {
+        bool hidden = false;
+        for (size_t i = 0; i < pg.rows.size(); ++i) hidden |= (int)i != lo.heroRow && !lo.rows[i].h;
+        drawStr(buf, lo.contentX, sy, hidden || scrollRows ? "Roda do rato: mais opções" : "As alterações são guardadas automaticamente", cMuted, smallFont);
+    }
     XCopyArea(dpy, buf, win, gc, 0, 0, W, H, 0, 0);
     XFreePixmap(dpy, buf);
     XFlush(dpy);
@@ -905,7 +1075,8 @@ bool saveAndApply(const std::string& sec, const std::string& key,
 }
 
 void colorPopupRect(int& x, int& y, int& cols, int& rows) {
-    x = W - 320; y = 60; cols = 6; rows = (nPalette + cols - 1) / cols;
+    cols = 6; rows = (nPalette + cols - 1) / cols;
+    x = W - 42 - cols * 28 - 16; y = 118;
 }
 
 bool colorPopupHit(int mx, int my, int& paletteIdx) {
@@ -946,20 +1117,20 @@ bool chooseWallpaper() {
 
 int rowAt(int mx, int my) {
     if (mx < 0 || mx >= W || my < 0 || my >= H) return -1;
-    if (mx < NAVW) return -2;  // nav
-    if(my<76 || my>=H-48) return -1;
-    int y = 84 - scrollRows * (ROWH + 8);
-    for (size_t i = 0; i < pages[curPage].rows.size(); i++, y += ROWH + 8)
-        if (my >= y && my < y + ROWH) return (int)i;
+    const Layout lo = layoutFor(W, H, pages[curPage], scrollRows);
+    if (mx < lo.navW) return -2;  // nav
+    for (size_t i = 0; i < lo.rows.size(); i++) {
+        const Box& b = lo.rows[i];
+        if (b.h && mx >= b.x && mx < b.x + b.w && my >= b.y && my < b.y + b.h) return (int)i;
+    }
     return -1;
 }
 
 int navAt(int mx, int my) {
-    if (mx < 0 || mx >= NAVW) return -1;
-    int ny = 40;
-    for (size_t i = 0; i < pages.size(); i++, ny += ROWH)
-        if (my >= ny - 18 && my < ny + ROWH - 18) return (int)i;
-    return -1;
+    const Layout lo = layoutFor(W, H, pages[curPage], scrollRows);
+    if (mx < lo.navX || mx >= lo.navW - lo.navX || my < lo.navTop) return -1;
+    const int i = (my - lo.navTop) / lo.navRowH;
+    return i < (int)pages.size() ? i : -1;
 }
 }  // namespace
 
@@ -995,22 +1166,29 @@ static int selftest() {
         printf("%s %s\n", passed ? "PASS" : "FAIL", label);
         if (!passed) ++failures;
     };
+    W = 1520; H = 820;   // a janela da referência
     for (size_t page = 0; page < pages.size(); ++page) {
-        check(navAt(14, 40 + (int)page * ROWH) == (int)page,
+        const Layout lo = layoutFor(W, H, pages[page], 0);
+        check(navAt(lo.navX + 20, lo.navTop + (int)page * lo.navRowH + lo.navRowH / 2) == (int)page,
               "menu lateral seleciona a aba clicada");
-        check(navAt(W - 200, 40 + (int)page * ROWH) == -1,
+        check(navAt(W - 200, lo.navTop + (int)page * lo.navRowH + lo.navRowH / 2) == -1,
               "conteudo da pagina nao seleciona abas");
         curPage = (int)page;
         for (size_t row = 0; row < pages[page].rows.size(); ++row) {
-            const int visible = std::max(1, (H - 84 - 48) / (ROWH + 8));
-            scrollRows = std::max(0, (int)row - visible + 1);
-            int y = 84 + ((int)row - scrollRows) * (ROWH + 8) + 16;
-            check(navAt(W - 200 + 10, y) == -1 &&
-                      rowAt(W - 200 + 10, y) == (int)row,
+            if (lo.heroRow == (int)row) continue;   // o tema escolhe-se nos cartões do bloco de cima
+            bool shown = false;
+            for (scrollRows = 0; scrollRows <= (int)pages[page].rows.size() && !shown; ++scrollRows)
+                shown = layoutFor(W, H, pages[page], scrollRows).rows[row].h > 0;
+            --scrollRows;
+            const Box box = layoutFor(W, H, pages[page], scrollRows).rows[row];
+            check(shown && navAt(box.x + box.w - 30, box.y + box.h / 2) == -1 &&
+                      rowAt(box.x + box.w - 30, box.y + box.h / 2) == (int)row,
                   "clique na opcao pertence a linha, nao ao menu");
         }
     }
-    check(navAt(-1, 40) == -1 && navAt(NAVW, 40) == -1,
+    check(layoutFor(W, H, pages[0], 0).navW >= 300 && layoutFor(1000, 700, pages[0], 0).cols == 1,
+          "duas colunas de cartões na janela larga, uma na estreita");
+    check(navAt(-1, 200) == -1 && navAt(layoutFor(W, H, pages[0], 0).navW, 200) == -1,
           "limites horizontais do menu");
     setenv("NIGOR_USER_CONF", "/proc/self/status/nigor-settings.conf", 1);
     check(!saveUser(), "falha de escrita e reportada sem sobrescrever configuracao");
@@ -1114,16 +1292,24 @@ int main(int argc, char** argv) {
     if (!dpy) { fprintf(stderr, "nigor-settings: sem display\n"); return 1; }
     scr = DefaultScreen(dpy);
     const auto monitor=nigor_display::primary(dpy);
-    W=std::max(1,std::min(820,monitor.w-16)); H=std::max(1,std::min(640,monitor.h-80));
-    font = nigor_text::open(dpy,13);
-    titleFont = nigor_text::open(dpy,18,true);
+    // Referência: 1520×820, ao centro do ecrã; encolhe em ecrãs pequenos.
+    W=std::max(1,std::min(1520,monitor.w-80)); H=std::max(1,std::min(820,monitor.h-160));
+    font = nigor_text::open(dpy,15);
+    smallFont = nigor_text::open(dpy,13);
+    boldFont = nigor_text::open(dpy,15,true);
+    titleFont = nigor_text::open(dpy,30,true);
     if (!font || !titleFont) { fprintf(stderr, "sem fonte\n"); return 1; }
     std::string theme = get("appearance", "theme", "dark");
     bool light = theme == "light";
     loadPalette(light);
-    win = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), monitor.x+(monitor.w-W)/2,
-                              monitor.y+std::max(0,(monitor.h-H)/2-16), W, H, 1,
-                              cBorder, cBg);
+    const int wx = monitor.x+(monitor.w-W)/2, wy = monitor.y+std::max(0,(monitor.h-H)/2-30);
+    win = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), wx, wy, W, H, 1, cBorder, cBg);
+    {   // Pede a posição ao gestor de janelas (sem isto a janela ia para a cascata, no canto).
+        XSizeHints hints{};
+        hints.flags = PPosition | USPosition;
+        hints.x = wx; hints.y = wy;
+        XSetWMNormalHints(dpy, win, &hints);
+    }
     XSetStandardProperties(dpy, win, "Definições do NigorOS", "nigor-settings",
                            None, nullptr, 0, nullptr);
     XClassHint ch{const_cast<char*>("nigor-settings"),
@@ -1159,16 +1345,35 @@ int main(int argc, char** argv) {
         if (ev.type == ButtonPress) {
             int mx = ev.xbutton.x, my = ev.xbutton.y;
             if(ev.xbutton.button==Button4 || ev.xbutton.button==Button5) {
-                const int visible=std::max(1,(H-132)/(ROWH+8));
-                scrollRows=std::clamp(scrollRows+(ev.xbutton.button==Button5?1:-1),0,
-                    std::max(0,(int)pages[curPage].rows.size()-visible));
+                const Layout lo=layoutFor(W,H,pages[curPage],0);
+                const int visible=std::max(1,(H-48-lo.rowsTop-12)/ROWH);
+                const int perCol=lo.cols==2?((int)pages[curPage].rows.size()-(lo.heroRow>=0)+1)/2:(int)pages[curPage].rows.size();
+                scrollRows=std::clamp(scrollRows+(ev.xbutton.button==Button5?1:-1),0,std::max(0,perCol-visible));
                 colorPopupRow=-1;drawAll();continue;
             }
             int dummy = -1;
             if (colorPopupHit(mx, my, dummy)) { drawAll(); continue; }
             int nav = navAt(mx, my);
             if (nav >= 0) { curPage = nav; scrollRows=0; colorPopupRow = -1; drawAll(); continue; }
-            int ri = rowAt(mx, my);
+            // Controlos com partes (segmentos, temas, amostras, − e +): o valor vem da parte clicada.
+            const CtrlHit* part = nullptr;
+            for (const auto& c : ctrlHits)
+                if (mx >= c.x && mx < c.x + c.w && my >= c.y && my < c.y + c.h) { part = &c; break; }
+            if (part && part->opt >= 0) {
+                Row& pr = pages[curPage].rows[(size_t)part->row];
+                const std::string oldValue = get(pr.sec, pr.key);
+                const std::string value = pr.type == COLOR ? kPalette[part->opt] : pr.options[(size_t)part->opt];
+                if (value != oldValue) {
+                    const bool styleChanged = pr.sec == "dock" && pr.key == "style";
+                    ref(pr.sec, pr.key) = value;
+                    saveAndApply(pr.sec, pr.key, oldValue);
+                    if (pr.sec == "appearance" && pr.key == "theme") loadPalette(value == "light");
+                    if (styleChanged) { buildPages(); scrollRows = 0; }
+                }
+                drawAll();
+                continue;
+            }
+            int ri = part ? part->row : rowAt(mx, my);
             if (ri < 0) continue;
             Row& r = pages[curPage].rows[ri];
             switch (r.type) {
@@ -1181,7 +1386,8 @@ int main(int argc, char** argv) {
                 case STEPPER: {
                     std::string oldValue = get(r.sec, r.key);
                     int v = atoi(oldValue.c_str());
-                    bool minus = mx < W - 200 + 20;
+                    if (!part) break;   // só os botões − e + mudam o valor
+                    bool minus = part->opt == -1;
                     v += minus ? -r.step : r.step;
                     if (v < r.lo) v = r.lo;
                     if (v > r.hi) v = r.hi;
@@ -1218,7 +1424,7 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case COLOR:
-                    colorPopupRow = (colorPopupRow == ri) ? -1 : ri;
+                    if (part && part->opt == -3) colorPopupRow = (colorPopupRow == ri) ? -1 : ri;
                     break;
                 case ACTION: {
                     if (r.sec == "page") {
