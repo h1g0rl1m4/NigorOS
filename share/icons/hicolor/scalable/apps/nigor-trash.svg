@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="red" x2=".28" y2="1"><stop stop-color="#D52C55"/><stop offset="1" stop-color="#57172E"/></linearGradient>
+    <linearGradient id="paper" x2=".32" y2="1"><stop stop-color="#F5EDF0"/><stop offset="1" stop-color="#D8BCC8"/></linearGradient>
+    <linearGradient id="night" x2=".25" y2="1"><stop stop-color="#482638"/><stop offset="1" stop-color="#100B10"/></linearGradient>
+  </defs>
+  <ellipse cx="32" cy="56" rx="23" ry="4" fill="#100B10" opacity=".24"/>
+  <path d="M14 22h36l-3 28a6 6 0 0 1-6 5H23a6 6 0 0 1-6-5Z" fill="url(#night)" stroke="#A91F45" stroke-width="2"/><path d="M11 19h42m-30-4 3-5h12l3 5m-16 13 1 18m6-18v18m7-18-1 18" fill="none" stroke="#FF8095" stroke-width="3" stroke-linecap="round"/>
+</svg>
