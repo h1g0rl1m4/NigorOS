@@ -492,6 +492,8 @@ inline std::string redVelvetIcon(const std::string& executable) {
     const auto name = executable.substr(executable.find_last_of('/') + 1);
     if (name == "l3afpad") return "nigor-notes";
     if (name == "xterm" || name == "nigor-terminal") return "nigor-terminal";
+    if (name == "chromium" || name == "chromium-browser" || name == "firefox" ||
+        name == "google-chrome-stable" || name == "brave") return "nigor-browser";
     if (name == "nigor-files" || name == "nigor-appcenter" || name == "nigor-monitor" ||
         name == "nigor-calculator" || name == "nigor-settings" || name == "nigor-browser" ||
         name == "nigor-security-center") return name;

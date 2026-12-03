@@ -290,6 +290,11 @@ std::string fileUri(const std::string& path) {
     }
     return out;
 }
+// Caminho inicial: «trash:///» (atalho Lixeira da Dock) é a pasta do Lixo.
+std::string startPath(const std::string& start, const std::string& home) {
+    return start.rfind("trash:", 0) == 0 ? home + "/.local/share/Trash/files" : start;
+}
+
 // Linha Path= de um .trashinfo (codificada em %XX) -> caminho original.
 std::string trashInfoPath(const std::string& text) {
     const size_t at = text.find("\nPath=");
@@ -487,6 +492,8 @@ int selftest() {
               copyName("Pasta.v2", true, {"Pasta.v2"}) == "Pasta.v2 - Cópia" && copyName("novo", false, {"x"}) == "novo",
           "colar com o mesmo nome: «- Cópia», como no Windows (nunca substitui)");
     check(fileUri("/home/u/a b%ç.txt") == "file:///home/u/a%20b%25%C3%A7.txt", "arrastar: caminho em file:// codificado");
+    check(startPath("trash:///", "/home/u") == "/home/u/.local/share/Trash/files" && startPath("/tmp", "/home/u") == "/tmp",
+          "trash:/// abre a pasta do Lixo");
     check(trashInfoPath("[Trash Info]\nPath=/home/u/a%20b.txt\nDeletionDate=2026-12-03T10:00:00\n") == "/home/u/a b.txt",
           "desfazer: caminho original lido do .trashinfo");
     check(progressOf(50, 200) == 0.25 && progressOf(9, 0) == -1 && progressOf(300, 200) == 1, "progresso: fração limitada; sem total, indeterminado");
@@ -561,13 +568,14 @@ enum Act {
 };
 struct MenuItem { std::string label, keys; Act act; bool enabled = true, sepBefore = false; };
 
-int run(const std::string& start) {
+int run(const std::string& startArg) {
     Display* d = XOpenDisplay(nullptr);
     if (!d) return 1;
     signal(SIGCHLD, SIG_IGN);
     const char* h = std::getenv("HOME");
     const std::string home = h && *h == '/' ? h : "/";
     using namespace nigor_appearance;
+    const std::string start = startPath(startArg, home);
     const Tokens& t = tokens(light());
     auto col = [&](const char* hex) { return ember::color(d, hex); };
     const std::string fs = setting("appearance", "font_size");

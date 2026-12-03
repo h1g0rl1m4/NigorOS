@@ -30,6 +30,10 @@ inline Capsules layoutCapsules(int screenW, int appsW, int statusW, int margin, 
     return c;
 }
 
+// A cápsula de estado é mais baixa que a das aplicações (referência: 56 contra 74) e alinha pela
+// base: quanto desce, a partir da altura da pílula da Dock.
+inline int statusLift(int dockPill) { return std::max(0, dockPill) * 24 / 100; }
+
 inline std::vector<std::string> parsePinned(const std::string& contents) {
     std::istringstream input(contents);
     std::vector<std::string> ids;
@@ -84,9 +88,10 @@ struct Mark {
 };
 
 inline Mark runningMark(int center, int cross, int size, double scale, bool active, bool edgeHigh) {
-    const int length = std::lround((active ? 14 : 4) * scale);
-    const int thickness = std::lround((active ? 3 : 4) * scale);
-    return {center - length / 2, edgeHigh ? cross + size + 2 : cross - thickness - 2, length, thickness};
+    // Referência: ponto de 5 px a abertas, traço de 14×3 na ativa, 4 px afastados do ícone.
+    const int length = std::lround((active ? 14 : 5) * scale);
+    const int thickness = std::lround((active ? 3 : 5) * scale);
+    return {center - length / 2, edgeHigh ? cross + size + 4 : cross - thickness - 4, length, thickness};
 }
 
 inline std::vector<double> magnify(const std::vector<int>& centers, int icon, double pointer,

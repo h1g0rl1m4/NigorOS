@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Lixeira
+Comment=Ficheiros eliminados, prontos a recuperar
+Exec=/nigor/bin/nigor-files trash:///
+Icon=nigor-trash
+Terminal=false
+NoDisplay=true
+Categories=System;FileTools;
