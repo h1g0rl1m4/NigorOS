@@ -2492,8 +2492,11 @@ int runSelfTest() {
             for (int i = 0; i < 16000; ++i) st.px[(size_t)i] = (i % 200) / 10 % 2 ? 0x8A1030u : 0x103A6Au;   // riscas escuras: o texto lê-se sem escurecer
             L::Glass lg;
             L::build(lg, st, L::preset(M::Regular), tk, false);
-            check(lg.p.lens && std::abs(lg.p.bezel - std::max(10.0, 0.21 * 80)) < 1e-6 && !L::preset(M::Dock).lens,
-                  "lente: bisel de 21 % do lado mais curto (mín. 10 px); o GlassDock continua no ruído");
+            L::Image wide{1000, 640, std::vector<uint32_t>(640000, 0x203040u)};
+            L::Glass wg2;
+            L::build(wg2, wide, L::preset(M::Regular), tk, false);
+            check(lg.p.lens && std::abs(lg.p.bezel - 0.21 * 80) < 1e-6 && wg2.p.bezel == 22 && !L::preset(M::Dock).lens,
+                  "lente: bisel de 21 % do lado mais curto, entre 10 e 22 px; o GlassDock continua no ruído");
             // No meio, o vidro é limpo: as riscas continuam a ver-se (contraste alto entre colunas).
             const uint32_t pa = lg.pixel(115, 40), pb = lg.pixel(105, 40);   // uma risca vermelha e uma azul
             check(((pa >> 16) & 255) > ((pb >> 16) & 255) + 40 && (pb & 255) > (pa & 255) + 40 && lg.alpha < 0.45,

@@ -62,6 +62,7 @@ struct Params {
     bool lens = true;
     double bevelFrac = 0.21; // largura do bisel em fração do lado mais curto
     double bevelMin = 10;    // ... mas nunca menos de 10 px
+    double bevelMax = 22;    // ... nem mais de 22 px (em janelas grandes um bisel largo vira moldura)
     double ior = 1.5;        // índice de refração do vidro
     double thickness = 1.1;  // espessura em múltiplos do bisel (quanto o bisel desvia)
     double chroma = 0.08;    // dispersão: vermelho e azul desviam ±8 % do verde
@@ -276,7 +277,7 @@ inline void build(Glass& g, Image behind, const Params& p, const nigor_appearanc
     g.w = behind.w; g.h = behind.h; g.p = p; g.argb = argb;
     if (p.lens) {   // bisel proporcional ao tamanho (como no liquidGL), nunca mais de metade do lado
         const double shortSide = std::max(1.0, std::min(g.w - 2 * p.inset, g.h - 2 * p.inset));
-        g.p.bezel = std::min(shortSide / 2, std::max(p.bevelMin, p.bevelFrac * shortSide));
+        g.p.bezel = std::min(shortSide / 2, std::clamp(p.bevelFrac * shortSide, p.bevelMin, p.bevelMax));
     }
     g.tint = nigor_glass::rgb(t.bg);
     g.dark = nigor_glass::luminance(g.tint) < 0.4;
