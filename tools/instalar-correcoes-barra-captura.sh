@@ -23,11 +23,13 @@ as_user() { sudo -u "$U" env DISPLAY=:0 XAUTHORITY="/home/$U/.Xauthority" XDG_RU
     DBUS_SESSION_BUS_ADDRESS="unix:path=$RUN/bus" HOME="/home/$U" "$@"; }
 # Terminar as instâncias antigas e esperar que saiam de facto: enquanto existem, guardam a seleção X
 # da barra e o nome no D-Bus, e as novas saem logo por já haver outra a correr.
-for nome in nigor-bar nigor-bar-corri nigor-notify; do pkill -u "$U" -x "$nome" || true; done
+# Pela linha de comando exata: uma barra que se reiniciou com versões antigas chama-se «exe».
+ALVOS='^(/nigor/bin/nigor-bar|/home/[^/]+/\.cache/nigor/nigor-bar-corrigida|/nigor/bin/nigor-notify)$'
+pkill -u "$U" -f "$ALVOS" || true
 i=0
-while pgrep -u "$U" -x 'nigor-bar|nigor-bar-corri|nigor-notify' >/dev/null && [ $i -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
+while pgrep -u "$U" -f "$ALVOS" >/dev/null && [ $i -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
 as_user setsid -f sh -c 'exec /nigor/bin/nigor-notify </dev/null >>/tmp/nigor-notify.log 2>&1'
 as_user setsid -f sh -c 'exec /nigor/bin/nigor-bar </dev/null >>/tmp/nigor-bar.log 2>&1'
 sleep 2
-pgrep -u "$U" -x nigor-bar >/dev/null && echo "barra: a correr" || echo "barra: NÃO arrancou (ver /tmp/nigor-bar.log)"
-pgrep -u "$U" -x nigor-notify >/dev/null && echo "notificações: a correr" || echo "notificações: NÃO arrancou"
+pgrep -u "$U" -f '^/nigor/bin/nigor-bar$' >/dev/null && echo "barra: a correr" || echo "barra: NÃO arrancou (ver /tmp/nigor-bar.log)"
+pgrep -u "$U" -f '^/nigor/bin/nigor-notify$' >/dev/null && echo "notificações: a correr" || echo "notificações: NÃO arrancou"

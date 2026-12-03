@@ -166,6 +166,14 @@ char** gArgv = nullptr;   // para reiniciar quando a superfície muda (vidro <->
 bool iconDebug = false;   // --icondebug: registar a fonte do ícone escolhida
 XErrorHandler previousErrorHandler = nullptr;
 
+// Caminho real deste programa. Reiniciar com execv("/proc/self/exe") mudava o nome do processo
+// para «exe», e o pkill/pgrep -x nigor-bar da sessão e do instalador deixavam de a encontrar.
+std::string selfExecutable() {
+    char path[4096];
+    const ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
+    return n > 0 ? std::string(path, (size_t)n) : std::string("/nigor/bin/nigor-bar");
+}
+
 int handleXError(Display* display, XErrorEvent* error) {
     // Uma janela da lista pode desaparecer entre XGetProperty e a leitura.
     if (error->error_code == BadWindow || error->error_code == BadDrawable || error->error_code == BadPixmap) return 0;
@@ -3000,7 +3008,7 @@ void reloadBarConfig() {
         if (next.argb != gSurf.argb) {
             // shortcut: o visual de uma janela X não muda depois de criada; trocar
             // entre vidro e sólido reinicia a barra com os mesmos argumentos.
-            if (gArgv) execv("/proc/self/exe", gArgv);
+            if (gArgv) execv(selfExecutable().c_str(), gArgv);
         } else {
             gSurf.alpha = next.alpha;
             gSurf.blur = next.blur;
@@ -3470,6 +3478,11 @@ int runSelfTest() {
               "Lixeira: mantém o ícone nigor-trash (o Exec é o dos Ficheiros)");
         check(nigor_icon::redVelvetIcon("/usr/bin/chromium") == "nigor-browser" &&
                   nigor_icon::redVelvetIcon("firefox") == "nigor-browser", "navegador: ícone Red Velvet");
+    }
+    {   // Ao reiniciar-se, a barra executa o caminho real: o nome do processo continua «nigor-bar».
+        const std::string self = selfExecutable();
+        check(self.size() > 9 && self.compare(self.size() - 9, 9, "nigor-bar") == 0 && self.find("/proc/") == std::string::npos,
+              "reinício pelo caminho real (pkill/pgrep -x nigor-bar continuam a encontrá-la)");
     }
     check(nigor_dock::statusLift(74) == 17 && nigor_dock::statusLift(0) == 0,
           "cápsula de estado 24 % mais baixa que a Dock (74 -> 57), alinhada pela base");
