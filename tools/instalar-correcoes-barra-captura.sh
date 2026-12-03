@@ -1,13 +1,20 @@
 #!/bin/sh
-# Instala as correções de 3/12: barra que caía (BadDamage no vidro dinâmico partilhado) e o fluxo
-# das capturas (área de transferência image/png, notificação com miniatura, clicar abre a imagem).
+# Instala as correções de 3/12: barra que caía (BadDamage no vidro dinâmico partilhado), o fluxo das
+# capturas (área de transferência image/png, notificação com miniatura, clicar abre a imagem) e as
+# interfaces aproximadas das referências Red Velvet (Dock, menu, Definições, Ficheiros, centro de
+# controlo, bloqueio). O settings.conf do sistema e o atalho da Lixeira ficam com cópia .anterior.
 # Cada binário anterior fica em /nigor/bin/nigor-X.anterior. Depois reinicia, na sessão gráfica do
 # utilizador, a barra e o servidor de notificações (os outros componentes abrem já a versão nova).
 # uso: sudo tools/instalar-correcoes-barra-captura.sh
 set -eu
 R=$(cd "$(dirname "$0")/.." && pwd)
-for c in bar notify capture menu settings files appcenter power security network toast tray mixer; do
+for c in bar notify capture menu settings files lock appcenter power security network toast tray mixer; do
     "$R/tools/instalar.sh" "$c"
+done
+for par in "etc/nigor/settings.conf:/nigor/etc/nigor/settings.conf" \
+           "share/applications/nigor-trash.desktop:/usr/local/share/applications/nigor-trash.desktop"; do
+    origem=$R/${par%%:*}; alvo=${par#*:}
+    cmp -s "$origem" "$alvo" 2>/dev/null || install -D -m 644 -b -S .anterior "$origem" "$alvo"
 done
 U=${SUDO_USER:-}
 [ -n "$U" ] || exit 0

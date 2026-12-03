@@ -913,6 +913,7 @@ HitBox gWifiBox{0, 0};
 // a thread só levanta gSecurityFresh e o ciclo da barra lê o resultado.
 HitBox gSecurityBox{0, 0};
 HitBox gClockBox{0, 0};   // relógio: abre o painel (notificações, controlos, calendário)
+HitBox gSearchBox{0, 0};  // barra tradicional: «Pesquisar» abre o menu (onde se escreve a pesquisa)
 
 // ---------- bateria ----------
 // Lida de /sys/class/power_supply (sem UPower). Sem bateria (desktop) nada aparece.
@@ -1759,7 +1760,9 @@ void drawBar() {
     const int margin = traditionalBar ? 5 : std::max(0, 10 - m);
     const int padding = traditionalBar ? 0 : dockPadding;
     const int groupGap = traditionalBar ? 8 : 12;
-    const int chrome = gBar.startW + whereW + inset + 2 * padding;
+    // Barra tradicional: a caixa «Pesquisar» a seguir ao botão Iniciar (referência).
+    const int searchW = traditionalBar && !vertical ? std::max(160, std::min(280, axisLen / 7)) : 0;
+    const int chrome = gBar.startW + whereW + inset + 2 * padding + (searchW ? searchW + cellGap : 0);
     const int limit = std::min(axisLen * (traditionalBar ? 100 : dockWidth) / 100,
                                axisLen - statusW - 2 * margin - groupGap);
     int shown = 0;
@@ -1893,6 +1896,22 @@ void drawBar() {
     // Um botão por aplicação, com o ícone centrado e sem texto permanente. A
     // geometria é publicada em _NIGOR_BAR_CELLS para inspeção externa.
     int x = gCaps.appsX + gBar.startW + cellGap + padding;
+    gSearchBox = {0, 0};
+    if (searchW) {
+        const int ph = std::min(barH - 2 * inset, font.height() + 2 * nigor_appearance::s3), py = (barH - ph) / 2;
+        ember::rounded(dpy, target, gc, x, py, searchW, ph, ph / 2, cOutline);
+        ember::rounded(dpy, target, gc, x + 1, py + 1, searchW - 2, ph - 2, ph / 2 - 1, cRaised);
+        XSetForeground(dpy, gc, cText);
+        XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
+        const int gx = x + ph / 2, gy = py + ph / 2 - 6;
+        XDrawArc(dpy, target, gc, gx - 2, gy, 10, 10, 0, 360 * 64);
+        XDrawLine(dpy, target, gc, gx + 7, gy + 9, gx + 11, gy + 13);
+        XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
+        XSetForeground(dpy, gc, cMuted);
+        nigor_text::draw(dpy, target, gc, font, gx + 18, nigor_text::baseline(py, ph, font), "Pesquisar");
+        gSearchBox = {x, searchW};
+        x += searchW + cellGap;
+    }
     if (!where.empty()) {
         // Indicador da área: "2/4", logo a seguir ao emblema.
         XSetForeground(dpy, gc, cMuted);
@@ -2874,7 +2893,9 @@ void loadConfig() {
     if (v.empty()) v = cfg("taskbar", "position");
     barPos = v == "top" || v == "left" || v == "right" ? v : "bottom";
     const auto align = cfg("dock", "align");
-    dockAlign = align == "start" ? nigor_dock::Align::Start :
+    // A barra tradicional (referência) alinha ao início se o utilizador não escolher outra coisa.
+    const bool traditionalStyle = cfg("dock", "style") == "traditional";
+    dockAlign = align == "start" || (align.empty() && traditionalStyle) ? nigor_dock::Align::Start :
                 align == "end" ? nigor_dock::Align::End : nigor_dock::Align::Center;
     v = cfg("dock", "icon_size");
     dockSizeExplicit = !v.empty();
@@ -3830,8 +3851,8 @@ int main(int argc, char** argv) {
                     gMedia.command("Previous");
                 } else if (boxHit(gMediaBox, axis)) {
                     gMedia.command("PlayPause");
-                } else if (axis >= gCaps.appsX && axis < gCaps.appsX + startW) {
-                    // Emblema: abre o menu; se ja estiver aberto, fecha-o (toggle).
+                } else if ((axis >= gCaps.appsX && axis < gCaps.appsX + startW) || boxHit(gSearchBox, axis)) {
+                    // Emblema (ou «Pesquisar»): abre o menu; se ja estiver aberto, fecha-o (toggle).
                     if (!closeStartMenu())
                         launchDetached("/nigor/bin/nigor-menu", "nigor-menu");
                 } else if (boxHit(gSpeakerBox, axis)) {
