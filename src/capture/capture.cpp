@@ -20,6 +20,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -32,6 +33,9 @@
 #include <vector>
 
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include <pwd.h>
 
@@ -301,20 +305,205 @@ std::string stampName(const char* suffix = "") {
     return std::string("Captura_") + buf + suffix + ".png";
 }
 
-// ------------------------------------------------------------------ notificação
-void notify(const std::string& path) {
-    // notify-send mostra a miniatura com -i e usa o daemon de sessão (nigor-notify).
-    std::string cmd = "notify-send -a NigorOS -u low -t 6000 -i '" + path +
-                      "' 'Captura de ecrã guardada' '" + path + "'";
-    if (system(("command -v notify-send >/dev/null 2>&1 && " + cmd).c_str()) != 0) {
-        fprintf(stderr, "nigor-capture: notificação indisponível\n");
+// ------------------------------------------------------------------ entrega
+// Depois de guardar: a captura vai para a área de transferência (CLIPBOARD, image/png) e
+// aparece uma notificação com a miniatura; clicar abre a imagem, «Copiar» volta a copiá-la.
+// Antes dependia do xclip (não instalado: nada era copiado) e a notificação não tinha ação.
+
+// Miniatura por média de caixas: cabe em maxW×maxH, mantém a proporção, nunca amplia.
+Image thumbnail(const Image& src, int maxW, int maxH) {
+    if (!src.ok()) return {};
+    const double k = std::min({1.0, (double)maxW / src.w, (double)maxH / src.h});
+    Image t;
+    t.w = std::max(1, (int)std::lround(src.w * k));
+    t.h = std::max(1, (int)std::lround(src.h * k));
+    t.px.resize((size_t)t.w * t.h);
+    for (int y = 0; y < t.h; ++y) {
+        const int y0 = (int)((long)y * src.h / t.h), y1 = std::max(y0 + 1, (int)((long)(y + 1) * src.h / t.h));
+        for (int x = 0; x < t.w; ++x) {
+            const int x0 = (int)((long)x * src.w / t.w), x1 = std::max(x0 + 1, (int)((long)(x + 1) * src.w / t.w));
+            unsigned long r = 0, g = 0, b = 0, n = 0;
+            for (int yy = y0; yy < y1; ++yy)
+                for (int xx = x0; xx < x1; ++xx, ++n) {
+                    const unsigned int p = src.px[(size_t)yy * src.w + xx];
+                    r += (p >> 16) & 0xff; g += (p >> 8) & 0xff; b += p & 0xff;
+                }
+            t.px[(size_t)y * t.w + x] = 0xff000000u | (unsigned)(r / n) << 16 | (unsigned)(g / n) << 8 | (unsigned)(b / n);
+        }
     }
+    return t;
 }
 
-void copyToClipboard(const std::string& path) {
-    if (system(("command -v xclip >/dev/null 2>&1 && xclip -selection clipboard -t image/png -i '" +
-                path + "' >/dev/null 2>&1").c_str()) != 0)
-        fprintf(stderr, "nigor-capture: sem xclip; captura não copiada\n");
+std::vector<std::string> notifyArgs(const std::string& path, const std::string& thumb) {
+    const std::string name = path.substr(path.find_last_of('/') + 1);
+    std::vector<std::string> a = {"notify-send", "-a", "Capturas de ecrã", "-u", "low", "-t", "8000",
+                                  "-i", thumb.empty() ? path : thumb};
+    if (!thumb.empty()) { a.push_back("-h"); a.push_back("string:image-path:" + thumb); }
+    for (const char* act : {"default=Abrir", "copy=Copiar"}) { a.push_back("-A"); a.push_back(act); }
+    a.push_back("Captura de ecrã copiada");
+    a.push_back(name + " · clique para abrir");
+    return a;
+}
+
+// Protocolo INCR: blocos (início, tamanho) e, no fim, um bloco vazio que marca o fim.
+std::vector<std::pair<size_t, size_t>> incrChunks(size_t total, size_t chunk) {
+    std::vector<std::pair<size_t, size_t>> out;
+    for (size_t at = 0; at < total; at += chunk) out.push_back({at, std::min(chunk, total - at)});
+    out.push_back({total, 0});
+    return out;
+}
+
+// Abre a captura com a aplicação associada a image/png (Definições › Abrir com); o feh fica de recurso.
+void openFile(const std::string& path) {
+    if (fork() != 0) return;
+    setsid();
+    const int null = open("/dev/null", O_RDWR);
+    if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); }
+    execlp("xdg-open", "xdg-open", path.c_str(), (char*)nullptr);
+    execlp("feh", "feh", "--scale-down", path.c_str(), (char*)nullptr);
+    _exit(127);
+}
+
+// notify-send com -A espera pela escolha e escreve o nome da ação no stdout (a ponta lida é devolvida).
+int spawnNotification(const std::vector<std::string>& args) {
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    if (fork() == 0) {
+        dup2(p[1], 1);
+        close(p[0]); close(p[1]);
+        const int null = open("/dev/null", O_RDONLY);
+        if (null >= 0) dup2(null, 0);
+        std::vector<char*> argv;
+        for (const auto& s : args) argv.push_back(const_cast<char*>(s.c_str()));
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    close(p[1]);
+    return p[0];
+}
+
+// Processo próprio (o comando de captura termina logo): dono da CLIPBOARD enquanto ninguém copiar
+// outra coisa, e atento à notificação até ela fechar. Serve TARGETS, TIMESTAMP e image/png.
+void keeper(const std::string& path, const std::string& thumb, const std::vector<unsigned char>& png, bool announce) {
+    signal(SIGCHLD, SIG_IGN);   // o notify-send e o visualizador não ficam zombies
+    Display* d = XOpenDisplay(nullptr);
+    if (!d) return;
+    XSetErrorHandler([](Display*, XErrorEvent*) { return 0; });   // quem pede pode desaparecer
+    const Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), -10, -10, 1, 1, 0, 0, 0);
+    XSelectInput(d, w, PropertyChangeMask);
+    const Atom clip = XInternAtom(d, "CLIPBOARD", False), targets = XInternAtom(d, "TARGETS", False),
+               stampAtom = XInternAtom(d, "TIMESTAMP", False), pngAtom = XInternAtom(d, "image/png", False),
+               incr = XInternAtom(d, "INCR", False), clock = XInternAtom(d, "_NIGOR_CAPTURE_CLOCK", False);
+    Time stamp = CurrentTime;
+    bool owned = false;
+    auto own = [&] {
+        if (png.empty()) return;
+        // Hora do servidor (não CurrentTime): uma propriedade vazia devolve-a no PropertyNotify.
+        XChangeProperty(d, w, clock, XA_STRING, 8, PropModeAppend, nullptr, 0);
+        XEvent ev;
+        XWindowEvent(d, w, PropertyChangeMask, &ev);
+        stamp = ev.xproperty.time;
+        XSetSelectionOwner(d, clip, w, stamp);
+        owned = XGetSelectionOwner(d, clip) == w;
+        if (!owned) fprintf(stderr, "nigor-capture: não consegui a área de transferência\n");
+    };
+    own();
+    int out = announce ? spawnNotification(notifyArgs(path, thumb)) : -1;
+    const long maxReq = XExtendedMaxRequestSize(d) ? XExtendedMaxRequestSize(d) : XMaxRequestSize(d);
+    const size_t chunk = std::min<size_t>(256 * 1024, (size_t)maxReq * 4 - 1024);
+    struct Transfer { Window win; Atom prop; std::vector<std::pair<size_t, size_t>> parts; size_t next; };
+    std::vector<Transfer> transfers;
+    std::string pending;
+    while (owned || out >= 0 || !transfers.empty()) {
+        while (XPending(d)) {
+            XEvent ev;
+            XNextEvent(d, &ev);
+            if (ev.type == SelectionClear && ev.xselectionclear.selection == clip) owned = false;
+            else if (ev.type == SelectionRequest) {
+                const XSelectionRequestEvent& r = ev.xselectionrequest;
+                XSelectionEvent sn{};
+                sn.type = SelectionNotify; sn.display = d; sn.requestor = r.requestor; sn.selection = r.selection;
+                sn.target = r.target; sn.time = r.time; sn.property = None;
+                const Atom prop = r.property != None ? r.property : r.target;
+                if (r.selection == clip && owned) {
+                    if (r.target == targets) {
+                        const Atom list[3] = {targets, stampAtom, pngAtom};
+                        XChangeProperty(d, r.requestor, prop, XA_ATOM, 32, PropModeReplace, (const unsigned char*)list, 3);
+                        sn.property = prop;
+                    } else if (r.target == stampAtom) {
+                        const long t = (long)stamp;
+                        XChangeProperty(d, r.requestor, prop, XA_INTEGER, 32, PropModeReplace, (const unsigned char*)&t, 1);
+                        sn.property = prop;
+                    } else if (r.target == pngAtom) {
+                        if (png.size() <= chunk) {
+                            XChangeProperty(d, r.requestor, prop, pngAtom, 8, PropModeReplace, png.data(), (int)png.size());
+                        } else {   // grande demais para um pedido: INCR, bloco a bloco
+                            XSelectInput(d, r.requestor, PropertyChangeMask);
+                            const long size = (long)png.size();
+                            XChangeProperty(d, r.requestor, prop, incr, 32, PropModeReplace, (const unsigned char*)&size, 1);
+                            transfers.push_back({r.requestor, prop, incrChunks(png.size(), chunk), 0});
+                        }
+                        sn.property = prop;
+                    }
+                }
+                XSendEvent(d, r.requestor, False, 0, reinterpret_cast<XEvent*>(&sn));
+            } else if (ev.type == PropertyNotify && ev.xproperty.state == PropertyDelete) {
+                for (auto t = transfers.begin(); t != transfers.end(); ++t) {
+                    if (t->win != ev.xproperty.window || t->prop != ev.xproperty.atom) continue;
+                    const auto [at, len] = t->parts[t->next++];
+                    XChangeProperty(d, t->win, t->prop, pngAtom, 8, PropModeReplace, png.data() + at, (int)len);
+                    if (len == 0) transfers.erase(t);
+                    break;
+                }
+            }
+        }
+        XFlush(d);
+        pollfd fds[2] = {{ConnectionNumber(d), POLLIN, 0}, {out, POLLIN, 0}};
+        if (poll(fds, out >= 0 ? 2 : 1, -1) < 0 && errno != EINTR) break;
+        if (out >= 0 && (fds[1].revents & (POLLIN | POLLHUP))) {
+            char buf[64];
+            const ssize_t n = read(out, buf, sizeof buf);
+            if (n <= 0) { close(out); out = -1; continue; }
+            pending.append(buf, (size_t)n);
+            for (size_t nl; (nl = pending.find('\n')) != std::string::npos; pending.erase(0, nl + 1)) {
+                const std::string action = pending.substr(0, nl);
+                if (action == "default") openFile(path);
+                else if (action == "copy") own();
+            }
+        }
+    }
+    XCloseDisplay(d);
+}
+
+// O comando de captura sai já; um neto independente (sem a ligação X do pai) faz a entrega.
+void handOff(const std::string& path, const Image* shot, bool announce) {
+    std::vector<unsigned char> png;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        unsigned char buf[65536];
+        for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) png.insert(png.end(), buf, buf + n);
+        fclose(f);
+    }
+    std::string thumb;
+    if (announce && shot) {
+        const char* cache = getenv("XDG_CACHE_HOME");
+        const std::string dir = (cache && *cache == '/' ? std::string(cache) : homeDir() + "/.cache") + "/nigor/capturas";
+        if (ensureDir(dir)) {
+            thumb = dir + "/" + path.substr(path.find_last_of('/') + 1);
+            if (!writePng(thumb, thumbnail(*shot, 320, 180))) thumb.clear();
+        }
+    }
+    fflush(stdout);
+    fflush(stderr);
+    const pid_t child = fork();
+    if (child < 0) return;
+    if (child > 0) { waitpid(child, nullptr, 0); return; }
+    if (fork() != 0) _exit(0);
+    setsid();
+    // Sem isto o servidor X manteria viva a ligação do pai (sobreposição, capturas do rato).
+    if (dpy) close(ConnectionNumber(dpy));
+    keeper(path, thumb, png, announce);
+    _exit(0);
 }
 
 // Uma captura interrompida por sinal (fim de sessão, kill) deixava
@@ -696,7 +885,7 @@ int runEditor(Image& img, const std::string& sourcePath) {
                 const std::string path = dir + "/" + stampName("_editada");
                 if (writePng(path, out)) {
                     fprintf(stderr, "nigor-capture: guardada em %s\n", path.c_str());
-                    notify(path);
+                    handOff(path, &out, true);
                 }
             }
             if (ks == XK_c) {
@@ -704,7 +893,7 @@ int runEditor(Image& img, const std::string& sourcePath) {
                 bakeStrokes(out, strokes);
                 const std::string tmp = std::string("/tmp/nigor-capture-copy-") +
                                         std::to_string(getpid()) + ".png";
-                if (writePng(tmp, out)) copyToClipboard(tmp);
+                if (writePng(tmp, out)) { handOff(tmp, nullptr, false); unlink(tmp.c_str()); }
             }
             drawImage(win, img, zoom, offX, offY, strokes);
             XSetForeground(dpy, gc, allocColor("#8b0000", cAccent));
@@ -754,6 +943,28 @@ int selftest() {
     blend(p, 0xffffffffu, 128);
     check(((p >> 16) & 0xff) > 120 && ((p >> 16) & 0xff) < 136, "blend a 50%");
     check(captureDir().find("Capturas de ecrã") != std::string::npos, "pasta de capturas");
+    {   // Miniatura da notificação: cabe na caixa, mantém a proporção e a cor média.
+        Image wide; wide.w = 1920; wide.h = 1080; wide.px.assign((size_t)1920 * 1080, 0xff804020u);
+        const Image t = thumbnail(wide, 320, 180);
+        check(t.ok() && t.w == 320 && t.h == 180 && t.px[0] == 0xff804020u, "miniatura 1920x1080 -> 320x180, mesma cor");
+        Image tall; tall.w = 100; tall.h = 1000; tall.px.assign(100000, 0xffffffffu);
+        const Image u = thumbnail(tall, 320, 180);
+        check(u.ok() && u.h == 180 && u.w == 18, "miniatura alta: limitada pela altura");
+        check(thumbnail(img, 320, 180).w == 4, "imagem pequena não é ampliada");
+    }
+    {   // Notificação: abrir ao clicar (default), botão Copiar, miniatura por image-path.
+        const auto a = notifyArgs("/home/u/Imagens/C.png", "/home/u/.cache/t.png");
+        auto has = [&](const std::string& s) { return std::find(a.begin(), a.end(), s) != a.end(); };
+        check(has("default=Abrir") && has("copy=Copiar") && has("string:image-path:/home/u/.cache/t.png") &&
+                  has("-i") && a.back().find("C.png") != std::string::npos,
+              "notificação com ações Abrir/Copiar, miniatura e o ficheiro certo");
+    }
+    {   // Área de transferência: blocos INCR cobrem tudo e terminam com um bloco vazio.
+        const auto c = incrChunks(10, 4);
+        check(c.size() == 4 && c[0] == std::pair<size_t, size_t>{0, 4} && c[2] == std::pair<size_t, size_t>{8, 2} &&
+                  c[3].second == 0, "INCR: 4+4+2 e o bloco vazio final");
+        check(incrChunks(0, 4).size() == 1, "INCR: dados vazios só têm o bloco final");
+    }
     printf("SUMMARY %d PASS %d FAIL\n", pass, fail);
     return fail ? 1 : 0;
 }
@@ -815,14 +1026,15 @@ int main(int argc, char** argv) {
     const std::string dir = captureDir();
     if (!ensureDir(dir)) { fprintf(stderr, "nigor-capture: sem escrita em %s\n", dir.c_str()); return 1; }
     std::string path = dir + "/" + stampName();
-    for (int i = 1; !writePng(path, shot) && i < 100; ++i) {
+    // Capturas seguidas no mesmo segundo: nunca escrever por cima de uma anterior.
+    for (int i = 1; access(path.c_str(), F_OK) == 0 && i < 1000; ++i) {
         char suffix[16];
         snprintf(suffix, sizeof suffix, "_%03d", i);
         path = dir + "/" + stampName(suffix);
     }
+    if (!writePng(path, shot)) { fprintf(stderr, "nigor-capture: não consegui gravar %s\n", path.c_str()); return 1; }
     printf("%s\n", path.c_str());
-    notify(path);
-    if (getenv("NIGOR_CAPTURE_COPY")) copyToClipboard(path);
+    handOff(path, &shot, true);
     XFreeGC(dpy, gc);
     if (font) XFreeFont(dpy, font);
     XCloseDisplay(dpy);

@@ -55,7 +55,7 @@ $(OUT)/nigor-osd: src/osd/osd.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lXcomposite -lXdamage -lXrender
 # Servidor de notificações (org.freedesktop.Notifications, sd-bus).
 $(OUT)/nigor-notify: src/notify/notify.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) $$(pkg-config --libs libsystemd) -lXcomposite -lXdamage -lXrender
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) $$(pkg-config --libs libsystemd) -lXcomposite -lXdamage -lXrender -lz
 # Ecrã de bloqueio (PAM).
 $(OUT)/nigor-lock: src/lock/lock.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lpam -lXrender -lz

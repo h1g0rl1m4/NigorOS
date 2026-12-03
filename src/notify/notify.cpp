@@ -22,8 +22,10 @@
 #include "ember.h"
 #include "dynamic_glass.h"
 #include "text.h"
+#include "icon_image.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <ctime>
@@ -98,6 +100,8 @@ struct Note {
     uint32_t id = 0;
     std::string app, summary, body;
     std::vector<std::string> actions;  // pares chave, rótulo
+    std::string image;                 // pré-visualização (hint image-path ou ícone que é um ficheiro)
+    nigor_icon::Image thumb;
     uint8_t urgency = 1;
     int timeoutMs = -1;
     Clock::time_point shown{}, until{};
@@ -107,6 +111,26 @@ struct Note {
 };
 
 constexpr int kDefaultTimeoutMs = 6000;
+constexpr int kThumbMaxH = 180;   // altura máxima da pré-visualização no cartão
+
+// Caminho local da pré-visualização: a hint image-path (file://, com %XX) ou o ícone, se for um ficheiro.
+std::string localImage(const std::string& hint, const std::string& icon) {
+    auto local = [](std::string v) -> std::string {
+        if (v.rfind("file://", 0) == 0) {
+            std::string out;
+            for (size_t i = 7; i < v.size(); ++i) {
+                if (v[i] == '%' && i + 2 < v.size() && std::isxdigit((unsigned char)v[i + 1]) && std::isxdigit((unsigned char)v[i + 2])) {
+                    out += (char)std::stoi(v.substr(i + 1, 2), nullptr, 16);
+                    i += 2;
+                } else out += v[i];
+            }
+            v = out;
+        }
+        return !v.empty() && v[0] == '/' ? v : "";
+    };
+    const std::string fromHint = local(hint);
+    return fromHint.empty() ? local(icon) : fromHint;
+}
 constexpr size_t kMaxVisible = 4;
 
 bool hasButtons(const Note& n) {
@@ -131,6 +155,10 @@ bool hasDefault(const Note& n) {
     for (size_t i = 0; i + 1 < n.actions.size(); i += 2) if (n.actions[i] == "default") return true;
     return false;
 }
+// Clicar no corpo é a ação «default» (especificação freedesktop). Só um pedido de resposta sem
+// «default» (ex.: Confirmar/Recusar) ignora o clique no texto, para não responder por engano.
+bool bodyClickIgnored(const Note& n) { return hasButtons(n) && !hasDefault(n); }
+
 // Botões das ações (tudo menos "default"), numa linha ao fundo do cartão, larguras iguais.
 // Pura (testada): o desenho e o clique usam a mesma geometria.
 struct Button { int x, y, w, h; std::string key, label; };
@@ -283,6 +311,12 @@ struct Server {
             [&](const std::string& s) { return nigor_text::width(dpy, font, s); },
             [&](const std::string& s) { return nigor_text::fit(dpy, font, s, text); });
         n.h = s3 + small.height() + s1 + bold.height() + (body.empty() ? 0 : s1 + int(body.size()) * font.height()) + s3;
+        nigor_icon::Image src;
+        if (!n.image.empty() && !n.thumb.ok() && nigor_icon::loadImageFile(n.image, src)) {
+            const int longest = std::max(src.w, src.h);
+            n.thumb = nigor_icon::fitToBox(src, std::min({longest, text * longest / src.w, kThumbMaxH * longest / src.h}));
+        }
+        if (n.thumb.ok()) n.h += n.thumb.h + s2;
         if (hasButtons(n)) n.h += buttonH() + s2;
     }
     int buttonH() const { return font.height() + 2 * nigor_appearance::s2; }
@@ -363,6 +397,20 @@ struct Server {
             [&](const std::string& s) { return nigor_text::fit(dpy, font, s, text); });
         XSetForeground(dpy, gc, ember::color(dpy, dim));
         for (const auto& line : body) { nigor_text::draw(dpy, buf, gc, font, x, y + font.ascent, line); y += font.height(); }
+        if (n.thumb.ok()) {   // a imagem real (a captura acabada de fazer), com um contorno fino
+            y += s2;
+            std::vector<uint32_t> px(n.thumb.px.begin(), n.thumb.px.end());
+            XImage* img = XCreateImage(dpy, DefaultVisual(dpy, DefaultScreen(dpy)), DefaultDepth(dpy, DefaultScreen(dpy)),
+                                       ZPixmap, 0, reinterpret_cast<char*>(px.data()), n.thumb.w, n.thumb.h, 32, 0);
+            if (img) {
+                XPutImage(dpy, buf, gc, img, 0, 0, x, y, n.thumb.w, n.thumb.h);
+                img->data = nullptr;   // os píxeis são do vetor
+                XDestroyImage(img);
+                XSetForeground(dpy, gc, ember::color(dpy, t->outline));
+                XDrawRectangle(dpy, buf, gc, x - 1, y - 1, n.thumb.w + 1, n.thumb.h + 1);
+            }
+            y += n.thumb.h;
+        }
         bool first = true;   // a primeira ação é a principal (ex.: «Confirmar»)
         for (const auto& b : buttons(n)) {
             ember::rounded(dpy, buf, gc, b.x, b.y, b.w, b.h, r1, ember::color(dpy, first ? t->accentFill : t->surface));
@@ -584,7 +632,7 @@ struct Server {
                         close(id, 2);
                         return;
                     }
-            if (hasButtons(n) && !onClose(n, x, y)) return;   // pede uma resposta: clicar no texto não a dá
+            if (bodyClickIgnored(n) && !onClose(n, x, y)) return;
             if (!onClose(n, x, y) && hasDefault(n))
                 sd_bus_emit_signal(bus, "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
                                    "ActionInvoked", "us", id, "default");
@@ -616,7 +664,7 @@ int methodNotify(sd_bus_message* m, void*, sd_bus_error*) {
     int r = sd_bus_message_read(m, "susss", &app, &replaces, &icon, &summary, &body);
     if (r < 0) return r;
     Note n;
-    n.app = app; n.id = replaces; n.summary = summary; n.body = body;
+    n.app = app; n.id = replaces; n.summary = summary; n.body = body; n.image = icon;
     if ((r = sd_bus_message_enter_container(m, 'a', "s")) < 0) return r;
     const char* s;
     while ((r = sd_bus_message_read(m, "s", &s)) > 0) n.actions.emplace_back(s);
@@ -626,7 +674,13 @@ int methodNotify(sd_bus_message* m, void*, sd_bus_error*) {
     while ((r = sd_bus_message_enter_container(m, 'e', "sv")) > 0) {
         const char* key;
         if ((r = sd_bus_message_read(m, "s", &key)) < 0) return r;
-        if (!std::strcmp(key, "urgency")) {
+        if (!std::strcmp(key, "image-path") || !std::strcmp(key, "image_path")) {
+            const char* sig = nullptr;
+            sd_bus_message_peek_type(m, nullptr, &sig);
+            const char* v = nullptr;
+            if (sig && !std::strcmp(sig, "s") && sd_bus_message_read(m, "v", "s", &v) >= 0 && v) n.image = v;
+            else sd_bus_message_skip(m, "v");
+        } else if (!std::strcmp(key, "urgency")) {
             const char* sig = nullptr;
             sd_bus_message_peek_type(m, nullptr, &sig);
             if (sig && !std::strcmp(sig, "y")) { uint8_t u; sd_bus_message_read(m, "v", "y", &u); n.urgency = u; }
@@ -639,6 +693,7 @@ int methodNotify(sd_bus_message* m, void*, sd_bus_error*) {
     int32_t timeout = -1;
     if ((r = sd_bus_message_read(m, "i", &timeout)) < 0) return r;
     n.timeoutMs = timeout;
+    n.image = localImage(n.image == icon ? "" : n.image, icon);
     return sd_bus_reply_method_return(m, "u", gServer->add(std::move(n)));
 }
 
@@ -680,6 +735,10 @@ int selftest() {
     auto check = [&](bool ok, const char* what) { ++total; std::printf("%s %s\n", ok ? "PASS" : "FAIL", what); fail += !ok; };
     check(plain("<b>Ameaça</b> em &lt;Downloads&gt; &amp; mais") == "Ameaça em <Downloads> & mais", "marcação e entidades");
     check(plain("sem marcação") == "sem marcação", "texto simples intacto");
+    check(localImage("file:///home/u/C%C3%A1p.png", "") == "/home/u/Cáp.png" && localImage("/t/a.png", "x") == "/t/a.png" &&
+              localImage("", "/t/b.png") == "/t/b.png" && localImage("", "dialog-information").empty() &&
+              localImage("https://x/a.png", "").empty(),
+          "miniatura: image-path (file:// ou caminho) e ícone que é um ficheiro");
     check(plain("a & b") == "a & b", "& solto intacto");
     {
         Note n; n.w = 360; n.h = 150; n.actions = {"default", "Abrir", "yes", "Confirmar", "no", "Recusar"};
@@ -689,6 +748,10 @@ int selftest() {
         check(deadline(n, Clock::now()) == Clock::time_point::max(), "à espera de resposta: não expira");
         n.actions = {"default", "Abrir"};
         check(buttonsFor(n, 20, 16, 30).empty() && deadline(n, Clock::now()) != Clock::time_point::max(), "só default: sem botões");
+        n.actions = {"default", "Abrir", "copy", "Copiar"};
+        check(!bodyClickIgnored(n), "captura (default + Copiar): clicar no corpo abre");
+        n.actions = {"yes", "Confirmar", "no", "Recusar"};
+        check(bodyClickIgnored(n), "pedido de resposta sem default: clicar no texto não responde");
     }
     auto w = [](const std::string& s) { return int(s.size()); };
     auto f = [](const std::string& s) { return s.substr(0, 10); };

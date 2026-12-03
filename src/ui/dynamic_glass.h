@@ -82,7 +82,12 @@ class Backdrop {
             if (auto match = damage_.find(window); match != damage_.end()) {
                 found.emplace(window, match->second);
                 damage_.erase(match);
-            } else found.emplace(window, XDamageCreate(display_, window, XDamageReportBoundingBox));
+            } else {
+                // Retângulos em bruto: o dano não se acumula, por isso nunca é preciso XDamageSubtract.
+                // Com BoundingBox, o Subtract de uma janela já destruída (o servidor apaga o Damage
+                // dela) dava BadDamage, e o tratador de erros por omissão fechava o programa.
+                found.emplace(window, XDamageCreate(display_, window, XDamageReportRawRectangles));
+            }
         }
         if (children) XFree(children);
         for (const auto& layer : previous)
@@ -151,7 +156,6 @@ public:
         if (composite_ && event.type == damageEvent_ + XDamageNotify) {
             const auto& damage = reinterpret_cast<const XDamageNotifyEvent&>(event);
             if (const auto it = damage_.find(damage.drawable); it != damage_.end() && it->second == damage.damage) {
-                XDamageSubtract(display_, it->second, None, None);
                 const auto layer = std::find_if(layers_.begin(), layers_.end(),
                     [&](const Layer& item) { return item.window == damage.drawable; });
                 if (layer != layers_.end()) {
@@ -174,6 +178,8 @@ public:
                 }
             }
         }
+        // Janela destruída: o servidor já apagou o Damage dela; esquecê-lo evita um XDamageDestroy inválido.
+        if (event.type == DestroyNotify) damage_.erase(event.xdestroywindow.window);
         if (followPanel_ && event.type == ConfigureNotify && event.xconfigure.window == panel_) {
             move(event.xconfigure.x, event.xconfigure.y, event.xconfigure.width, event.xconfigure.height);
         } else if (composite_ && (event.type == ConfigureNotify || event.type == MapNotify ||

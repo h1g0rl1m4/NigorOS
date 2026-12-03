@@ -160,8 +160,13 @@ XErrorHandler previousErrorHandler = nullptr;
 
 int handleXError(Display* display, XErrorEvent* error) {
     // Uma janela da lista pode desaparecer entre XGetProperty e a leitura.
-    if (error->error_code == BadWindow) return 0;
-    return previousErrorHandler(display, error);
+    if (error->error_code == BadWindow || error->error_code == BadDrawable || error->error_code == BadPixmap) return 0;
+    // A barra não pode desaparecer por um pedido falhado (o tratador por omissão do Xlib sai do
+    // programa e nada a volta a arrancar): fica no registo da sessão e a barra continua.
+    char text[160] = "";
+    XGetErrorText(display, error->error_code, text, sizeof text);
+    fprintf(stderr, "nigor-bar: erro X ignorado: %s (pedido %d.%d)\n", text, error->request_code, error->minor_code);
+    return 0;
 }
 
 // ---- config em camadas (user > system) ----
@@ -3031,15 +3036,18 @@ int runSelfTest() {
         check(box.ok() && box.w <= 18 && box.h <= 18 && box.w >= 1 && box.h >= 1,
               "escala para a caixa mantem a proporcao");
     }
+    // Com os ícones Red Velvet instalados, o xterm passa a usar o Terminal Red Velvet.
+    const std::string xtermIcon = nigor_icon::redVelvetIconFile("nigor-terminal", 32).empty()
+                                      ? "xterm-color_48x48" : "nigor-terminal";
     DesktopEntry entry;
     check(readDesktopEntry("/usr/share/applications/xterm.desktop", entry) &&
-              entry.icon == "xterm-color_48x48",
-          ".desktop: Icon= do xterm");
+              entry.icon == xtermIcon,
+          ".desktop: Icon= do xterm (ou o Terminal Red Velvet, se instalado)");
     ClassHint hint;
     hint.cls = "XTerm";
     hint.instance = "xterm";
     AppInfo info;
-    check(appInfoForClass(hint, info) && info.icon == "xterm-color_48x48",
+    check(appInfoForClass(hint, info) && info.icon == xtermIcon,
           "WM_CLASS -> .desktop -> Icon=");
     ClassHint unknown;
     unknown.cls = "NaoExisteDeCerteza";
