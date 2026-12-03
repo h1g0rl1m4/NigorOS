@@ -41,6 +41,7 @@
 #include <set>
 #include <string>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -295,6 +296,36 @@ std::string startPath(const std::string& start, const std::string& home) {
     return start.rfind("trash:", 0) == 0 ? home + "/.local/share/Trash/files" : start;
 }
 
+// Tipo de um ficheiro pela extensão (painel de pré-visualização: sem lançar processos a cada desenho).
+std::string kindOf(const std::string& name) {
+    const auto dot = name.find_last_of('.');
+    std::string ext = dot == std::string::npos || dot == 0 ? "" : name.substr(dot + 1);
+    for (auto& ch : ext) ch = (char)std::tolower((unsigned char)ch);
+    static const std::map<std::string, std::string> kinds{
+        {"png", "Imagem PNG"}, {"jpg", "Imagem JPEG"}, {"jpeg", "Imagem JPEG"}, {"gif", "Imagem GIF"}, {"svg", "Imagem SVG"},
+        {"webp", "Imagem WebP"}, {"pdf", "Documento PDF"}, {"txt", "Texto"}, {"md", "Texto Markdown"}, {"odt", "Documento de texto"},
+        {"docx", "Documento Word"}, {"ods", "Folha de cálculo"}, {"xlsx", "Folha de cálculo"}, {"zip", "Arquivo comprimido"},
+        {"gz", "Arquivo comprimido"}, {"xz", "Arquivo comprimido"}, {"7z", "Arquivo comprimido"}, {"rar", "Arquivo comprimido"},
+        {"mp3", "Áudio MP3"}, {"ogg", "Áudio Ogg"}, {"flac", "Áudio FLAC"}, {"mp4", "Vídeo MP4"}, {"mkv", "Vídeo MKV"},
+        {"sh", "Script de shell"}, {"exe", "Programa Windows"}, {"desktop", "Atalho de aplicação"}, {"iso", "Imagem de disco"}};
+    const auto it = kinds.find(ext);
+    return it == kinds.end() ? "Ficheiro" : it->second;
+}
+
+// Grelha: quantas colunas de `tile` px cabem (pelo menos uma).
+int gridColumns(int width, int tile) { return std::max(1, width / std::max(1, tile)); }
+// Primeiro item visível da grelha (sempre o início de uma linha) para que `sel` fique à vista.
+int gridScroll(int sel, int scroll, int cols, int rows, int count) {
+    cols = std::max(1, cols);
+    rows = std::max(1, rows);
+    int first = scroll / cols;
+    const int r = std::max(0, sel) / cols;
+    if (r < first) first = r;
+    if (r >= first + rows) first = r - rows + 1;
+    first = std::clamp(first, 0, std::max(0, (count + cols - 1) / cols - rows));
+    return first * cols;
+}
+
 // Linha Path= de um .trashinfo (codificada em %XX) -> caminho original.
 std::string trashInfoPath(const std::string& text) {
     const size_t at = text.find("\nPath=");
@@ -492,6 +523,12 @@ int selftest() {
               copyName("Pasta.v2", true, {"Pasta.v2"}) == "Pasta.v2 - Cópia" && copyName("novo", false, {"x"}) == "novo",
           "colar com o mesmo nome: «- Cópia», como no Windows (nunca substitui)");
     check(fileUri("/home/u/a b%ç.txt") == "file:///home/u/a%20b%25%C3%A7.txt", "arrastar: caminho em file:// codificado");
+    check(kindOf("a.PNG") == "Imagem PNG" && kindOf("r.pdf") == "Documento PDF" && kindOf("n.txt") == "Texto" &&
+              kindOf("x.tar.gz") == "Arquivo comprimido" && kindOf("semextensao") == "Ficheiro", "tipo pela extensão, em português");
+    check(gridColumns(930, 140) == 6 && gridColumns(100, 140) == 1, "grelha: colunas que cabem (pelo menos uma)");
+    check(gridScroll(0, 0, 6, 3, 40) == 0 && gridScroll(25, 0, 6, 3, 40) == 12 && gridScroll(2, 18, 6, 3, 40) == 0 &&
+              gridScroll(39, 0, 6, 3, 40) == 24 && gridScroll(5, 0, 6, 3, 4) == 0,
+          "grelha: o item escolhido fica à vista e o início é sempre o de uma linha");
     check(startPath("trash:///", "/home/u") == "/home/u/.local/share/Trash/files" && startPath("/tmp", "/home/u") == "/tmp",
           "trash:/// abre a pasta do Lixo");
     check(trashInfoPath("[Trash Info]\nPath=/home/u/a%20b.txt\nDeletionDate=2026-12-03T10:00:00\n") == "/home/u/a b.txt",
@@ -622,12 +659,20 @@ int run(const std::string& startArg) {
     }
 
     const auto mon = nigor_display::primary(d);
-    int W = std::min(1000, mon.w - 80), H = std::min(640, mon.h - 120);
+    // Referência: 1620×920 ao centro; vista em grelha com pré-visualização ([files] view=list: lista).
+    int W = std::min(1620, mon.w - 80), H = std::min(920, mon.h - 160);
+    bool grid = nigor_appearance::setting("files", "view") != "list";
     XSetWindowAttributes a{};
     a.background_pixel = col(t.surface);
     a.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | StructureNotifyMask;
     const Window win = XCreateWindow(d, DefaultRootWindow(d), mon.x + (mon.w - W) / 2, mon.y + (mon.h - H) / 2, W, H, 0,
                                      CopyFromParent, InputOutput, CopyFromParent, CWBackPixel | CWEventMask, &a);
+    {   // ao centro: pede a posição ao gestor de janelas (sem isto ia para a cascata)
+        XSizeHints hints{};
+        hints.flags = PPosition | USPosition;
+        hints.x = mon.x + (mon.w - W) / 2; hints.y = mon.y + (mon.h - H) / 2;
+        XSetWMNormalHints(d, win, &hints);
+    }
     XStoreName(d, win, "Ficheiros");
     const Atom utf8 = XInternAtom(d, "UTF8_STRING", False);
     XChangeProperty(d, win, XInternAtom(d, "_NET_WM_NAME", False), utf8, 8, PropModeReplace, (const unsigned char*)"Ficheiros", 9);
@@ -682,8 +727,13 @@ int run(const std::string& startArg) {
     const int rowH = body.height() + 2 * s2, tabH = small.height() + 2 * s2, toolH = body.height() + 2 * s2 + 2 * s2;
     const int sideW = std::max(180, nigor_text::width(d, body, "Ambiente de trabalho") + 16 + s1 + s2 + 2 * s3);
     auto listTop = [&] { return tabH + toolH + rowH; };   // separadores, ferramentas, cabeçalho
-    auto visibleRows = [&] { return std::max(1, (H - listTop() - small.height() - 2 * s2) / rowH); };
+    const int tileW = 140, tileIcon = 64, tileH = s3 + tileIcon + s2 + body.height() + small.height() + s3;
+    auto previewW = [&] { return W >= 1300 ? 330 : 0; };
+    auto gridCols = [&] { return gridColumns(W - sideW - previewW() - 2 * s3, tileW); };
+    auto gridRows = [&] { return std::max(1, (H - listTop() - small.height() - 2 * s2) / tileH); };
+    auto visibleRows = [&] { return grid ? gridRows() * gridCols() : std::max(1, (H - listTop() - small.height() - 2 * s2) / rowH); };
     auto ensureVisible = [&](Tab& tb) {
+        if (grid) { tb.scroll = gridScroll(tb.sel, tb.scroll, gridCols(), gridRows(), (int)tb.shown.size()); return; }
         const int vr = visibleRows();
         if (tb.sel < tb.scroll) tb.scroll = tb.sel;
         if (tb.sel >= tb.scroll + vr) tb.scroll = tb.sel - vr + 1;
@@ -726,6 +776,40 @@ int run(const std::string& startArg) {
     pid_t busy = 0;
     std::string busyDone;
     nigor_liquid::LiveWindowGlass glass{"files"};   // o vidro do menu Iniciar sobre o papel de parede
+    // Miniaturas dos PNG (até 1024 px e 4 MB, o limite do descodificador), guardadas por caminho e tamanho.
+    struct Thumb { nigor_icon::Image img; int w = 0, h = 0; time_t mtime = 0; };
+    std::map<std::string, Thumb> thumbs;
+    auto paintThumb = [&](Drawable dst, const std::string& path, const Entry& e, int x, int y, int box, int* ow = nullptr, int* oh = nullptr) {
+        if (e.dir || kindOf(e.name) != "Imagem PNG") return false;
+        const std::string key = path + "@" + std::to_string(box);
+        auto it = thumbs.find(key);
+        if (it == thumbs.end() || it->second.mtime != e.mtime) {
+            Thumb th;
+            th.mtime = e.mtime;
+            nigor_icon::Image src;
+            if (nigor_icon::loadImageFile(path, src)) { th.w = src.w; th.h = src.h; th.img = nigor_icon::fitToBox(src, box); }
+            if (thumbs.size() > 400) thumbs.clear();
+            it = thumbs.insert_or_assign(key, std::move(th)).first;
+        }
+        const Thumb& th = it->second;
+        if (!th.img.ok()) return false;
+        if (ow) { *ow = th.w; *oh = th.h; }
+        // Compõe o alfa sobre a superfície e escreve opaco (o fundo da grelha é sólido).
+        const auto bg = nigor_glass::rgb(t.raised);
+        std::vector<uint32_t> px(th.img.px.size());
+        for (size_t k = 0; k < px.size(); ++k) {
+            const uint32_t p = th.img.px[k], a = p >> 24;
+            auto mix = [&](int sh, double b) { return (uint32_t)((((p >> sh) & 255u) * a + (uint32_t)(b * 255) * (255u - a)) / 255u); };
+            px[k] = mix(16, bg.r) << 16 | mix(8, bg.g) << 8 | mix(0, bg.b);
+        }
+        XImage* img = XCreateImage(d, DefaultVisual(d, DefaultScreen(d)), DefaultDepth(d, DefaultScreen(d)), ZPixmap, 0,
+                                   reinterpret_cast<char*>(px.data()), th.img.w, th.img.h, 32, 0);
+        if (!img) return false;
+        XPutImage(d, dst, gc, img, 0, 0, x + (box - th.img.w) / 2, y + (box - th.img.h) / 2, th.img.w, th.img.h);
+        img->data = nullptr;
+        XDestroyImage(img);
+        return true;
+    };
     auto paint = [&] {
         Tab& tb = tabs[(size_t)cur];
         hits.clear();
@@ -782,7 +866,18 @@ int run(const std::string& startArg) {
         button(s3, 3, !tb.back.empty(), 0);
         button(s3 + bh + s1, 4, !tb.fwd.empty(), 1);
         button(s3 + 2 * (bh + s1), 5, tb.path != "/", 2);
-        const int fx = s3 + 3 * (bh + s1) + s2, fw = W - fx - s3;
+        {   // grelha ou lista (à direita)
+            const int vx = W - s3 - bh;
+            ember::rounded(d, buf, gc, vx, ty, bh, bh, r1, col(t.raised));
+            XSetForeground(d, gc, col(t.text));
+            const int q = std::max(3, bh / 5), cx = vx + bh / 2, cy = ty + bh / 2;
+            if (grid) for (int k = 0; k < 4; ++k)   // mostra para onde muda: lista
+                XFillRectangle(d, buf, gc, cx - q - 1, cy - q - 1 + k * (q * 2 / 3 + 1), (unsigned)(2 * q + 2), 2);
+            else for (int k = 0; k < 4; ++k)
+                XFillRectangle(d, buf, gc, cx - q - 1 + (k % 2) * (q + 2), cy - q - 1 + (k / 2) * (q + 2), (unsigned)q, (unsigned)q);
+            hits.push_back({vx, ty, bh, bh, 16, 0});
+        }
+        const int fx = s3 + 3 * (bh + s1) + s2, fw = W - fx - s3 - bh - s2;
         ember::rounded(d, buf, gc, fx, ty, fw, bh, r1, col(t.sunken));
         XSetForeground(d, gc, col(t.text));
         std::string where = shortPath(tb.path, home);
@@ -802,8 +897,11 @@ int run(const std::string& startArg) {
             XSetForeground(d, gc, col(t.outline));
             XDrawLine(d, buf, gc, sideW - 1, sy0 + s2, sideW - 1, H - s2);
         }
+        XSetForeground(d, gc, col(glass.dim(t.textDim)));
+        nigor_text::draw(d, buf, gc, small, s3 + s1, sy0 + s2 + small.ascent + s1, "LOCAIS");
+        const int placesTop = sy0 + s2 + small.height() + s3;
         for (int i = 0; i < (int)places.size(); ++i) {
-            const int y = sy0 + s2 + i * rowH;
+            const int y = placesTop + i * rowH;
             const bool here = tb.path == places[(size_t)i].path;
             if (drag.active && drag.target == places[(size_t)i].path) ember::rounded(d, buf, gc, s2, y, sideW - 2 * s2, rowH, r1, col(t.accentFill));
             if (here) {
@@ -811,7 +909,7 @@ int run(const std::string& startArg) {
                 XSetForeground(d, gc, col(t.accent));
                 XFillRectangle(d, buf, gc, s2, y + s2, 3, (unsigned)(rowH - 2 * s2));
             }
-            const bool trash = i == (int)places.size() - 1;
+            const bool trash = places[(size_t)i].label == std::string("Lixo");
             if (!nigor_icon::paintRedVelvetIcon(d, buf, trash ? "nigor-trash" : "nigor-folder", 16,
                                                 s3 + s1, y + (rowH - 16) / 2))
                 ember::icon(d, buf, gc, trash ? 6 : 2, s3 + s1, y + (rowH - 16) / 2, col(here ? t.accent : t.textDim));
@@ -819,21 +917,49 @@ int run(const std::string& startArg) {
             nigor_text::draw(d, buf, gc, body, s3 + s1 + 16 + s2, nigor_text::baseline(y, rowH, body), places[(size_t)i].label);
             hits.push_back({0, y, sideW, rowH, 6, i});
         }
+        {   // espaço livre no disco da pasta pessoal, com uma barra
+            struct statvfs fs{};
+            if (statvfs(home.c_str(), &fs) == 0 && fs.f_blocks) {
+                const long long total = (long long)fs.f_blocks * fs.f_frsize, avail = (long long)fs.f_bavail * fs.f_frsize;
+                const int dy = placesTop + (int)places.size() * rowH + s4;
+                if (dy + small.height() + s3 < H - s3) {
+                    XSetForeground(d, gc, col(glass.dim(t.textDim)));
+                    nigor_text::draw(d, buf, gc, small, s3 + s1, dy + small.ascent,
+                                     nigor_text::fit(d, small, humanSize(avail) + " livres de " + humanSize(total), sideW - 2 * s3));
+                    const int bw = sideW - 2 * s3 - s1;
+                    ember::rounded(d, buf, gc, s3 + s1, dy + small.height() + s2, bw, 6, 3, col(t.sunken));
+                    ember::rounded(d, buf, gc, s3 + s1, dy + small.height() + s2, std::max(6, (int)(bw * (1.0 - (double)avail / total))), 6, 3, col(t.accent));
+                }
+            }
+        }
 
         // cabeçalho e lista
-        const int lx = sideW, lw = W - sideW, dateW = nigor_text::width(d, small, "00/00/0000 00:00") + 2 * s3,
+        const int pvW = previewW();
+        const int lx = sideW, lw = W - sideW - pvW, dateW = nigor_text::width(d, small, "00/00/0000 00:00") + 2 * s3,
                   sizeW = nigor_text::width(d, small, "000,0 MB") + 2 * s3;
         const int hy = sy0;
-        XSetForeground(d, gc, col(glass.dim(t.textDim)));
-        nigor_text::draw(d, buf, gc, small, lx + s3 + 16 + s2, nigor_text::baseline(hy, rowH, small), "Nome");
-        nigor_text::draw(d, buf, gc, small, W - dateW - sizeW, nigor_text::baseline(hy, rowH, small), "Tamanho");
-        nigor_text::draw(d, buf, gc, small, W - dateW, nigor_text::baseline(hy, rowH, small), "Modificado");
-        XSetForeground(d, gc, col(t.outline));
-        XDrawLine(d, buf, gc, lx + s2, hy + rowH - 1, W - s2, hy + rowH - 1);
+        const int lr = lx + lw;   // fim da lista (antes da pré-visualização)
+        if (grid) {   // título da pasta e contagem, como na referência
+            std::string title = tb.path == home ? "Pasta pessoal" : tb.path == "/" ? "/" : tb.path.substr(tb.path.find_last_of('/') + 1);
+            XSetForeground(d, gc, col(t.text));
+            nigor_text::draw(d, buf, gc, bold, lx + s3, nigor_text::baseline(hy, rowH, bold), nigor_text::fit(d, bold, title, lw / 2));
+            std::string count = std::to_string(tb.shown.size()) + (tb.shown.size() == 1 ? " item" : " itens");
+            const size_t chosen = tb.picked.empty() ? (tb.shown.empty() ? 0 : 1) : tb.picked.size();
+            if (chosen) count += " · " + std::to_string(chosen) + (chosen == 1 ? " selecionado" : " selecionados");
+            XSetForeground(d, gc, col(glass.dim(t.textDim)));
+            nigor_text::draw(d, buf, gc, small, lr - s3 - nigor_text::width(d, small, count), nigor_text::baseline(hy, rowH, small), count);
+        } else {
+            XSetForeground(d, gc, col(glass.dim(t.textDim)));
+            nigor_text::draw(d, buf, gc, small, lx + s3 + 16 + s2, nigor_text::baseline(hy, rowH, small), "Nome");
+            nigor_text::draw(d, buf, gc, small, lr - dateW - sizeW, nigor_text::baseline(hy, rowH, small), "Tamanho");
+            nigor_text::draw(d, buf, gc, small, lr - dateW, nigor_text::baseline(hy, rowH, small), "Modificado");
+            XSetForeground(d, gc, col(t.outline));
+            XDrawLine(d, buf, gc, lx + s2, hy + rowH - 1, lr - s2, hy + rowH - 1);
+        }
         ensureVisible(tb);
         const int vr = visibleRows();
         // O vazio da lista também responde (clique direito: menu da pasta; clique: limpa a seleção).
-        hits.push_back({lx, listTop(), lw, vr * rowH, 9, 0});
+        hits.push_back({lx, listTop(), lw, grid ? gridRows() * tileH : vr * rowH, 9, 0});
         if (!tb.ok || tb.shown.empty()) {
             XSetForeground(d, gc, col(glass.dim(t.textDim)));
             const char* msg = !tb.ok ? "Sem acesso a esta pasta" : !tb.filter.empty() ? "Nada corresponde ao filtro" : "Pasta vazia";
@@ -841,7 +967,41 @@ int run(const std::string& startArg) {
         }
         const int nameX = lx + s3 + 16 + s2, nameW = lw - dateW - sizeW - 16 - 3 * s3;
         std::vector<Hit> rows;
-        for (int r = 0; r < vr && tb.scroll + r < (int)tb.shown.size(); ++r) {
+        if (grid) {   // grelha: ícone grande (ou a miniatura do PNG), nome e tamanho por baixo
+            const int cols = gridCols(), x0 = lx + s3 + (lw - 2 * s3 - cols * tileW) / 2;
+            for (int k = 0; k < vr && tb.scroll + k < (int)tb.shown.size(); ++k) {
+                const int i = tb.scroll + k, tx = x0 + (k % cols) * tileW, ty2 = listTop() + (k / cols) * tileH;
+                const Entry& e = tb.shown[(size_t)i];
+                const bool on = isPicked(tb, i);
+                if (drag.active && e.dir && drag.target == join(tb.path, e.name))
+                    ember::rounded(d, buf, gc, tx + s1, ty2, tileW - 2 * s1, tileH - s1, r2, col(t.accentFill));
+                else if (on) {
+                    ember::rounded(d, buf, gc, tx + s1, ty2, tileW - 2 * s1, tileH - s1, r2, col(t.accent));
+                    ember::rounded(d, buf, gc, tx + s1 + 1, ty2 + 1, tileW - 2 * s1 - 2, tileH - s1 - 2, r2 - 1, col(t.raised));
+                }
+                const int ix = tx + (tileW - tileIcon) / 2, iy = ty2 + s3;
+                if (!paintThumb(buf, join(tb.path, e.name), e, ix, iy, tileIcon) &&
+                    !nigor_icon::paintRedVelvetIcon(d, buf, e.dir ? "nigor-folder" : "nigor-document", tileIcon, ix, iy))
+                    ember::icon(d, buf, gc, e.dir ? 2 : 3, ix + tileIcon / 2 - 8, iy + tileIcon / 2 - 8, col(t.textDim));
+                const bool cut = clipCut && std::find(clip.begin(), clip.end(), join(tb.path, e.name)) != clip.end();
+                const int ny = iy + tileIcon + s2;
+                const std::string shown = ren.on && e.name == ren.from ? ren.text : e.name;
+                const std::string label = nigor_text::fit(d, body, shown, tileW - 2 * s2);
+                const int lw2 = nigor_text::width(d, body, label);
+                if (ren.on && e.name == ren.from) {   // mudar o nome: o campo fica no sítio do nome
+                    ember::rounded(d, buf, gc, tx + s1, ny - 1, tileW - 2 * s1, body.height() + 2, r1, col(t.sunken));
+                    XSetForeground(d, gc, col(t.accent));
+                    XFillRectangle(d, buf, gc, tx + (tileW + lw2) / 2 + 1, ny, 1, (unsigned)body.height());
+                }
+                XSetForeground(d, gc, col(cut ? t.textDim : t.text));
+                nigor_text::draw(d, buf, gc, body, tx + (tileW - lw2) / 2, ny + body.ascent, label);
+                const std::string sub = e.dir ? "pasta" : humanSize(e.size);
+                XSetForeground(d, gc, col(glass.dim(t.textDim)));
+                nigor_text::draw(d, buf, gc, small, tx + (tileW - nigor_text::width(d, small, sub)) / 2, ny + body.height() + small.ascent, sub);
+                rows.push_back({tx, ty2, tileW, tileH, 7, i});
+            }
+        }
+        for (int r = 0; !grid && r < vr && tb.scroll + r < (int)tb.shown.size(); ++r) {
             const int i = tb.scroll + r, y = listTop() + r * rowH;
             const Entry& e = tb.shown[(size_t)i];
             if (isPicked(tb, i)) ember::rounded(d, buf, gc, lx + s1, y, lw - 2 * s1, rowH, r1, col(t.raised));
@@ -879,13 +1039,48 @@ int run(const std::string& startArg) {
                 nigor_text::draw(d, buf, gc, body, nameX, nigor_text::baseline(y, rowH, body), nigor_text::fit(d, body, e.name, nameW));
             }
             XSetForeground(d, gc, col(glass.dim(t.textDim)));
-            if (!e.dir) nigor_text::draw(d, buf, gc, small, W - dateW - sizeW, nigor_text::baseline(y, rowH, small), humanSize(e.size));
+            if (!e.dir) nigor_text::draw(d, buf, gc, small, lr - dateW - sizeW, nigor_text::baseline(y, rowH, small), humanSize(e.size));
             char when[32] = "";
             if (e.mtime) std::strftime(when, sizeof when, "%d/%m/%Y %H:%M", std::localtime(&e.mtime));
-            nigor_text::draw(d, buf, gc, small, W - dateW, nigor_text::baseline(y, rowH, small), when);
+            nigor_text::draw(d, buf, gc, small, lr - dateW, nigor_text::baseline(y, rowH, small), when);
             rows.push_back({lx, y, lw, rowH, 7, i});
         }
         hits.insert(hits.begin(), rows.begin(), rows.end());   // as linhas ganham ao vazio
+        if (pvW && !tb.shown.empty() && tb.sel >= 0 && tb.sel < (int)tb.shown.size()) {   // pré-visualização
+            const Entry& e = tb.shown[(size_t)tb.sel];
+            const int px0 = W - pvW, fy0 = H - small.height() - 2 * s2;
+            ember::rounded(d, buf, gc, px0, sy0, pvW, fy0 - sy0, 0, col(t.raised));
+            XSetForeground(d, gc, col(t.outline));
+            XDrawLine(d, buf, gc, px0, sy0, px0, fy0);
+            const int bw = pvW - 2 * s4, bh2 = bw * 9 / 16, bx = px0 + s4, by = sy0 + s4;
+            ember::rounded(d, buf, gc, bx, by, bw, bh2, r2, col(t.surface));
+            const std::string full = join(tb.path, e.name);
+            int iw = 0, ih = 0;
+            if (!paintThumb(buf, full, e, bx + (bw - std::min(bw, bh2)) / 2, by, std::min(bw, bh2), &iw, &ih))
+                nigor_icon::paintRedVelvetIcon(d, buf, e.dir ? "nigor-folder" : "nigor-document", 128, bx + (bw - 128) / 2, by + (bh2 - 128) / 2);
+            int y = by + bh2 + s4;
+            XSetForeground(d, gc, col(t.text));
+            nigor_text::draw(d, buf, gc, bold, bx, y + bold.ascent, nigor_text::fit(d, bold, e.name, bw));
+            y += bold.height() + s3;
+            std::vector<std::pair<std::string, std::string>> rows2 = {{"Tipo", e.dir ? "Pasta" : kindOf(e.name)}};
+            if (iw) rows2.push_back({"Dimensões", std::to_string(iw) + " × " + std::to_string(ih)});
+            if (!e.dir) rows2.push_back({"Tamanho", humanSize(e.size)});
+            char when[32] = "";
+            if (e.mtime) std::strftime(when, sizeof when, "%d/%m/%Y %H:%M", std::localtime(&e.mtime));
+            rows2.push_back({"Modificado", when});
+            rows2.push_back({"Local", shortPath(tb.path, home)});
+            for (const auto& [k, v] : rows2) {
+                if (y + rowH > fy0 - s2) break;
+                XSetForeground(d, gc, col(glass.dim(t.textDim)));
+                nigor_text::draw(d, buf, gc, small, bx, nigor_text::baseline(y, rowH, small), k);
+                XSetForeground(d, gc, col(t.text));
+                const std::string vv = nigor_text::fit(d, small, v, bw * 2 / 3);
+                nigor_text::draw(d, buf, gc, small, bx + bw - nigor_text::width(d, small, vv), nigor_text::baseline(y, rowH, small), vv);
+                XSetForeground(d, gc, col(t.outline));
+                XDrawLine(d, buf, gc, bx, y + rowH - 1, bx + bw, y + rowH - 1);
+                y += rowH;
+            }
+        }
         // rodapé
         const int fy = H - small.height() - 2 * s2;
         XSetForeground(d, gc, col(t.outline));
@@ -1633,8 +1828,10 @@ int run(const std::string& startArg) {
             }
             if (ren.on) commitRename(tb);   // clicar fora confirma, como no Windows
             if (btn == 4 || btn == 5) {
-                tb.scroll = std::max(0, tb.scroll + (btn == 5 ? 3 : -3));
-                tb.scroll = std::min(tb.scroll, std::max(0, (int)tb.shown.size() - visibleRows()));
+                const int step = grid ? gridCols() : 3;
+                tb.scroll = std::max(0, tb.scroll + (btn == 5 ? step : -step));
+                tb.scroll = std::min(tb.scroll, grid ? std::max(0, ((int)tb.shown.size() + step - 1) / step - gridRows()) * step
+                                                     : std::max(0, (int)tb.shown.size() - visibleRows()));
                 tb.sel = std::clamp(tb.sel, tb.scroll, std::max(tb.scroll, tb.scroll + visibleRows() - 1));
                 paint();
                 continue;
@@ -1660,6 +1857,7 @@ int run(const std::string& startArg) {
                     case 4: if (!tb.fwd.empty()) { tb.back.push_back(tb.path); const std::string p = tb.fwd.back(); tb.fwd.pop_back(); go(tb, p, false); } break;
                     case 5: go(tb, parentOf(tb.path)); break;
                     case 6: mkdir(places[(size_t)ht.idx].path.c_str(), 0755); go(tb, places[(size_t)ht.idx].path); break;
+                    case 16: grid = !grid; tb.scroll = 0; ensureVisible(tb); break;
                     case 7: {
                         const std::string nm = tb.shown[(size_t)ht.idx].name;
                         if (ctrl) {   // Ctrl+clique: junta ou tira da seleção
@@ -1773,8 +1971,10 @@ int run(const std::string& startArg) {
             if (v.size() > 1) status = "abra um de cada vez (Enter abre o item com a fita)";
             openEntry(tb, tb.sel);
         }
-        else if (ks == XK_Down) moveTo(tb.sel + 1);
-        else if (ks == XK_Up) moveTo(tb.sel - 1);
+        else if (ks == XK_Down) moveTo(tb.sel + (grid ? gridCols() : 1));
+        else if (ks == XK_Up) moveTo(tb.sel - (grid ? gridCols() : 1));
+        else if (grid && !alt && ks == XK_Right) moveTo(tb.sel + 1);
+        else if (grid && !alt && ks == XK_Left) moveTo(tb.sel - 1);
         else if (ks == XK_Page_Down) moveTo(tb.sel + visibleRows());
         else if (ks == XK_Page_Up) moveTo(tb.sel - visibleRows());
         else if (ks == XK_Home) moveTo(0);
