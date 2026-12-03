@@ -32,6 +32,7 @@
 #include <iterator>
 #include <linux/magic.h>
 #include <pwd.h>
+#include <grp.h>
 #include <poll.h>
 #include <set>
 #include <sstream>
@@ -51,19 +52,24 @@ struct Item {
     const char* label;
     const char* cmd;   // NULL = linha separadora
     int kind;          // 0 abrir, 1 reiniciar, 2 desligar
-    int icon;          // ember::icon
+    int icon;          // ember::icon (sem ícone Red Velvet)
+    const char* iconName = "";   // ícone Red Velvet (share/icons/hicolor)
 };
 // Os programas do NigorOS e o CyberSafe; Reiniciar/Desligar vão para o rodapé.
+// As doze da referência aprovada (docs/conceito-red-velvet/02-menu-iniciar), em grelha de 6×2.
 const Item allItems[] = {
-    {"Terminal", "/usr/bin/xterm", 0, 0},
-    {"Navegador", "/nigor/bin/nigor-browser", 0, 1},
-    {"Calculadora", "/nigor/bin/nigor-calculator", 0, 4},
-    {"Ficheiros", "/nigor/bin/nigor-files", 0, 2},
-    {"Editor", "/usr/bin/l3afpad", 0, 3},
-    {"Monitor", "/nigor/bin/nigor-monitor", 0, 4},
-    {"CyberSafe", "/usr/bin/cybersafe-assistant-linux-lite", 0, 8},
-    {"Centro de Segurança", "/nigor/bin/nigor-security-center", 0, 8},
-    {"Definições", "/nigor/bin/nigor-settings", 0, 5},
+    {"Ficheiros", "/nigor/bin/nigor-files", 0, 2, "nigor-files"},
+    {"Navegador", "/nigor/bin/nigor-browser", 0, 1, "nigor-browser"},
+    {"Terminal", "/usr/bin/xterm", 0, 0, "nigor-terminal"},
+    {"Bloco de Notas", "/usr/bin/l3afpad", 0, 3, "nigor-notes"},
+    {"Calculadora", "/nigor/bin/nigor-calculator", 0, 4, "nigor-calculator"},
+    {"App Center", "/nigor/bin/nigor-appcenter", 0, 6, "nigor-appcenter"},
+    {"Definições", "/nigor/bin/nigor-settings", 0, 5, "nigor-settings"},
+    {"Segurança", "/nigor/bin/nigor-security-center", 0, 8, "nigor-security-center"},
+    {"Monitor", "/nigor/bin/nigor-monitor", 0, 4, "nigor-monitor"},
+    {"Documentos", "/nigor/bin/nigor-files \"$(xdg-user-dir DOCUMENTS)\"", 0, 2, "nigor-folder"},
+    {"Imagens", "/nigor/bin/nigor-files \"$(xdg-user-dir PICTURES)\"", 0, 2, "nigor-folder"},
+    {"Lixeira", "/nigor/bin/nigor-files trash:///", 0, 6, "nigor-trash"},
     {"", nullptr, 0, 0},
     {"Reiniciar", "systemctl reboot", 1, 7},
     {"Desligar", "systemctl poweroff", 2, 7},
@@ -126,7 +132,7 @@ std::vector<Item> itemsFor(bool /* live */) { return {std::begin(allItems),std::
 // ======================= aplicações (puro, testado) =======================
 
 struct App {
-    std::string id, name, generic, keywords, exec, icon;
+    std::string id, name, generic, keywords, exec, icon, cats;
     bool terminal = false;
     int kind = 0;              // 0 aplicação, 1 página das Definições, 2 ficheiro/pasta (só na pesquisa)
     int glyph = -1;            // fixados do NigorOS: ícone geométrico ember
@@ -199,12 +205,82 @@ bool parseDesktop(const std::string& text, const std::string& lang, App& app) {
     app.generic = get("GenericName");
     app.keywords = get("Keywords");
     app.icon = kv["Icon"];
+    app.cats = kv["Categories"];
     app.terminal = yes("Terminal");
     std::string first = app.exec.substr(0, app.exec.find(' '));
     first = first.substr(first.rfind('/') + 1);
     app.foldName = fold(app.name);
     app.foldExtra = fold(app.generic + " " + app.keywords + " " + first);
     return true;
+}
+
+// Categoria principal de um .desktop, com os nomes das categorias do menu.
+std::string categoryLabel(const std::string& cats) {
+    auto has = [&](const char* c) {
+        const std::string k = std::string(c) + ";";
+        return (";" + cats).find(";" + k) != std::string::npos || cats == c;
+    };
+    if (has("Game")) return "Jogos";
+    if (has("Development")) return "Desenvolvimento";
+    if (has("Graphics")) return "Criatividade";
+    if (has("AudioVideo") || has("Audio") || has("Video")) return "Multimédia";
+    if (has("Network")) return "Internet";
+    if (has("Office")) return "Produtividade";
+    if (has("Settings") || has("System")) return "Sistema";
+    if (has("Utility") || has("Accessories")) return "Utilitários";
+    return "Outras";
+}
+
+// Ficheiros recentes (~/.local/share/recently-used.xbel): só locais, o mais recente primeiro.
+struct Recent { std::string path; time_t when = 0; };
+std::vector<Recent> parseRecent(const std::string& xbel, size_t limit) {
+    std::vector<Recent> out;
+    for (size_t at = 0; (at = xbel.find("<bookmark ", at)) != std::string::npos; ++at) {
+        const size_t end = xbel.find('>', at);
+        const std::string tag = xbel.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        auto attr = [&](const char* name) {
+            const std::string k = std::string(name) + "=\"";
+            const size_t a = tag.find(k);
+            if (a == std::string::npos) return std::string();
+            const size_t b = tag.find('"', a + k.size());
+            return b == std::string::npos ? std::string() : tag.substr(a + k.size(), b - a - k.size());
+        };
+        const std::string href = attr("href"), mod = attr("modified");
+        if (href.rfind("file://", 0) != 0) continue;
+        Recent r;
+        for (size_t i = 7; i < href.size(); ++i) {
+            if (href[i] == '%' && i + 2 < href.size() && std::isxdigit((unsigned char)href[i + 1]) && std::isxdigit((unsigned char)href[i + 2])) {
+                r.path += (char)std::stoi(href.substr(i + 1, 2), nullptr, 16);
+                i += 2;
+            } else r.path += href[i];
+        }
+        struct tm t{};
+        if (mod.size() >= 19 && strptime(mod.substr(0, 19).c_str(), "%Y-%m-%dT%H:%M:%S", &t)) r.when = timegm(&t);
+        out.push_back(r);
+    }
+    std::stable_sort(out.begin(), out.end(), [](const Recent& a, const Recent& b) { return a.when > b.when; });
+    if (out.size() > limit) out.resize(limit);
+    return out;
+}
+
+// «Há 12 minutos», «Hoje, 11:08», «Ontem, 18:20» ou a data curta.
+std::string relativeTime(time_t now, time_t when) {
+    const long ago = (long)(now - when);
+    if (ago < 60) return "Agora";
+    if (ago < 3600) return "Há " + std::to_string(ago / 60) + (ago / 60 == 1 ? " minuto" : " minutos");
+    struct tm n{}, w{};
+    localtime_r(&now, &n);
+    localtime_r(&when, &w);
+    char hm[8];
+    std::snprintf(hm, sizeof hm, "%02d:%02d", w.tm_hour, w.tm_min);
+    struct tm y = n;
+    y.tm_mday -= 1;
+    mktime(&y);
+    if (w.tm_year == n.tm_year && w.tm_yday == n.tm_yday) return std::string("Hoje, ") + hm;
+    if (w.tm_year == y.tm_year && w.tm_yday == y.tm_yday) return std::string("Ontem, ") + hm;
+    char d[16];
+    std::snprintf(d, sizeof d, "%d/%d", w.tm_mday, w.tm_mon + 1);
+    return d;
 }
 
 // Nome do programa de um Exec ("/usr/bin/xterm -e x" -> "xterm"), para os fixados não
@@ -370,13 +446,14 @@ std::vector<App> loadApps(int pinnedCount) {
     for (const Item& it : items) {
         if (!it.cmd || it.kind != 0) continue;
         // Fixado sem programa instalado não aparece (o CyberSafe é opcional no NigorOS).
-        if (access(it.cmd, X_OK) != 0) continue;
+        const std::string program = std::string(it.cmd).substr(0, std::string(it.cmd).find(' '));
+        if (access(program.c_str(), X_OK) != 0) continue;
         if (!std::strcmp(it.cmd, "/nigor/bin/nigor-security-center") && access("/usr/bin/cybersafe-nigor-status", X_OK) != 0) continue;
         App a;
         a.name = it.label;
         a.exec = it.cmd;
         a.glyph = it.icon;
-        a.icon = nigor_icon::redVelvetIcon(execBase(a.exec));
+        a.icon = *it.iconName ? it.iconName : nigor_icon::redVelvetIcon(execBase(a.exec));
         a.foldName = fold(a.name);
         a.foldExtra = fold(std::string(it.cmd).substr(std::string(it.cmd).rfind('/') + 1));
         apps.push_back(a);
@@ -558,6 +635,11 @@ int sel = 0;                     // posição na lista navegável (ver targets()
 int scroll = 0;                  // primeira linha visível da lista
 int confirmKind = 0;             // 1 reiniciar, 2 desligar (ecrã de confirmação)
 bool powerMenu = false;          // lista de energia (Bloquear, Suspender, Reiniciar, Desligar)
+std::string category;            // lista por categoria («Todas» = todas as aplicações); vazio = início
+std::vector<std::string> chips;  // categorias com aplicações, pela ordem do desenho
+std::vector<Recent> recents;     // ficheiros recentes (até 6)
+std::vector<Image> recentIcons;
+nigor_text::Font fBold;
 int mw = 460, mh = 600;
 nigor_text::Font fBody, fSmall, fTitle;
 struct Pal { unsigned long bg, surface, raised, sunken, outline, text, dim, accentFill, accent, error, sheen; } c{};
@@ -572,8 +654,12 @@ std::string accentHex;
 // Alvos navegáveis pelo teclado: fixados (sem pesquisa) e depois a lista.
 std::vector<int> targets() {
     std::vector<int> t;
-    if (query.empty()) {
-        for (int i = 0; i < (int)apps.size(); ++i) if (apps[(size_t)i].kind == 0) t.push_back(i);
+    if (query.empty() && category.empty()) {          // início: a grelha das fixadas
+        for (int i = 0; i < pinnedCount && i < (int)apps.size(); ++i) if (apps[(size_t)i].kind == 0) t.push_back(i);
+    } else if (query.empty()) {                       // todas as aplicações, ou uma categoria
+        for (int i = pinnedCount; i < (int)apps.size(); ++i)
+            if (apps[(size_t)i].kind == 0 && (category == "Todas" || categoryLabel(apps[(size_t)i].cats) == category))
+                t.push_back(i);
     } else {
         t = results;
     }
@@ -583,7 +669,7 @@ std::vector<int> targets() {
 // ---- desenho ----
 struct Hit { int x, y, w, h, target; };   // target: índice em targets(); -1 reiniciar, -2 desligar
 std::vector<Hit> hits;
-constexpr int kCols = 4;
+constexpr int kCols = 6;   // grelha das fixadas, como na referência
 int listTop = 0, listRows = 0, rowH = 0, tileH = 0;
 
 // Ícone ARGB sobre o píxel de fundo, escrito por XPutPixel (o visual é TrueColor).
@@ -601,8 +687,10 @@ void blit(Drawable d, const Image& img, int x, int y, unsigned long bgPixel) {
     const bool overGlass = liquid.ready() && bgPixel == c.surface;
     for (int yy = 0; yy < img.h; ++yy)
         for (int xx = 0; xx < img.w; ++xx) {
-            const unsigned long bp = overGlass && x + xx >= 0 && y + yy >= 0 && x + xx < liquid.w && y + yy < liquid.h
-                                         ? liquid.pixel(x + xx, y + yy) : bgPixel;
+            // O vidro é calculado a meia resolução e desenhado ampliado: lê-se à mesma escala.
+            const int lx = (x + xx) * liquid.w / std::max(1, mw), ly = (y + yy) * liquid.h / std::max(1, mh);
+            const unsigned long bp = overGlass && lx >= 0 && ly >= 0 && lx < liquid.w && ly < liquid.h
+                                         ? liquid.pixel(lx, ly) : bgPixel;
             const uint32_t bg = (uint32_t)((bp >> rs) & 255u) << 16 | (uint32_t)((bp >> gs) & 255u) << 8 |
                                 (uint32_t)((bp >> bs) & 255u);
             const uint32_t bgA = surf.argb ? (uint32_t)(bp >> 24) & 255u : 255u;
@@ -617,7 +705,7 @@ void blit(Drawable d, const Image& img, int x, int y, unsigned long bgPixel) {
 
 // Ícone de uma aplicação numa caixa `box`: o do tema (PNG/XPM) ou o glifo geométrico.
 void appIcon(Drawable d, App& a, int x, int y, int box, unsigned long ink, unsigned long bg) {
-    if (a.glyph < 0 && !a.imgTried) {
+    if (!a.imgTried && !a.icon.empty()) {   // as fixadas também: o ícone Red Velvet antes do glifo
         a.imgTried = true;
         Image src;
         const std::string file = nigor_icon::iconFileForName(a.icon, box);
@@ -656,29 +744,54 @@ void draw() {
     }
     const int pad = s4, inner = mw - 2 * pad;
 
-    // rodapé: utilizador e energia
-    const int footH = fBody.height() + 2 * s4;
+    // rodapé: avatar, nome e conta à esquerda; bloquear, reiniciar e energia à direita
+    const int btn = std::max(36, fBody.height() * 2 + s2);
+    const int footH = btn + 2 * s4 - s1;
     const int footY = mh - footH;
-    if (!liquid.ready()) ember::rounded(dpy, buf, gc, 1, footY, mw - 2, footH - 1, 0, c.bg);
     XSetForeground(dpy, gc, c.outline);
-    XDrawLine(dpy, buf, gc, liquid.ready() ? s4 : 1, footY, mw - (liquid.ready() ? s4 : 2), footY);
+    XDrawLine(dpy, buf, gc, 1, footY, mw - 2, footY);
+    if (!liquid.ready()) ember::rounded(dpy, buf, gc, 1, footY + 1, mw - 2, footH - 2, 0, c.bg);
     {
         const passwd* pw = getpwuid(getuid());
         std::string user = pw && pw->pw_gecos && *pw->pw_gecos ? pw->pw_gecos : pw ? pw->pw_name : "utilizador";
         user = user.substr(0, user.find(','));
-        const int av = fBody.height() + s2, ay = footY + (footH - av) / 2;
-        ember::rounded(dpy, buf, gc, pad, ay, av, av, av / 2, c.accentFill);
-        ember::userGlyph(dpy, buf, gc, pad, ay, av, c.text);
-        text(buf, pad + av + s2, footY + (footH - fBody.height()) / 2, user, c.text, fBody, inner / 2);
-        // Energia: um só botão, como no Windows; abre a lista de opções.
-        {
-            const char* label = "Energia";
-            const int bw = 16 + s2 + nigor_text::width(dpy, fSmall, label) + 2 * s3, bh = fBody.height() + s2;
-            const int bx = mw - pad - bw, by = footY + (footH - bh) / 2;
-            ember::rounded(dpy, buf, gc, bx, by, bw, bh, r1, powerMenu ? c.accentFill : c.raised);
-            ember::icon(dpy, buf, gc, 7, bx + s3, by + (bh - 16) / 2, c.error);
-            text(buf, bx + s3 + 16 + s2, by + (bh - fSmall.height()) / 2, label, c.text, fSmall, bw);
-            hits.push_back({bx, by, bw, bh, -5});
+        if (!user.empty()) user[0] = (char)std::toupper((unsigned char)user[0]);
+        bool admin = false;
+        if (const group* g = getgrnam("wheel"); g && pw)
+            for (char** m = g->gr_mem; *m && !admin; ++m) admin = !std::strcmp(*m, pw->pw_name);
+        const int av = btn - 2, ax = pad + s1, ay = footY + (footH - av) / 2;
+        ember::rounded(dpy, buf, gc, ax - 2, ay - 2, av + 4, av + 4, av / 2 + 2, c.accent);
+        ember::rounded(dpy, buf, gc, ax, ay, av, av, av / 2, c.accentFill);
+        const std::string initial = user.substr(0, nigor_text::step(user, 0));
+        text(buf, ax + (av - nigor_text::width(dpy, fBold, initial)) / 2, ay + (av - fBold.height()) / 2, initial, c.text, fBold, av);
+        const int tx = ax + av + s3, ty = footY + (footH - fBold.height() - fSmall.height()) / 2;
+        text(buf, tx, ty, user, c.text, fBold, inner / 2);
+        text(buf, tx, ty + fBold.height(), admin ? "Conta local · Administrador" : "Conta local", c.dim, fSmall, inner / 2);
+        // Três botões quadrados, da direita para a esquerda: energia (lista), reiniciar, bloquear.
+        const int by = footY + (footH - btn) / 2;
+        int bx = mw - pad - btn;
+        for (int k = 0; k < 3; ++k, bx -= btn + s3) {
+            const int target = k == 0 ? -5 : k == 1 ? -1 : -3;
+            if (k == 0) ember::rounded(dpy, buf, gc, bx - 1, by - 1, btn + 2, btn + 2, r2 + 1, c.accent);
+            ember::rounded(dpy, buf, gc, bx, by, btn, btn, r2, k == 0 && powerMenu ? c.accentFill : c.raised);
+            const int cx = bx + btn / 2, cy = by + btn / 2, g = btn / 5;
+            XSetForeground(dpy, gc, c.text);
+            XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
+            if (k == 0) {          // energia: arco aberto em cima e a haste
+                XDrawArc(dpy, buf, gc, cx - g, cy - g + 1, 2 * g, 2 * g, 120 * 64, 300 * 64);
+                XDrawLine(dpy, buf, gc, cx, cy - g - 2, cx, cy);
+            } else if (k == 1) {   // reiniciar: arco e a ponta da seta
+                XDrawArc(dpy, buf, gc, cx - g, cy - g, 2 * g, 2 * g, 100 * 64, 290 * 64);
+                XDrawLine(dpy, buf, gc, cx - g / 3, cy - g, cx + g / 3, cy - g - g / 3);
+                XDrawLine(dpy, buf, gc, cx - g / 3, cy - g, cx + g / 4, cy - g + g / 2);
+            } else {               // bloquear: corpo e asa
+                XDrawRectangle(dpy, buf, gc, cx - g, cy - g / 4, 2 * g, g + g / 2);
+                XDrawArc(dpy, buf, gc, cx - g * 2 / 3, cy - g - g / 3, g * 4 / 3, g * 4 / 3, 0, 180 * 64);
+                XDrawLine(dpy, buf, gc, cx - g * 2 / 3, cy - g / 3 - 1, cx - g * 2 / 3, cy - g / 4);
+                XDrawLine(dpy, buf, gc, cx + g * 2 / 3, cy - g / 3 - 1, cx + g * 2 / 3, cy - g / 4);
+            }
+            XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
+            hits.push_back({bx, by, btn, btn, target});
         }
     }
 
@@ -718,88 +831,134 @@ void draw() {
         }
         text(buf, pad, by + bh + s3, "Enter confirma · Esc cancela", c.dim, fSmall, inner);
     } else {
-        // pesquisa
-        int y = 3 + pad;
-        const int fieldH = fBody.height() + 2 * s3;
-        ember::rounded(dpy, buf, gc, pad, y, inner, fieldH, r1, c.sunken);
-        XSetForeground(dpy, gc, query.empty() ? c.outline : c.accent);
-        XFillRectangle(dpy, buf, gc, pad + r1, y + fieldH - 2, (unsigned)(inner - 2 * r1), 2);
-        // lupa
-        XSetForeground(dpy, gc, c.dim);
+        const bool home = query.empty() && category.empty();
+        int y = 3 + pad + s1;
+        // pesquisa: pílula com contorno carmesim
+        const int fieldH = fBody.height() + 2 * s3 + s2;
+        ember::rounded(dpy, buf, gc, pad, y, inner, fieldH, fieldH / 2, c.accent);
+        ember::rounded(dpy, buf, gc, pad + 1, y + 1, inner - 2, fieldH - 2, fieldH / 2 - 1, c.sunken);
+        XSetForeground(dpy, gc, c.text);
         XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
-        const int gx = pad + s3, gy = y + (fieldH - 14) / 2;
+        const int gx = pad + s4, gy = y + (fieldH - 14) / 2;
         XDrawArc(dpy, buf, gc, gx, gy, 10, 10, 0, 360 * 64);
         XDrawLine(dpy, buf, gc, gx + 9, gy + 9, gx + 13, gy + 13);
         XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
-        const int tx = gx + 14 + s3, tw = inner - (tx - pad) - s3;
-        if (query.empty()) text(buf, tx, y + s3, "Pesquisar aplicações, definições e ficheiros", c.dim, fBody, tw);
-        else {
+        const int tx = gx + 14 + s3, tw = inner - (tx - pad) - s4;
+        const int ty = y + (fieldH - fBody.height()) / 2;
+        XSetForeground(dpy, gc, c.accent);
+        if (query.empty()) {
+            XFillRectangle(dpy, buf, gc, tx, ty, 2, (unsigned)fBody.height());
+            text(buf, tx + s2, ty, "Pesquisar aplicações, ficheiros e definições", c.dim, fBody, tw - s2);
+        } else {
             // mostra o fim do texto se não couber
             std::string shown = query;
             while (nigor_text::width(dpy, fBody, shown) > tw - 4 && !shown.empty())
                 shown.erase(0, nigor_text::step(shown, 0));
-            text(buf, tx, y + s3, shown, c.text, fBody, tw);
-            const int cx = tx + nigor_text::width(dpy, fBody, shown) + 1;
+            text(buf, tx, ty, shown, c.text, fBody, tw);
             XSetForeground(dpy, gc, c.accent);
-            XFillRectangle(dpy, buf, gc, cx, y + s3, 2, (unsigned)fBody.height());
+            XFillRectangle(dpy, buf, gc, tx + nigor_text::width(dpy, fBody, shown) + 1, ty, 2, (unsigned)fBody.height());
         }
         y += fieldH + s4;
+
+        // categorias: só as que têm aplicações
+        if (query.empty()) {
+            static const char* order[] = {"Produtividade", "Internet", "Multimédia", "Criatividade", "Sistema",
+                                          "Desenvolvimento", "Jogos", "Utilitários", "Outras"};
+            std::set<std::string> present;
+            for (int i = pinnedCount; i < (int)apps.size(); ++i)
+                if (apps[(size_t)i].kind == 0) present.insert(categoryLabel(apps[(size_t)i].cats));
+            chips = {"Todas"};
+            for (const char* o : order) if (present.count(o)) chips.push_back(o);
+            const int ch = fSmall.height() + 2 * s2 + 2;
+            int cx = pad;
+            for (size_t i = 0; i < chips.size(); ++i) {
+                const int cw = nigor_text::width(dpy, fSmall, chips[i]) + 2 * s3 + s1;
+                if (cx + cw > pad + inner) break;
+                const bool on = i == 0 ? (category.empty() || category == "Todas") : category == chips[i];
+                ember::rounded(dpy, buf, gc, cx, y, cw, ch, ch / 2, on ? c.accentFill : c.raised);
+                text(buf, cx + (cw - nigor_text::width(dpy, fSmall, chips[i])) / 2, y + (ch - fSmall.height()) / 2,
+                     chips[i], on ? c.text : c.dim, fSmall, cw);
+                hits.push_back({cx, y, cw, ch, -100 - (int)i});
+                cx += cw + s2;
+            }
+            y += ch + s4;
+        }
 
         const std::vector<int> tg = targets();
         const int listBottom = footY - s2;
         rowH = std::max(28, fBody.height()) + 2 * s1;
-        if (query.empty()) {
-            // Fixados: grelha de 4
-            text(buf, pad, y, "Fixados", c.dim, fSmall, inner);
-            y += fSmall.height() + s2;
-            const int tileW = inner / kCols;
-            tileH = 36 + s2 + fSmall.height() + s3;
-            for (int i = 0; i < pinnedCount; ++i) {
-                const int tx2 = pad + (i % kCols) * tileW, ty = y + (i / kCols) * tileH;
+        if (home) {
+            // Fixadas: grelha de 6, ícones Red Velvet de 56 px com o nome por baixo
+            text(buf, pad + s1, y, "Fixadas", c.text, fBold, inner / 2);
+            {
+                const std::string all = "Todas as aplicações ›";
+                const int aw = nigor_text::width(dpy, fSmall, all);
+                text(buf, pad + inner - aw - s1, y + (fBold.height() - fSmall.height()) / 2, all, c.dim, fSmall, aw + 2);
+                hits.push_back({pad + inner - aw - s2, y - s1, aw + s3, fBold.height() + s2, -50});
+            }
+            y += fBold.height() + s3;
+            const int tileW = inner / kCols, icon = 56;
+            tileH = s3 + icon + s2 + fSmall.height() + s3;
+            for (int i = 0; i < pinnedCount && i < (int)tg.size(); ++i) {
+                const int tx2 = pad + (i % kCols) * tileW, ty2 = y + (i / kCols) * tileH;
                 const bool on = i == sel;
-                if (on) ember::rounded(dpy, buf, gc, tx2 + 2, ty, tileW - 4, tileH - s1, r1, c.raised);
-                const int bx = tx2 + (tileW - 36) / 2;
-                ember::rounded(dpy, buf, gc, bx, ty + s2, 36, 36, r1, on ? c.outline : c.raised);
-                appIcon(buf, apps[(size_t)i], bx, ty + s2, 36, on ? c.accent : c.text, c.raised);
-                const std::string label = nigor_text::fit(dpy, fSmall, apps[(size_t)i].name, tileW - s2);
-                text(buf, tx2 + (tileW - nigor_text::width(dpy, fSmall, label)) / 2, ty + s2 + 36 + s1, label,
-                     on ? c.text : c.dim, fSmall, tileW);
-                hits.push_back({tx2, ty, tileW, tileH, i});
+                if (on) {
+                    ember::rounded(dpy, buf, gc, tx2 + 2, ty2, tileW - 4, tileH - s1, r2, c.outline);
+                    ember::rounded(dpy, buf, gc, tx2 + 3, ty2 + 1, tileW - 6, tileH - s1 - 2, r2 - 1, c.raised);
+                }
+                appIcon(buf, apps[(size_t)tg[(size_t)i]], tx2 + (tileW - icon) / 2, ty2 + s3, icon, c.text, on ? c.raised : c.surface);
+                const std::string label = nigor_text::fit(dpy, fSmall, apps[(size_t)tg[(size_t)i]].name, tileW - s2);
+                text(buf, tx2 + (tileW - nigor_text::width(dpy, fSmall, label)) / 2, ty2 + s3 + icon + s2, label, c.text, fSmall, tileW);
+                hits.push_back({tx2, ty2, tileW, tileH, i});
             }
-            y += ((pinnedCount + kCols - 1) / kCols) * tileH + s3;
-            text(buf, pad, y, "Todas as aplicações", c.dim, fSmall, inner);
-            y += fSmall.height() + s2;
+            y += ((pinnedCount + kCols - 1) / kCols) * tileH + s4;
+            // Recentes: duas colunas, ícone, nome e há quanto tempo
+            text(buf, pad + s1, y, "Recentes", c.text, fBold, inner / 2);
+            y += fBold.height() + s3;
+            const int colW = (inner - s3) / 2, ri = 38, rh = ri + 2 * s2;
+            if (recents.empty()) text(buf, pad + s2, y, "Sem ficheiros recentes", c.dim, fSmall, inner);
+            const time_t now = time(nullptr);
+            for (size_t i = 0; i < recents.size() && y + (int)(i / 2 + 1) * rh <= listBottom; ++i) {
+                const int rx2 = pad + (int)(i % 2) * (colW + s3), ry2 = y + (int)(i / 2) * rh;
+                if (i < recentIcons.size() && recentIcons[i].ok())
+                    blit(buf, recentIcons[i], rx2 + s2 + (ri - recentIcons[i].w) / 2, ry2 + s2 + (ri - recentIcons[i].h) / 2, c.surface);
+                const std::string name = recents[i].path.substr(recents[i].path.find_last_of('/') + 1);
+                const int nx = rx2 + s2 + ri + s3, nh = fBody.height() + fSmall.height();
+                text(buf, nx, ry2 + (rh - nh) / 2, name, c.text, fBody, colW - (nx - rx2) - s2);
+                text(buf, nx, ry2 + (rh - nh) / 2 + fBody.height(), relativeTime(now, recents[i].when), c.dim, fSmall, colW - (nx - rx2) - s2);
+                hits.push_back({rx2, ry2, colW, rh, -200 - (int)i});
+            }
         } else {
-            text(buf, pad, y, results.empty() ? "Nada encontrado" : "Resultados · aplicações, definições e ficheiros", c.dim, fSmall, inner);
+            const std::string head = !query.empty() ? (results.empty() ? "Nada encontrado" : "Resultados · aplicações, definições e ficheiros")
+                                   : category == "Todas" ? "Todas as aplicações · Esc volta ao início" : category + " · Esc volta ao início";
+            text(buf, pad + s1, y, head, c.dim, fSmall, inner);
             y += fSmall.height() + s2;
-        }
-        // lista (rolável)
-        listTop = y;
-        listRows = std::max(1, (listBottom - listTop) / rowH);
-        const int first = query.empty() ? pinnedCount : 0;
-        const int count = (int)tg.size() - first;
-        scroll = std::clamp(scroll, 0, std::max(0, count - listRows));
-        for (int r = 0; r < listRows && scroll + r < count; ++r) {
-            const int ti = first + scroll + r;
-            App& a = apps[(size_t)tg[(size_t)ti]];
-            const int ry = listTop + r * rowH;
-            const bool on = ti == sel;
-            if (on) {
-                ember::rounded(dpy, buf, gc, pad - s1, ry, inner + 2 * s1, rowH - 2, r1, c.raised);
-                ember::rounded(dpy, buf, gc, pad - s1, ry + s1, 3, rowH - 2 - 2 * s1, 0, c.accentFill);
+            // lista (rolável)
+            listTop = y;
+            listRows = std::max(1, (listBottom - listTop) / rowH);
+            const int count = (int)tg.size();
+            scroll = std::clamp(scroll, 0, std::max(0, count - listRows));
+            for (int r = 0; r < listRows && scroll + r < count; ++r) {
+                const int ti = scroll + r;
+                App& a = apps[(size_t)tg[(size_t)ti]];
+                const int ry = listTop + r * rowH;
+                const bool on = ti == sel;
+                if (on) {
+                    ember::rounded(dpy, buf, gc, pad - s1, ry, inner + 2 * s1, rowH - 2, r1, c.raised);
+                    ember::rounded(dpy, buf, gc, pad - s1, ry + s1, 3, rowH - 2 - 2 * s1, 0, c.accentFill);
+                }
+                appIcon(buf, a, pad + s2, ry + (rowH - 2 - 24) / 2, 24, c.text, on ? c.raised : c.surface);
+                text(buf, pad + s2 + 24 + s3, ry + (rowH - 2 - fBody.height()) / 2, a.name, c.text, fBody,
+                     inner - 24 - 2 * s3 - (a.generic.empty() ? 0 : inner / 3));
+                if (!a.generic.empty() && a.generic != a.name)
+                    text(buf, mw - pad - inner / 3, ry + (rowH - 2 - fSmall.height()) / 2, a.generic, c.dim, fSmall, inner / 3 - s2);
+                hits.push_back({pad, ry, inner, rowH, ti});
             }
-            appIcon(buf, a, pad + s2, ry + (rowH - 2 - 24) / 2, 24, c.text, on ? c.raised : c.surface);
-            text(buf, pad + s2 + 24 + s3, ry + (rowH - 2 - fBody.height()) / 2, a.name, c.text, fBody,
-                 inner - 24 - 2 * s3 - (a.generic.empty() ? 0 : inner / 3));
-            if (!a.generic.empty() && a.generic != a.name)
-                text(buf, mw - pad - inner / 3, ry + (rowH - 2 - fSmall.height()) / 2, a.generic, c.dim, fSmall, inner / 3 - s2);
-            hits.push_back({pad, ry, inner, rowH, ti});
-        }
-        // barra de deslocamento
-        if (count > listRows) {
-            const int trackH = listRows * rowH, thumbH = std::max(20, trackH * listRows / count);
-            const int thumbY = listTop + (trackH - thumbH) * scroll / std::max(1, count - listRows);
-            ember::rounded(dpy, buf, gc, mw - s2 - 3, thumbY, 3, thumbH, 1, c.outline);
+            if (count > listRows) {   // barra de deslocamento
+                const int trackH = listRows * rowH, thumbH = std::max(20, trackH * listRows / count);
+                const int thumbY = listTop + (trackH - thumbH) * scroll / std::max(1, count - listRows);
+                ember::rounded(dpy, buf, gc, mw - s2 - 3, thumbY, 3, thumbH, 1, c.outline);
+            }
         }
     }
     XCopyArea(dpy, buf, win, gc, 0, 0, (unsigned)mw, (unsigned)mh, 0, 0);
@@ -940,7 +1099,7 @@ void power(int kind) {
     _exit(0);
 }
 void ensureVisible() {
-    const int first = query.empty() ? pinnedCount : 0;
+    const int first = query.empty() && category.empty() ? pinnedCount : 0;
     if (sel < first) return;
     const int row = sel - first;
     if (row < scroll) scroll = row;
@@ -949,22 +1108,20 @@ void ensureVisible() {
 void move(int dx, int dy) {
     const int n = (int)targets().size();
     if (!n) return;
-    if (query.empty() && sel < pinnedCount) {        // na grelha
+    if (query.empty() && category.empty()) {        // na grelha
         if (dx) sel = std::clamp(sel + dx, 0, n - 1);
         if (dy < 0) sel = sel - kCols >= 0 ? sel - kCols : sel;
-        if (dy > 0) sel = sel + kCols < pinnedCount ? sel + kCols : std::min(pinnedCount, n - 1);
+        if (dy > 0) sel = sel + kCols < n ? sel + kCols : sel;
     } else {
         const int step = dy ? dy : dx;
-        const int lo = 0;
-        sel = std::clamp(sel + step, lo, n - 1);
-        // de volta à grelha: para a última linha dela
-        if (query.empty() && sel < pinnedCount && step < 0) sel = pinnedCount - 1;
+        sel = std::clamp(sel + step, 0, n - 1);
     }
     ensureVisible();
 }
 bool filesLoaded = false;
 void setQuery(const std::string& q) {
     query = q;
+    if (!q.empty()) category.clear();   // escrever pesquisa em tudo
     // Os ficheiros só são lidos quando a pesquisa começa a sério: o menu abre sem esperar pelo disco.
     if (!filesLoaded && nigor_appearance::trim(q).size() >= 2) {
         filesLoaded = true;
@@ -1004,9 +1161,33 @@ int selftest() {
     items = itemsFor(false);
     int pinned = 0;
     for (const Item& it : items) pinned += it.cmd && it.kind == 0;
-    check(pinned == 9, "nove fixados (Reiniciar e Desligar vão para o rodapé)");
-    check(std::strcmp(items[7].cmd, "/nigor/bin/nigor-security-center") == 0 && items[7].icon == 8,
-          "Centro de Segurança fixado com o escudo");
+    check(pinned == 12, "doze fixados em grelha 6×2, como na referência (Reiniciar e Desligar no rodapé)");
+    check(std::strcmp(items[7].cmd, "/nigor/bin/nigor-security-center") == 0 && !std::strcmp(items[7].iconName, "nigor-security-center"),
+          "Segurança fixada com o escudo Red Velvet");
+    check(!std::strcmp(items[11].label, "Lixeira") && !std::strcmp(items[11].iconName, "nigor-trash"), "Lixeira fixada");
+    check(categoryLabel("Network;WebBrowser;") == "Internet" && categoryLabel("AudioVideo;Player;") == "Multimédia" &&
+              categoryLabel("Utility;") == "Utilitários" && categoryLabel("Development;IDE;") == "Desenvolvimento" &&
+              categoryLabel("System;Settings;") == "Sistema" && categoryLabel("Office;") == "Produtividade" &&
+              categoryLabel("Graphics;") == "Criatividade" && categoryLabel("Game;") == "Jogos" && categoryLabel("") == "Outras",
+          "categorias do .desktop em português");
+    {
+        const std::string xbel = "<xbel><bookmark href=\"file:///home/u/Docs/a%20b.pdf\" modified=\"2026-12-03T14:21:00Z\"/>"
+                                 "<bookmark href=\"https://x/y\" modified=\"2026-12-03T14:30:00Z\"/>"
+                                 "<bookmark href=\"file:///home/u/n.txt\" modified=\"2026-12-03T14:25:00.123Z\"/></xbel>";
+        const auto r = parseRecent(xbel, 6);
+        check(r.size() == 2 && r[0].path == "/home/u/n.txt" && r[1].path == "/home/u/Docs/a b.pdf" && r[0].when > r[1].when,
+              "recentes: só ficheiros locais, mais recente primeiro, %20 descodificado");
+    }
+    {
+        struct tm n{}; n.tm_year = 126; n.tm_mon = 11; n.tm_mday = 3; n.tm_hour = 14; n.tm_min = 33; n.tm_isdst = -1;
+        const time_t now = mktime(&n);
+        struct tm a = n; a.tm_hour = 11; a.tm_min = 8;
+        struct tm y = n; y.tm_mday = 2; y.tm_hour = 18; y.tm_min = 20;
+        check(relativeTime(now, now - 12 * 60) == "Há 12 minutos" && relativeTime(now, now - 60) == "Há 1 minuto" &&
+                  relativeTime(now, now - 10) == "Agora" && relativeTime(now, mktime(&a)) == "Hoje, 11:08" &&
+                  relativeTime(now, mktime(&y)) == "Ontem, 18:20",
+              "recentes: tempo relativo em português");
+    }
 
     check(fold("Definições") == "definicoes" && fold("ÁGUA Ç") == "agua c" && fold("abc") == "abc",
           "pesquisa sem acentos nem maiúsculas");
@@ -1091,9 +1272,11 @@ int main(int argc, char** argv) {
 
     const std::string fs = cfg("font_size");
     const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 20);
-    fBody = nigor_text::open(dpy, px);
-    fSmall = nigor_text::open(dpy, nigor_appearance::secondaryTextSize(px));
+    // Proporções da referência: corpo a 15 e legendas a 13 quando a letra do sistema é 13.
+    fBody = nigor_text::open(dpy, px + 2);
+    fSmall = nigor_text::open(dpy, px);
     fTitle = nigor_text::open(dpy, nigor_appearance::headingTextSize(px), true);
+    fBold = nigor_text::open(dpy, px + 2, true);
     if (!fBody || !fSmall || !fTitle) { std::fprintf(stderr, "nigor-menu: sem fonte\n"); return 1; }
     tk = &nigor_appearance::tokens(nigor_appearance::light());
     accentHex = cfg("accent_color");
@@ -1110,7 +1293,30 @@ int main(int argc, char** argv) {
 
     for (const Item& it : items) pinnedCount += it.cmd && it.kind == 0;
     apps = loadApps(pinnedCount);
+    // As fixadas que carregaram de facto (sem programa instalado não aparecem): o prefixo com glifo.
+    pinnedCount = 0;
+    while (pinnedCount < (int)apps.size() && apps[(size_t)pinnedCount].glyph >= 0) ++pinnedCount;
     addSettingsPages(apps);
+    {   // Recentes: os seis ficheiros mais recentes que ainda existem, com o ícone do tipo.
+        const char* home = std::getenv("HOME");
+        const char* xd = std::getenv("XDG_DATA_HOME");
+        const std::string data = xd && *xd == '/' ? xd : std::string(home ? home : "") + "/.local/share";
+        std::ifstream in(data + "/recently-used.xbel");
+        const std::string xbel((std::istreambuf_iterator<char>(in)), {});
+        for (const Recent& r : parseRecent(xbel, 40)) {
+            struct stat st{};
+            if (recents.size() >= 6 || stat(r.path.c_str(), &st) != 0) continue;
+            recents.push_back(r);
+            const auto dot = r.path.find_last_of('.');
+            const std::string ext = dot == std::string::npos ? "" : r.path.substr(dot);
+            const char* name = S_ISDIR(st.st_mode) ? "nigor-folder" : ext == ".sh" ? "nigor-terminal" :
+                               ext == ".txt" || ext == ".md" || ext == ".log" || ext == ".conf" ? "nigor-notes" : "nigor-document";
+            Image src, out;
+            const std::string file = nigor_icon::iconFileForName(name, 38);
+            if (!file.empty() && nigor_icon::loadImageFile(file, src)) out = nigor_icon::fitToBox(src, 38);
+            recentIcons.push_back(out);
+        }
+    }
     results = search(apps, "");
 
     int barH = std::atoi(cfg("height").c_str());
@@ -1122,10 +1328,21 @@ int main(int argc, char** argv) {
         auto side = nigor_appearance::setting("dock", "position");
         if (side.empty()) side = cfg("position");
         const bool lateral = side == "left" || side == "right";
-        mw = std::clamp(460 + 2 * (px - 13) * 8, 1, std::max(1, m.w - (lateral ? barH : 0) - 16));
-        mh = std::max(1, std::min(640, m.h - (lateral ? 0 : barH) - 16));
-        x = m.x + (side == "left" ? barH + 8 : side == "right" ? m.w - mw - barH - 8 : 8);
-        y = m.y + (lateral ? (m.h - mh) / 2 : side == "top" ? barH + 8 : m.h - barH - mh - 8);
+        if (nigor_appearance::setting("layout", "menu") == "anchor") {   // junto ao botão, como antes
+            mw = std::clamp(460 + 2 * (px - 13) * 8, 1, std::max(1, m.w - (lateral ? barH : 0) - 16));
+            mh = std::max(1, std::min(640, m.h - (lateral ? 0 : barH) - 16));
+            x = m.x + (side == "left" ? barH + 8 : side == "right" ? m.w - mw - barH - 8 : 8);
+            y = m.y + (lateral ? (m.h - mh) / 2 : side == "top" ? barH + 8 : m.h - barH - mh - 8);
+            return;
+        }
+        // Ao centro (referência aprovada): 840×800 a 13 px, centrado na área livre acima da Dock.
+        const int freeH = m.h - (lateral ? 0 : barH);
+        mw = std::clamp(840 * px / 13, 1, std::max(1, m.w - (lateral ? barH : 0) - 32));
+        mh = std::clamp(800 * px / 13, 1, std::max(1, freeH - 32));
+        x = m.x + (m.w - mw) / 2;
+        // Centrado no ecrã inteiro (como na referência), sem nunca tocar na Dock.
+        y = m.y + (lateral ? (m.h - mh) / 2 : side == "top" ? std::max(barH + 16, (m.h - mh) / 2)
+                                                             : std::min((m.h - mh) / 2, freeH - mh - 16));
     };
     int x = 0, y = 0;
     place(x, y);
@@ -1309,8 +1526,9 @@ int main(int argc, char** argv) {
             // A tecla Windows fecha (o menu agarra o teclado: o nigor-hotkeys não a vê).
             if (ks == XK_Super_L || ks == XK_Super_R) return closeMenu();
             if (ks == XK_Escape) {
-                if (query.empty()) return closeMenu();
-                setQuery("");
+                if (!category.empty()) { category.clear(); sel = 0; scroll = 0; }
+                else if (query.empty()) return closeMenu();
+                else setQuery("");
             } else if (ks == XK_Return || ks == XK_KP_Enter) activateTarget(sel);
             else if (ks == XK_Up) move(0, -1);
             else if (ks == XK_Down) move(0, 1);
@@ -1401,6 +1619,24 @@ int main(int argc, char** argv) {
                 pressY = ev.xbutton.y_root;
                 const auto options = targets();
                 pressedId = h->target < (int)options.size() ? apps[options[h->target]].id : "";
+            }
+            else if (h->target <= -100 && h->target > -200 && -100 - h->target < (int)chips.size()) {
+                const std::string& chosen = chips[(size_t)(-100 - h->target)];
+                category = category == chosen ? "" : chosen;   // a categoria ativa outra vez: volta ao início
+                sel = 0;
+                scroll = 0;
+            } else if (h->target == -50) { category = "Todas"; sel = 0; scroll = 0; }
+            else if (h->target <= -200 && -200 - h->target < (int)recents.size()) {
+                // Abrir o ficheiro com a aplicação associada; o menu fecha, como ao abrir uma aplicação.
+                const std::string path = recents[(size_t)(-200 - h->target)].path;
+                setMenuState(kClosed);
+                if (fork() == 0) {
+                    setsid();
+                    execlp("gio", "gio", "open", path.c_str(), (char*)nullptr);
+                    execlp("xdg-open", "xdg-open", path.c_str(), (char*)nullptr);
+                    _exit(127);
+                }
+                _exit(0);
             }
             else if (h->target == -1 || h->target == -2) confirmKind = -h->target;
             else if (h->target == -5) powerMenu = !powerMenu;

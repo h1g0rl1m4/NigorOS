@@ -13,6 +13,7 @@ printf '%s\n' nigor-files.desktop chromium.desktop xterm.desktop l3afpad.desktop
 mkdir -p "$CFG/data/applications"; cp "$R/share/applications/nigor-trash.desktop" "$CFG/data/applications/"
 for f in "$HOME"/.local/share/applications/*.desktop; do [ -e "$f" ] && ln -sf "$f" "$CFG/data/applications/"; done
 Xephyr :5 -screen 1920x1080 -ac -nolisten tcp >/dev/null 2>&1 & XP=$!; sleep 1.2
+ln -sf "$HOME/.local/share/recently-used.xbel" "$CFG/data/recently-used.xbel" 2>/dev/null
 export DISPLAY=:5 XDG_CONFIG_HOME=$CFG XDG_DATA_HOME=$CFG/data NIGOR_LOCAL=$R; unset NIGOR_USER_CONF
 "$B/raiz" "$FUNDO"
 picom --config "$R/etc/nigor/picom.conf" --backend xrender >/dev/null 2>&1 & sleep 0.6
