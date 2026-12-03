@@ -491,8 +491,10 @@ inline std::vector<std::pair<int, std::string>> sizeDirs(const std::string& root
 inline std::string redVelvetIcon(const std::string& executable) {
     const auto name = executable.substr(executable.find_last_of('/') + 1);
     if (name == "l3afpad") return "nigor-notes";
+    if (name == "xterm" || name == "nigor-terminal") return "nigor-terminal";
     if (name == "nigor-files" || name == "nigor-appcenter" || name == "nigor-monitor" ||
-        name == "nigor-calculator" || name == "nigor-settings") return name;
+        name == "nigor-calculator" || name == "nigor-settings" || name == "nigor-browser" ||
+        name == "nigor-security-center") return name;
     return {};
 }
 
