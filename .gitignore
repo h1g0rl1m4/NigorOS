@@ -1,3 +1,48 @@
+# Compilação: `make OUT=build` (recomendado) ou `make` (escreve em bin/).
 build/
+# Executáveis que o Makefile gera em bin/: a fonte está em src/, não se versionam.
+# (Os de bin/ sem fonte no repositório — calculator, picker, theme-xsettings, welcome,
+#  intro-player — e o hotkeys continuam versionados: ver docs/PROJECT-STATUS.md.)
+/bin/nigor-wm
+/bin/nigor-desktop
+/bin/nigor-login
+/bin/nigor-switcher
+/bin/nigor-bar
+/bin/nigor-settings
+/bin/nigor-wobbly
+/bin/nigor-network
+/bin/nigor-security
+/bin/nigor-security-center
+/bin/nigor-menu
+/bin/nigor-toast
+/bin/nigor-tray
+/bin/nigor-display
+/bin/nigor-osd
+/bin/nigor-notify
+/bin/nigor-lock
+/bin/nigor-clip
+/bin/nigor-teclado
+/bin/nigor-widgets
+/bin/nigor-power
+/bin/nigor-capture
+/bin/nigor-files
+/bin/nigor-appcenter
+/bin/nigor-mixer
+/bin/nigor-index-watch
+
+# Cópias de segurança e restos de instalação
 *~
+*.anterior
+*.pre-*
+*.removido
+*.xrandr-backup
+*.part
+*.orig
+*.bak
+
+# Registos e temporários
+*.log
 capturas/*.tmp
+
+# Notas locais que não são para publicar
+docs/PEDIDO-SUPORTE-GITHUB-*.txt
