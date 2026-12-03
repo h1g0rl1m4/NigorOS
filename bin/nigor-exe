@@ -6,8 +6,10 @@
 #   nigor-exe --selftest
 # Prefixos em ~/.local/share/nigor/wine/<nome>. Os atalhos que os instaladores criam vão para o
 # menu (o Wine escreve-os em ~/.local/share/applications/wine) e levam o WINEPREFIX certo.
-# shortcut: isolamento = um prefixo por aplicação; o disco Z: (todo o sistema) fica visível,
-# como no Wine normal. Tirar o Z: pede copiar o .exe para dentro do prefixo antes de correr.
+# Isolamento: um prefixo por aplicação e SEM o disco Z: (o Wine normal mostra lá o sistema
+# inteiro). A pasta de onde o programa veio aparece como D: (os instaladores com ficheiros ao
+# lado continuam a funcionar). As pastas do utilizador (Documentos, Transferências, ...) ficam
+# ligadas em C:\users, para os programas poderem guardar trabalho.
 set -eu
 
 BASE="${XDG_DATA_HOME:-$HOME/.local/share}/nigor/wine"
@@ -31,10 +33,21 @@ correr() {
         avisar "A preparar o ambiente Windows para «$n» (só da primeira vez)..."
         WINEPREFIX="$pfx" WINEDEBUG=-all wineboot -i >/dev/null 2>&1 || true
     fi
+    isolar "$pfx" "$(cd "$(dirname "$exe")" && pwd)"
+    win="d:\\$(basename "$exe")"
     case "$exe" in
-        *.[mM][sS][iI]) WINEPREFIX="$pfx" WINEDEBUG=-all exec wine msiexec /i "$exe" ;;
-        *) cd "$(dirname "$exe")" && WINEPREFIX="$pfx" WINEDEBUG=-all exec wine "$exe" ;;
+        *.[mM][sS][iI]) WINEPREFIX="$pfx" WINEDEBUG=-all exec wine msiexec /i "$win" ;;
+        *) cd "$(dirname "$exe")" && WINEPREFIX="$pfx" WINEDEBUG=-all exec wine "$win" ;;
     esac
+}
+
+# Tira o Z: (o sistema todo) e põe D: na pasta do programa. O Wine volta a criar o Z: quando
+# atualiza o prefixo, por isso isto corre sempre antes de abrir.
+isolar() {
+    dd="$1/dosdevices"
+    [ -d "$dd" ] || return 0
+    rm -f -- "$dd/z:" "$dd/d:"
+    ln -s -- "$2" "$dd/d:"
 }
 
 listar() {
@@ -64,7 +77,11 @@ if [ "${1:-}" = --selftest ]; then
     [ "$(nome_de 'Instalador.MSI')" = instalador ] || { echo "FAIL msi"; f=1; }
     T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
     XDG_DATA_HOME="$T" sh "$0" --remover '../..' >/dev/null 2>&1 && { echo "FAIL remover fora da base"; f=1; }
-    echo "SELFTEST checks=4 failures=$f"
+    mkdir -p "$T/p/dosdevices" "$T/prog"; ln -s / "$T/p/dosdevices/z:"; ln -s "$T/p/drive_c" "$T/p/dosdevices/c:"
+    isolar "$T/p" "$T/prog"
+    { [ ! -e "$T/p/dosdevices/z:" ] && [ "$(readlink "$T/p/dosdevices/d:")" = "$T/prog" ] && [ -L "$T/p/dosdevices/c:" ]; } ||
+        { echo "FAIL isolar: sem Z:, D: na pasta do programa, C: intacto"; f=1; }
+    echo "SELFTEST checks=5 failures=$f"
     exit $f
 fi
 case "${1:-}" in
