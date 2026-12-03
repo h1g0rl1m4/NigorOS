@@ -1,6 +1,7 @@
 #include "../security/security_common.h"   // CyberSafe; antes do X11 (macro Status)
 #include "../ui/display_geometry.h"
 #include "../ui/appearance.h"
+#include "dock.h"
 // nigor-bar — reconstrução comportamental (RE) de taskbar.cpp.
 // Mapa: drawBar/drawSysInfo/drawWifiGlyph/drawSpeakerGlyph/updateBarGeometry/
 // setWindowProperties/restoreOrFocusWindow/handleButtonPress/hexColor.
@@ -110,7 +111,10 @@ int screenW = 0, screenH = 0, barX = 0, barY = 0, rootH = 0, randrBase = -1;
 nigor_glass::Surface gSurf;
 std::string gTint;   // tom do vidro (token bg), para o rebordo especular
 // Liquid Glass da barra: pílula flutuante que refrata o papel de parede (liquid.h).
-nigor_liquid::Glass gLiquid;
+nigor_liquid::Glass gLiquid;         // cápsula das aplicações
+nigor_liquid::Glass gLiquidStatus;   // cápsula do estado (relógio, som, rede...)
+nigor_dock::Capsules gCaps{};        // onde estão as duas cápsulas na janela da barra
+int gLiquidX = -1, gLiquidStatusX = -1;   // x com que cada vidro foi construído
 bool gLiquidStale = true;              // papel de parede, tamanho ou tema mudaram
 double gPointerX = -1e9, gPointerY = -1e9;   // brilho do rebordo junto ao ponteiro
 // Spotlight: a gota de vidro sob a janela ativa (desliza com mola) e o feixe do ponteiro.
@@ -285,7 +289,11 @@ void blitIcon(Drawable dst, const Image& glyph, int x, int y, int box, unsigned 
     // Sobre o vidro líquido o fundo muda píxel a píxel: lê-se do próprio vidro.
     const bool overGlass = gLiquid.ready() && bgPixel == cBg && dst == gBarTarget;
     auto bgAt = [&](int px, int py) -> unsigned long {
-        return overGlass && px >= 0 && py >= 0 && px < gLiquid.w && py < gLiquid.h ? gLiquid.pixel(px, py) : bgPixel;
+        if (!overGlass || py < 0 || py >= gLiquid.h) return bgPixel;
+        if (px >= gCaps.appsX && px - gCaps.appsX < gLiquid.w) return gLiquid.pixel(px - gCaps.appsX, py);
+        if (gLiquidStatus.ready() && px >= gCaps.statusX && px - gCaps.statusX < gLiquidStatus.w)
+            return gLiquidStatus.pixel(px - gCaps.statusX, py);
+        return bgPixel;
     };
     for (int j = 0; j < box; ++j)
         for (int i = 0; i < box; ++i) cache.buffer[(size_t)j * box + i] = (uint32_t)bgAt(x + i, y + j);
@@ -1032,7 +1040,7 @@ void refreshBarLayout() {
     l.glyphGap = std::max(4, m.gap + 2);
     l.minHeight = m.textHeight + 2 * std::max(4, m.gap) + 2;
     // Pílula de vidro: o emblema vive no círculo da ponta esquerda; as células começam depois dele.
-    if (gSurf.liquid && gStartLogo.ok()) l.startW = std::max(l.startW, barH - liquidInset() + 2);
+    if (gStartLogo.ok()) l.startW = std::max(l.startW, barH - liquidInset() + 2);
     gBar = l;
     startW = l.startW;
 }
@@ -1304,78 +1312,50 @@ bool tipEvent(const XEvent& ev) {
     return true;
 }
 
+// A janela da barra tem a largura do ecrã, mas só as duas cápsulas existem: o resto não se
+// desenha nem recebe cliques (vão para o que está por baixo). Com vidro (ARGB ou líquido) o
+// recorte é o retângulo de cada cápsula, para a sombra exterior caber; no sólido sem compositor,
+// a própria pílula. Só refaz quando a geometria muda.
+void applyCapsuleShape(int m) {
+    static std::array<int, 6> applied{-1, -1, -1, -1, -1, -1};
+    const bool pill = !gSurf.argb && !gSurf.liquid;
+    const std::array<int, 6> want{gCaps.appsX, gCaps.appsW, gCaps.statusX, gCaps.statusW, barH, pill ? m : -1};
+    if (want == applied || screenW <= 0 || barH <= 0) return;
+    applied = want;
+    const Pixmap mask = XCreatePixmap(dpy, barWin, (unsigned)screenW, (unsigned)barH, 1);
+    GC mgc = XCreateGC(dpy, mask, 0, nullptr);
+    XSetForeground(dpy, mgc, 0);
+    XFillRectangle(dpy, mask, mgc, 0, 0, (unsigned)screenW, (unsigned)barH);
+    XSetForeground(dpy, mgc, 1);
+    for (const auto [cx, cw] : {std::pair{gCaps.appsX, gCaps.appsW}, std::pair{gCaps.statusX, gCaps.statusW}}) {
+        if (cw <= 0) continue;
+        if (!pill) { XFillRectangle(dpy, mask, mgc, cx, 0, (unsigned)cw, (unsigned)barH); continue; }
+        const int h = barH - 2 * m, d = h;
+        if (cw - 2 * m <= d) { XFillArc(dpy, mask, mgc, cx + m, m, (unsigned)(cw - 2 * m), (unsigned)h, 0, 360 * 64); continue; }
+        XFillArc(dpy, mask, mgc, cx + m, m, (unsigned)d, (unsigned)d, 0, 360 * 64);
+        XFillArc(dpy, mask, mgc, cx + cw - m - d, m, (unsigned)d, (unsigned)d, 0, 360 * 64);
+        XFillRectangle(dpy, mask, mgc, cx + m + d / 2, m, (unsigned)(cw - 2 * m - d), (unsigned)h);
+    }
+    XShapeCombineMask(dpy, barWin, ShapeBounding, 0, 0, mask, ShapeSet);
+    XShapeCombineMask(dpy, barWin, ShapeInput, 0, 0, mask, ShapeSet);
+    XFreeGC(dpy, mgc);
+    XFreePixmap(dpy, mask);
+}
+
 void drawBar() {
     refreshBarLayout();
     const int pad = gBar.pad, sh = barH - 2 * pad;
+    (void)sh;
     // Todo o desenho vai primeiro para um buffer fora do ecrã e só no fim é
     // copiado de uma vez. Sem isto, o XClearWindow e o reenchimento davam um
     // flash visível sempre que a barra redesenhava.
     const Drawable target = XCreatePixmap(dpy, barWin, screenW, barH, (unsigned)gSurf.depth);
     gBarTarget = target;
-    if (gSurf.liquid && (gLiquidStale || gLiquid.w != screenW || gLiquid.h != barH)) {
-        // Pílula flutuante: refrata o papel de parede que fica por trás da barra.
-        gLiquidStale = false;
-        // A mesma refração do menu Iniciar (material Regular), mas sem tom mínimo: o escuro só
-        // entra se o texto precisar (a barra tem pouco texto; o menu guarda 0,55 por ter muito).
-        // A superfície do componente Spotlight (refração no rebordo, desfoque 6, camada a 66 %).
-        nigor_liquid::Params lp = nigor_liquid::preset(nigor_liquid::Material::Spotlight);
-        lp.inset = liquidInset();
-        lp.radius = (barH - 2 * lp.inset) / 2.0;
-        lp.bezel = std::min(lp.bezel, lp.radius);
-        const int wy = barY + (barPos == "top" ? 0 : screenH - barH);
-        nigor_liquid::Image back = nigor_liquid::wallpaper(dpy, scr, barX, wy, screenW, barH);
-        if (back.px.empty()) back = {screenW, barH, std::vector<uint32_t>((size_t)screenW * barH, pixelToRgb(cBg))};
-        nigor_liquid::build(gLiquid, std::move(back), lp, nigor_appearance::tokens(nigor_appearance::light()), gSurf.argb);
-        cMuted = hexColor(gLiquid.dim.c_str(), cText);
-    }
-    if (gLiquid.ready()) {   // Liquid Glass: rebordo, gota sob a janela ativa e feixe do ponteiro
-        nigor_liquid::restore(gLiquid);
-        nigor_liquid::light(gLiquid, 1.0, gPointerX, gPointerY);
-        if (gDropTarget >= 0 && gDrop.toX >= 0) {
-            const int din = std::max(gBar.cellInset, (int)gLiquid.p.inset + 3), dh = barH - 2 * din;
-            double sx = 1, sy = 1;
-            if (gSurf.animate) nigor_liquid::squash(gDrop.tSquash, sx, sy);
-            nigor_liquid::drop(gLiquid, gDrop.x(), din, gDrop.w(), dh, gSpot, sx, sy);
-        }
-        if (gSurf.animate) nigor_liquid::beam(gLiquid, gLight, gSpot, (int)gLiquid.p.inset);
-        nigor_liquid::put(dpy, target, gc, gLiquid, gSurf.visual, gSurf.depth);
-    } else {
-    // fundo
-    XSetForeground(dpy, gc, cBg);
+    // Fora das cápsulas: transparente (ARGB) ou cortado pelo recorte XShape (applyCapsuleShape).
+    XSetForeground(dpy, gc, gSurf.argb ? 0 : cBg);
     XFillRectangle(dpy, target, gc, 0, 0, screenW, barH);
-    }
-    // Lábio da laca: contorno e, logo abaixo, o fio de luz que vem de cima.
-    if (gLiquid.ready()) {
-    } else if (gSurf.argb) {   // vidro: luz no rebordo, a apagar-se para dentro da barra
-        if (barPos == "top") nigor_glass::rim(dpy, target, gc, gSurf, gTint.c_str(), 0, barH - 1, screenW, 1);
-        else nigor_glass::rim(dpy, target, gc, gSurf, gTint.c_str(), 0, 0, screenW, std::max(4, barH / 7));
-    } else {
-        XSetForeground(dpy, gc, cOutline);
-        XDrawLine(dpy, target, gc, 0, 0, screenW, 0);
-        XSetForeground(dpy, gc, cSheen);
-        XDrawLine(dpy, target, gc, 0, 1, screenW, 1);
-    }
 
-    // O emblema assenta diretamente na laca, sem caixa à volta.
-    if (gStartLogo.ok() && gLiquid.ready()) {
-        // Centrado no círculo da ponta da pílula, a 62 % do diâmetro: longe da curva e do rebordo.
-        const int in = liquidInset(), d = barH - 2 * in;
-        const int box = std::max(8, d * 62 / 100);
-        const Image fitted = fitToBox(gStartLogo, box);
-        blitIcon(target, fitted, in + (d - box) / 2, in + (d - box) / 2, box, cBg);
-    } else if (gStartLogo.ok()) {
-        const int box = std::max(8, sh - 8);
-        const Image fitted = fitToBox(gStartLogo, box);
-        const int px = pad + 1 + (gBar.startW - 2 * pad - 2 - box) / 2;
-        blitIcon(target, fitted, px, pad + 1 + (sh - 2 - box) / 2, box, cBg);
-    } else {
-        ember::mark(dpy,target,gc,pad+2,barH/2-8,cRibbonHi);
-        XSetForeground(dpy,gc,cText);
-        nigor_text::draw(dpy,target,gc,font,gBar.labelX,nigor_text::baseline(0,barH,font),"NigorOS");
-    }
-
-    // Leituras da direita: calculadas antes das células para reservar o espaço
-    // real que vão ocupar nesta fonte.
+    // ---- 1. medir a cápsula de estado (leituras da direita) ----
     char buf[64];
     std::string clock, info, host;
     if (showClock) {
@@ -1419,21 +1399,39 @@ void drawBar() {
     const int speakerW = nigor_volume_icon::sizeForHeight(barH);
     const int wifiW = nigor_network_icon::sizeForHeight(barH);
     const int speakerGap = std::max(8,gBar.glyphGap);
-    int rightReserve = 8;
-    if (!clock.empty()) rightReserve += textW(clock) + gBar.glyphGap;
+    const bool trayShown = gTrayCount > 0 || access(NIGOR_TRAY_EXECUTABLE, X_OK) == 0;
+    int statusContent = 0;
+    if (!clock.empty()) statusContent += textW(clock) + gBar.glyphGap;
     const std::string batteryText = gBattery.present ? std::to_string(gBattery.pct) + "%" : "";
     const int batteryW = wifiW;   // pilha deitada, da largura de um ícone
-    if (gBattery.present) rightReserve += batteryW + 4 + textW(batteryText) + gBar.glyphGap;
-    rightReserve += speakerW + speakerGap;
-    rightReserve += wifiW + gBar.glyphGap;
-    if (gSecurityIcon.ok()) rightReserve += wifiW + gBar.glyphGap;
-    if (gTrayCount > 0) rightReserve += wifiW / 2 + gBar.glyphGap;
-    if (!info.empty()) rightReserve += textW(info) + gBar.glyphGap;
-    if (!host.empty()) rightReserve += textW(host);
+    if (gBattery.present) statusContent += batteryW + 4 + textW(batteryText) + gBar.glyphGap;
+    statusContent += speakerW + speakerGap;
+    statusContent += wifiW + gBar.glyphGap;
+    if (gSecurityIcon.ok()) statusContent += wifiW + gBar.glyphGap;
+    if (trayShown) statusContent += wifiW / 2 + gBar.glyphGap;
+    if (!info.empty()) statusContent += textW(info) + gBar.glyphGap;
+    if (!host.empty()) statusContent += textW(host);
+    else statusContent -= gBar.glyphGap;   // o último elemento não leva espaço à esquerda
+    // Multimédia: vive na cápsula de estado, à esquerda das leituras.
+    int mediaW = 0, mediaChrome = 0, mediaG = 0, mediaPh = 0;
+    std::string mediaLabel;
+    if (!gPlaying.bus.empty()) {
+        using namespace nigor_appearance;
+        mediaLabel = nigor_mpris::label(gPlaying);
+        mediaG = std::max(10, font.height() * 3 / 4);
+        mediaPh = std::min(barH - 2 * std::max(gBar.cellInset, liquidInset() + 3) + 4, font.height() + 2 * s2);
+        gMedia.setCoverSize(mediaPh - 4);   // a próxima capa já vem neste tamanho
+        const int cover = gCover.ok() ? mediaPh - 4 : 0;
+        const int lead = cover ? 2 + cover + s2 : s3;
+        mediaChrome = lead + mediaG + s2 + mediaG + s2 + s2 + mediaG + s3;
+        mediaW = std::min(mediaChrome + textW(mediaLabel), std::max(mediaChrome, screenW / 5));
+        if (mediaW < mediaChrome + textW("abcdef")) mediaW = 0;   // sem espaço para ~6 letras, não aparece
+    }
+    const int m = liquidInset();                       // margem do vidro dentro de cada cápsula
+    const int statusPad = m + (barH - 2 * m) / 3;      // longe da curva da ponta
+    const int statusW = 2 * statusPad + statusContent + (mediaW ? mediaW + gBar.glyphGap : 0);
 
-    // Lista de janelas: um botão por janela, com o ícone da aplicação centrado e
-    // sem texto permanente (o nome aparece na tooltip ao passar o rato). A
-    // geometria é publicada em _NIGOR_BAR_CELLS para inspeção externa.
+    // ---- 2. medir a cápsula das aplicações ----
     cells.clear();
     const long desktop = readCardinal(RootWindow(dpy, scr), aCurDesktop, 0);
     const long desktops = readCardinal(RootWindow(dpy, scr), aNumDesktops, 1);
@@ -1444,17 +1442,8 @@ void drawBar() {
     const Window act = activeWindow();
     syncIconSubscriptions(clients);
     pruneWindowIcons(clients);
-    int x = gBar.startW + gBar.cellGap;
-    if (desktops > 1) {
-        // Indicador da área: "2/4", logo a seguir ao emblema.
-        const std::string where = std::to_string(desktop + 1) + "/" + std::to_string(desktops);
-        XSetForeground(dpy, gc, cMuted);
-        nigor_text::draw(dpy, target, gc, font, x, nigor_text::baseline(0, barH, font), where);
-        x += textW(where) + gBar.cellGap * 2;
-    }
-    // Na pílula de vidro as células ficam dentro dela, longe do rebordo.
-    const int inset = gLiquid.ready() ? std::max(gBar.cellInset, (int)gLiquid.p.inset + 3) : gBar.cellInset,
-              cellCh = barH - 2 * inset;
+    // As células ficam dentro do vidro, longe do rebordo (em todos os materiais: as cápsulas flutuam).
+    const int inset = std::max(gBar.cellInset, m + 3), cellCh = barH - 2 * inset;
     const int iconPx = std::max(8, cellCh - 2 * std::max(2, gBar.cellGap / 2));
     std::vector<std::string> appKeys;
     for (const Window w : clients) {
@@ -1462,6 +1451,84 @@ void drawBar() {
         appKeys.push_back(lower(hint.cls.empty() ? hint.instance : hint.cls));
     }
     const auto groups = groupByApp(appKeys);
+    const std::string where = desktops > 1 ? std::to_string(desktop + 1) + "/" + std::to_string(desktops) : "";
+    const int whereW = where.empty() ? 0 : textW(where) + gBar.cellGap * 2;
+    // Só o emblema: um círculo. Com células: o último botão fica tão longe da ponta como o emblema.
+    const int appsW = groups.empty() ? std::max(barH, gBar.startW + whereW)
+                    : gBar.startW + gBar.cellGap + whereW + (int)groups.size() * (cellCh + gBar.cellGap) - gBar.cellGap + inset;
+
+    // ---- 3. posicionar: aplicações ao centro do ecrã inteiro, estado no canto ----
+    gCaps = nigor_dock::layoutCapsules(screenW, appsW, statusW, std::max(0, 10 - m), 12, nigor_dock::Align::Center);
+
+    // ---- 4. fundo de cada cápsula ----
+    if (gSurf.liquid) {
+        // Cada cápsula refrata o papel de parede que tem por trás (refeita só quando muda de
+        // sítio, de tamanho ou de papel de parede). A superfície do componente Spotlight.
+        const int wy = barY + (barPos == "top" ? 0 : screenH - barH);
+        const auto tokens = nigor_appearance::tokens(nigor_appearance::light());
+        auto glass = [&](nigor_liquid::Glass& g, int& builtX, int x, int w) {
+            if (!gLiquidStale && g.w == w && g.h == barH && builtX == x) return;
+            nigor_liquid::Params lp = nigor_liquid::preset(nigor_liquid::Material::Spotlight);
+            lp.inset = m;
+            lp.radius = (barH - 2 * lp.inset) / 2.0;
+            lp.bezel = std::min(lp.bezel, lp.radius);
+            nigor_liquid::Image back = nigor_liquid::wallpaper(dpy, scr, barX + x, wy, w, barH);
+            if (back.px.empty()) back = {w, barH, std::vector<uint32_t>((size_t)w * barH, pixelToRgb(cBg))};
+            nigor_liquid::build(g, std::move(back), lp, tokens, gSurf.argb);
+            builtX = x;
+        };
+        glass(gLiquid, gLiquidX, gCaps.appsX, gCaps.appsW);
+        glass(gLiquidStatus, gLiquidStatusX, gCaps.statusX, gCaps.statusW);
+        gLiquidStale = false;
+        cMuted = hexColor(gLiquid.dim.c_str(), cText);
+    }
+    if (gLiquid.ready()) {   // Liquid Glass: rebordo, gota sob a janela ativa e feixe do ponteiro
+        nigor_liquid::restore(gLiquid);
+        nigor_liquid::light(gLiquid, 1.0, gPointerX - gCaps.appsX, gPointerY);
+        if (gDropTarget >= 0 && gDrop.toX >= 0) {
+            const int dh = barH - 2 * inset;
+            double sx = 1, sy = 1;
+            if (gSurf.animate) nigor_liquid::squash(gDrop.tSquash, sx, sy);
+            nigor_liquid::drop(gLiquid, gDrop.x(), inset, gDrop.w(), dh, gSpot, sx, sy);
+        }
+        if (gSurf.animate) nigor_liquid::beam(gLiquid, gLight, gSpot, (int)gLiquid.p.inset);
+        nigor_liquid::put(dpy, target, gc, gLiquid, gSurf.visual, gSurf.depth, gCaps.appsX, 0);
+        nigor_liquid::restore(gLiquidStatus);
+        nigor_liquid::light(gLiquidStatus, 1.0, gPointerX - gCaps.statusX, gPointerY);
+        nigor_liquid::put(dpy, target, gc, gLiquidStatus, gSurf.visual, gSurf.depth, gCaps.statusX, 0);
+    } else {
+        // Sólido ou translúcido do picom: a mesma pílula, com o fio de luz em cima.
+        const int r = (barH - 2 * m) / 2;
+        for (const auto [cx, cw] : {std::pair{gCaps.appsX, gCaps.appsW}, std::pair{gCaps.statusX, gCaps.statusW}}) {
+            if (cw <= 2 * m) continue;
+            ember::rounded(dpy, target, gc, cx + m, m, cw - 2 * m, barH - 2 * m, r, cBg);
+            if (gSurf.argb) nigor_glass::rim(dpy, target, gc, gSurf, gTint.c_str(), cx + m + r, m, cw - 2 * m - 2 * r, std::max(4, barH / 7));
+            else { XSetForeground(dpy, gc, cSheen); XDrawLine(dpy, target, gc, cx + m + r, m, cx + cw - m - r, m); }
+        }
+    }
+
+    // O emblema assenta no círculo da ponta da cápsula, a 62 % do diâmetro: longe da curva e do rebordo.
+    if (gStartLogo.ok()) {
+        const int d = barH - 2 * m;
+        const int box = std::max(8, d * 62 / 100);
+        const Image fitted = fitToBox(gStartLogo, box);
+        blitIcon(target, fitted, gCaps.appsX + m + (d - box) / 2, m + (d - box) / 2, box, cBg);
+    } else {
+        ember::mark(dpy,target,gc,gCaps.appsX+pad+2,barH/2-8,cRibbonHi);
+        XSetForeground(dpy,gc,cText);
+        nigor_text::draw(dpy,target,gc,font,gCaps.appsX+gBar.labelX,nigor_text::baseline(0,barH,font),"NigorOS");
+    }
+
+    // ---- 5. células das aplicações ----
+    // Um botão por aplicação, com o ícone centrado e sem texto permanente. A
+    // geometria é publicada em _NIGOR_BAR_CELLS para inspeção externa.
+    int x = gCaps.appsX + gBar.startW + gBar.cellGap;
+    if (!where.empty()) {
+        // Indicador da área: "2/4", logo a seguir ao emblema.
+        XSetForeground(dpy, gc, cMuted);
+        nigor_text::draw(dpy, target, gc, font, x, nigor_text::baseline(0, barH, font), where);
+        x += whereW;
+    }
     double dropTarget = -1;
     for (size_t index = 0; index < groups.size(); ++index) {
         std::vector<Window> wins;
@@ -1472,11 +1539,11 @@ void drawBar() {
         std::string appName;
         const Image glyph = glyphForWindow(w, classOf(w), iconPx, appName);
         const int cw = cellCh;   // botões quadrados: tamanho uniforme
-        if (x + cw > screenW - rightReserve - gBar.cellGap) break;
+        if (x + cw > gCaps.appsX + gCaps.appsW - inset) break;   // ecrã estreito: a cápsula encolheu
         const bool hovered = ((int)index == hoverIndex);
         // Com vidro líquido a célula ativa não tem fundo próprio: é a gota (desenhada no vidro).
         const bool dropCell = active && gLiquid.ready();
-        if (dropCell) { dropTarget = x; gDropW = cw; }
+        if (dropCell) { dropTarget = x - gCaps.appsX; gDropW = cw; }   // coordenadas do vidro
         const unsigned long fill = (active || hovered) && !dropCell ? cRaised : cBg;
         if ((active || hovered) && !dropCell) {
             ember::rounded(dpy,target,gc,x,inset,cw,cellCh,nigor_appearance::r1,fill);
@@ -1488,9 +1555,9 @@ void drawBar() {
             // A fita: 3 px na base da barra, corpo no acento e fio especular por cima.
             const int rx0 = x + nigor_appearance::s1, rw = std::max(1, cw - 2 * nigor_appearance::s1);
             XSetForeground(dpy, gc, cRibbon);
-            XFillRectangle(dpy, target, gc, rx0, barH - 3, rw, 3);
+            XFillRectangle(dpy, target, gc, rx0, barH - inset, rw, 3);   // dentro da pílula
             XSetForeground(dpy, gc, cRibbonHi);
-            XDrawLine(dpy, target, gc, rx0, barH - 3, rx0 + rw - 1, barH - 3);
+            XDrawLine(dpy, target, gc, rx0, barH - inset, rx0 + rw - 1, barH - inset);
         }
         const int ix = x + (cw - iconPx) / 2, iy = inset + (cellCh - iconPx) / 2;
         if (wins.size() > 1) {
@@ -1542,7 +1609,7 @@ void drawBar() {
 
     // direita: relógio, glifos e leituras, com recuos derivados da fonte
     const int base = nigor_text::baseline(0, barH, font);
-    int rx = screenW - 8;
+    int rx = gCaps.statusX + gCaps.statusW - statusPad;
     gClockBox = {0, 0};
     if (!clock.empty()) {
         const int tw = textW(clock);
@@ -1648,7 +1715,7 @@ void drawBar() {
     }
     // Seta da bandeja: um chevron para cima, do tamanho de meio ícone.
     gTrayBox = {0, 0};
-    if (gTrayCount > 0 || access(NIGOR_TRAY_EXECUTABLE, X_OK) == 0) {
+    if (trayShown) {
         const int aw = wifiW / 2, cx = rx - aw / 2, cy = barH / 2;
         gTrayBox = {rx - aw - 4, aw + 8};
         XSetForeground(dpy, gc, cText);
@@ -1670,21 +1737,16 @@ void drawBar() {
         nigor_text::draw(dpy, target, gc, font, rx - tw, base, host);
         rx -= tw + gBar.glyphGap;
     }
-    // Activity Bar: pílula ao centro com o que está a tocar. Encolhe para caber entre as
-    // janelas e as leituras da direita; sem espaço para ~6 letras, não aparece.
+    // Activity Bar: a pílula do que está a tocar, à esquerda das leituras na cápsula de estado.
     gMediaBox = gMediaNextBox = gMediaPrevBox = {0, 0};
-    if (!gPlaying.bus.empty()) {
+    if (mediaW) {
         using namespace nigor_appearance;
-        const std::string lab = nigor_mpris::label(gPlaying);
-        const int g = std::max(10, font.height() * 3 / 4), ph = std::min(barH - 2 * gBar.cellInset, font.height() + 2 * s2);
-        gMedia.setCoverSize(ph - 4);   // a próxima capa já vem neste tamanho
+        const std::string& lab = mediaLabel;
+        const int g = mediaG, ph = mediaPh, pw = mediaW, pxl = gCaps.statusX + statusPad;
         const int cover = gCover.ok() ? ph - 4 : 0;   // capa à esquerda, dentro da pílula
         const int lead = cover ? 2 + cover + s2 : s3;
-        const int chrome = lead + g + s2 + g + s2 + s2 + g + s3, py = (barH - ph) / 2;
-        int pw = std::min(chrome + textW(lab), std::max(chrome, screenW / 4));
-        int pxl = std::max(x + gBar.cellGap, screenW / 2 - pw / 2);
-        pw = std::min(pw, rx - pxl);
-        if (pw >= chrome + textW("abcdef")) {
+        const int py = (barH - ph) / 2;
+        {
             ember::rounded(dpy, target, gc, pxl, py, pw, ph, ph / 2, cRaised);
             XSetForeground(dpy, gc, cSheen);
             XDrawLine(dpy, target, gc, pxl + ph / 2, py, pxl + pw - ph / 2, py);
@@ -1715,6 +1777,7 @@ void drawBar() {
             gMediaBox = {gMediaPrevBox.x + gMediaPrevBox.w, gMediaNextBox.x - gMediaPrevBox.x - gMediaPrevBox.w};
         }
     }
+    applyCapsuleShape(m);
     XCopyArea(dpy, target, barWin, gc, 0, 0, screenW, barH, 0, 0);
     XFreePixmap(dpy, target);
     XFlush(dpy);
@@ -2563,6 +2626,22 @@ int runSelfTest() {
         check(cov.ok() && cov.w == 20 && cov.h == 20 && (cov.px[0] >> 24) < 0x40,
               "mpris: capa quadrada no tamanho pedido, com cantos arredondados");
     }
+    {   // Dock: duas cápsulas (aplicações centradas no ecrã inteiro, estado no canto)
+        using nigor_dock::Align; using nigor_dock::layoutCapsules;
+        const auto c = layoutCapsules(1920, 400, 300, 10, 12, Align::Center);
+        check(c.appsX == 760 && c.appsW == 400 && c.statusX == 1610 && c.statusW == 300,
+              "dock: aplicações no centro verdadeiro do ecrã, estado encostado à direita");
+        const auto t = layoutCapsules(1200, 700, 300, 10, 12, Align::Center);
+        check(t.appsX == 178 && t.appsW == 700 && t.appsX + t.appsW + 12 == t.statusX,
+              "dock: a tocar no estado, as aplicações deslizam para a esquerda sem encolher");
+        const auto n = layoutCapsules(600, 700, 300, 10, 12, Align::Center);
+        check(n.appsX == 10 && n.appsW == 600 - 10 - 300 - 12 - 10,
+              "dock: ecrã estreito, as aplicações encolhem e nunca tapam o estado");
+        check(layoutCapsules(1920, 400, 300, 10, 12, Align::Start).appsX == 10,
+              "dock: alinhamento ao início");
+        const auto e = layoutCapsules(1920, 400, 300, 10, 12, Align::End);
+        check(e.appsX + e.appsW + 12 == e.statusX, "dock: alinhamento ao fim, junto ao estado");
+    }
     printf("SELFTEST checks=%d failures=%d\n", checks, failures);
     return failures ? 1 : 0;
 }
@@ -2754,7 +2833,7 @@ int main(int argc, char** argv) {
                     gPointerX = ev.xmotion.x;
                     gPointerY = ev.xmotion.y;
                     gPointerIn = true;
-                    gLight.target(gPointerX, gPointerY, 1.0);
+                    gLight.target(gPointerX - gCaps.appsX, gPointerY, 1.0);   // a luz vive no vidro das aplicações
                     dirty = true;
                 }
             }
@@ -2814,7 +2893,7 @@ int main(int argc, char** argv) {
                     gMedia.command("Previous");
                 } else if (boxHit(gMediaBox, ev.xbutton.x)) {
                     gMedia.command("PlayPause");
-                } else if (ev.xbutton.x < startW) {
+                } else if (ev.xbutton.x >= gCaps.appsX && ev.xbutton.x < gCaps.appsX + startW) {
                     // Emblema: abre o menu; se ja estiver aberto, fecha-o (toggle).
                     if (!closeStartMenu())
                         launchDetached("/nigor/bin/nigor-menu", "nigor-menu");

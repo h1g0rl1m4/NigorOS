@@ -46,3 +46,4 @@ capturas/*.tmp
 
 # Notas locais que não são para publicar
 docs/PEDIDO-SUPORTE-GITHUB-*.txt
+.superpowers/
