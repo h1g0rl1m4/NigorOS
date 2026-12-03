@@ -11,7 +11,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include "text.h"
 
 #include <algorithm>
@@ -75,10 +75,9 @@ int main(int argc, char** argv) {
     XFreePixmap(dpy, mask);
 
     const GC gc = XCreateGC(dpy, win, 0, nullptr);
-    nigor_liquid::Panel glass;   // o vidro do menu Iniciar (lido antes de mapear)
-    glass.open(dpy, DefaultScreen(dpy), x, y, w, h, r2);
+    nigor_liquid::LiveWindowGlass glass{"toast"};
     auto paint = [&] {
-        if (!glass.paint(dpy, win, gc)) {
+        if (!glass.paint(dpy, win, gc, w, h)) {
             ember::rounded(dpy, win, gc, 0, 0, w, h, r2, ember::color(dpy, t.outline));
             ember::rounded(dpy, win, gc, 1, 1, w - 2, h - 2, r2 - 1, ember::color(dpy, t.raised));
             XSetForeground(dpy, gc, ember::color(dpy, t.sheen));
@@ -98,11 +97,13 @@ int main(int argc, char** argv) {
         while (XPending(dpy)) {
             XEvent e;
             XNextEvent(dpy, &e);
+            glass.event(e);
             if (e.type == Expose && e.xexpose.count == 0) paint();
             if (e.type == ButtonPress || e.type == SelectionClear) open = false;
         }
         pollfd p{ConnectionNumber(dpy), POLLIN, 0};
-        poll(&p, 1, 200);
+        if (glass.due(dpy, win, r2)) paint();
+        poll(&p, 1, glass.wait() < 0 ? 200 : std::min(200, glass.wait()));
     }
     XCloseDisplay(dpy);
     return 0;

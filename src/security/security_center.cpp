@@ -24,7 +24,7 @@
 
 #include "appearance.h"
 #include "ember.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include "text.h"
 #include "icon_image.h"
 #undef Status
@@ -441,7 +441,7 @@ class SecurityCenter {
         return w + 2 * nigor_appearance::s5;
     }
 
-    nigor_liquid::WindowGlass glass_;   // o vidro do menu Iniciar sobre o papel de parede
+    nigor_liquid::LiveWindowGlass glass_{"security-center", true};
     bool glassy_ = false;
     void redraw() {
         using namespace nigor_appearance;
@@ -666,7 +666,12 @@ class SecurityCenter {
                              : e->reason == EngineReason::Starting ? "O serviço ainda está a verificar este motor."
                              : e->state == EngineState::Error ? "Falha reportada pelo serviço; veja os detalhes no CyberSafe."
                              : e->state == EngineState::Unknown ? "Sem leitura deste motor: não conta como ativo." : "";
-            text(x0 + s3, y + s3 + bold_.height() + s1, hint, c_.muted, small_, cw - 2 * s3);
+            std::string info = hint;
+            if (e == &s.engines.clamav && (s.clamavDatabaseVersion || s.clamavPublishedAt)) {
+                info = "Base de assinaturas " + s.clamavDatabaseVersion.value_or("sem versão");
+                if (s.clamavPublishedAt) info += " · publicada em " + sec::localTime(*s.clamavPublishedAt);
+            }
+            text(x0 + s3, y + s3 + bold_.height() + s1, info, c_.muted, small_, cw - 2 * s3);
             y += rowH + s2;
         }
         y += s2;
@@ -989,6 +994,7 @@ class SecurityCenter {
 
     // ── eventos ──
     void handle(XEvent& e) {
+        glass_.event(e);
         if (e.type == ClientMessage && e.xclient.message_type == aOwner_) {   // segundo arranque: vir à frente
             XEvent a{};
             a.xclient.type = ClientMessage;
@@ -1002,7 +1008,7 @@ class SecurityCenter {
         } else if (e.type == ClientMessage && static_cast<Atom>(e.xclient.data.l[0]) == wmDelete_) quit_ = true;
         else if (e.type == SelectionClear) quit_ = true;
         else if (e.type == Expose && e.xexpose.count == 0) dirty_ = true;
-        else if (e.type == ConfigureNotify) {
+        else if (e.type == ConfigureNotify && e.xconfigure.window == win_) {
             glass_.moved();
             if (e.xconfigure.width != w_ || e.xconfigure.height != h_) { w_ = e.xconfigure.width; h_ = e.xconfigure.height; dirty_ = true; }
         } else if (e.type == PropertyNotify && nigor_appearance::changed(dpy_, e)) { loadTheme(); dirty_ = true; }

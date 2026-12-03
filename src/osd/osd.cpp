@@ -12,7 +12,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include "text.h"
 
 #include <algorithm>
@@ -183,12 +183,10 @@ int main(int argc, char** argv) {
     const unsigned long cOutline = ember::color(dpy, t.outline), cRaised = ember::color(dpy, t.raised),
         cSheen = ember::color(dpy, t.sheen), cAccent = ember::color(dpy, t.accent), cText = ember::color(dpy, t.text),
         cSunken = ember::color(dpy, t.sunken);
-    unsigned long cDim = ember::color(dpy, t.textDim);
-    nigor_liquid::Panel glass;   // o vidro do menu Iniciar (lido antes de mapear)
-    glass.open(dpy, DefaultScreen(dpy), x, y, w, h, r2);
-    if (glass.on) cDim = ember::color(dpy, glass.g.dim.c_str());
+    nigor_liquid::LiveWindowGlass glass{"osd"};
     auto paint = [&] {
-        if (!glass.paint(dpy, buf, gc)) {
+        const unsigned long cDim = ember::color(dpy, glass.dim(t.textDim));
+        if (!glass.paint(dpy, buf, gc, w, h)) {
             ember::rounded(dpy, buf, gc, 0, 0, w, h, r2, cOutline);
             ember::rounded(dpy, buf, gc, 1, 1, w - 2, h - 2, r2 - 1, cRaised);
             XSetForeground(dpy, gc, cSheen);
@@ -215,6 +213,7 @@ int main(int argc, char** argv) {
         while (XPending(dpy)) {
             XEvent e;
             XNextEvent(dpy, &e);
+            glass.event(e);
             if (e.type == Expose && e.xexpose.count == 0) paint();
             if (e.type == ButtonPress || e.type == SelectionClear) open = false;
             if (e.type == PropertyNotify && e.xproperty.atom == prop && e.xproperty.state == PropertyNewValue) {
@@ -226,7 +225,8 @@ int main(int argc, char** argv) {
             }
         }
         pollfd p{ConnectionNumber(dpy), POLLIN, 0};
-        poll(&p, 1, 100);
+        if (glass.due(dpy, win, r2)) paint();
+        poll(&p, 1, glass.wait() < 0 ? 100 : std::min(100, glass.wait()));
     }
     XCloseDisplay(dpy);
     return 0;

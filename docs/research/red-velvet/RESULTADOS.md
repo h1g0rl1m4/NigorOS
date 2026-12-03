@@ -49,8 +49,18 @@ Em duas amostras de 10 s, o processo do ambiente de trabalho usou 0,10 % de CPU 
 
 A bateria de build passou 25 conjuntos de autotestes, todos com zero falhas.
 
-## Aplicação local e pendentes
+## Aplicação local na primeira fase
 
 Os ícones e os atalhos de Ficheiros e Centro de Aplicações foram instalados na conta. A instalação de binários e da configuração em `/nigor` está bloqueada por `NoNewPrivs=1` no executor. O procedimento com cópias anteriores está no [guia de instalação](../../../INSTALL.md).
 
 Faltam a validação da instalação gráfica física, a verificação de dois monitores físicos, a extensão do vidro dinâmico aos restantes painéis, a revisão dos ícones secundários e a validação do ecrã de arranque. A leitura das janelas abaixo do painel ainda não reproduz todos os efeitos pós-composição do picom, como sombras externas ou a opacidade adicional de uma regra do compositor.
+
+## Validação posterior na sessão física
+
+- Os binários atualizados foram instalados em `/nigor` com cópias anteriores. No ecrã eDP de 1920 × 1080 e picom/GLX verificou-se a alternância entre Dock e barra tradicional na mesma janela. O ensaio repôs a preferência de origem.
+- A alteração de cor numa janela de teste por trás da Dock mudou 5 581 píxeis no pixmap Composite da barra e 5 349 numa região de 150 × 45 do ecrã físico. O novo motor ignora danos quando a região da janela de fundo fica completamente fora do painel.
+- Numa amostra de 10 s da sessão física em uso, com GLX, a barra registou 3,60 % de um núcleo e 26 676 kB de RSS. O Xorg registou 4,70 % e o picom 0,60 % de um núcleo. A amostra inclui a restante atividade da sessão. Os FPS e a latência de apresentação continuam por medir.
+- No Xephyr, a amostra dos pixmaps Composite confirmou a atualização no som e na rede, na visão geral, nas notificações e no centro de controlo, na bandeja e no histórico da área de transferência, nas baterias, no indicador de brilho, nos avisos breves e nos dois painéis de segurança. Alt+Tab abriu o alternador e mudou o foco ao largar Alt.
+- Super+E abriu o Ficheiros na sessão física. A extração do RAR de teste do libarchive passou pelo menu de contexto e o conteúdo foi conferido byte a byte. [Arquivo de teste do libarchive](https://github.com/libarchive/libarchive/blob/master/libarchive/test/test_read_format_rar.rar.uu)
+- Terminal, Navegador do NigorOS e Centro de Segurança receberam ícones próprios, com 24 exportações e versões óticas para 16 e 20 px. [Comparação dos ícones](validacao/icones-adicionais.png)
+- O sistema confirmou o arranque e fecho do serviço Plymouth neste boot. A apresentação da animação continua por observar. O ensaio interativo do PAM terminou por limite de espera. A saída HDMI estava desligada. As decorações de janela e o greeter LightDM continuam fora do caminho de amostragem contínua. A substituição da bandeja, do servidor de notificações e do histórico em memória fica para a próxima sessão gráfica.

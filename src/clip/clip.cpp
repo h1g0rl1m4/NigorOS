@@ -16,7 +16,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include "text.h"
 
 #include <algorithm>
@@ -111,13 +111,14 @@ int main(int argc, char** argv) {
     struct Hit { int y, h, id; };
     std::vector<Hit> hits;
 
+    nigor_liquid::LiveWindowGlass glass{"clipboard"};
     auto closePopup = [&] {
         if (!popup) return;
         XUngrabPointer(dpy, CurrentTime); XUngrabKeyboard(dpy, CurrentTime);
+        glass.close();
         XDestroyWindow(dpy, popup); popup = None; XFlush(dpy);
     };
     const int rowH = small.height() + font.height() + 2 * s2;
-    nigor_liquid::Panel glass;   // o vidro do menu Iniciar (lido em showPopup antes de mapear)
     auto paint = [&] {
         if (!popup) return;
         hits.clear();
@@ -127,11 +128,11 @@ int main(int argc, char** argv) {
             XSetForeground(dpy, gc, ember::color(dpy, c));
             nigor_text::draw(dpy, buf, gc, f, x, top + f.ascent, nigor_text::fit(dpy, f, v, maxW));
         };
-        if (!glass.paint(dpy, buf, gc)) {
+        if (!glass.paint(dpy, buf, gc, pw, ph)) {
             fill(0, 0, pw, ph, t->outline, r2);
             fill(1, 1, pw - 2, ph - 2, t->surface, r2 - 1);
         }
-        const char* dim = glass.on ? glass.g.dim.c_str() : t->textDim;
+        const char* dim = glass.dim(t->textDim);
         int y = s3;
         txt(s4, y, bold, t->text, "Área de transferência", pw);
         if (!hist.empty()) {
@@ -143,7 +144,7 @@ int main(int argc, char** argv) {
         y += bold.height() + s3;
         if (hist.empty()) txt(s4, y, font, dim, "Ainda não copiou texto nesta sessão.", pw - 2 * s4);
         for (int i = 0; i < (int)hist.size() && y + rowH <= ph - s3; ++i) {
-            if (i == sel || !glass.on) fill(s3, y, pw - 2 * s3, rowH, i == sel ? t->raised : t->surface, r1);
+            if (i == sel || !glass.panel.on) fill(s3, y, pw - 2 * s3, rowH, i == sel ? t->raised : t->surface, r1);
             if (i == sel) fill(s3, y + s1, 3, rowH - 2 * s1, t->accent);
             const std::string kind = hist[i].find('\n') != std::string::npos ? "texto · várias linhas" : "texto";
             txt(s4 + 4, y + s2, small, dim, i == 0 && hist[0] == serving ? kind + " · atual" : kind, pw - 2 * s4);
@@ -173,7 +174,6 @@ int main(int argc, char** argv) {
         XSetWindowAttributes a{};
         a.override_redirect = True;
         a.event_mask = ExposureMask | ButtonPressMask | KeyPressMask;
-        glass.open(dpy, DefaultScreen(dpy), x, y, pw, ph, r2);
         popup = XCreateWindow(dpy, root, x, y, pw, ph, 0, CopyFromParent, InputOutput, CopyFromParent, CWOverrideRedirect | CWEventMask, &a);
         XClassHint hint{const_cast<char*>("nigor-clip"), const_cast<char*>("NigorClip")};
         XSetClassHint(dpy, popup, &hint);
@@ -188,6 +188,7 @@ int main(int argc, char** argv) {
         while (XPending(dpy)) {
             XEvent e;
             XNextEvent(dpy, &e);
+            if (popup) glass.event(e);
             if (e.type == fixEv + XFixesSelectionNotify) {
                 auto* n = reinterpret_cast<XFixesSelectionNotifyEvent*>(&e);
                 if (n->owner != ctl && n->owner != None) XConvertSelection(dpy, aClip, aTargets, aProp, ctl, n->selection_timestamp);
@@ -244,7 +245,8 @@ int main(int argc, char** argv) {
             } else if (nigor_appearance::changed(dpy, e)) { t = &tokens(light()); paint(); }
         }
         pollfd p{ConnectionNumber(dpy), POLLIN, 0};
-        if (poll(&p, 1, -1) < 0) break;
+        if (popup && glass.due(dpy, popup, r2)) paint();
+        if (poll(&p, 1, popup ? glass.wait() : -1) < 0) break;
         if (p.revents & (POLLHUP | POLLERR)) break;
     }
     return 0;

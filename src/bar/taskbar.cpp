@@ -30,7 +30,7 @@
 #include "text.h"
 #include "glass.h"
 #include "mpris.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include "audio_client.h"
 #include "mixer_anchor.h"
 #include "volume_flow_icons.h"
@@ -119,6 +119,8 @@ nigor_liquid::Glass gLiquid;         // cápsula das aplicações
 nigor_liquid::Glass gLiquidStatus;   // cápsula do estado (relógio, som, rede...)
 nigor_dock::Capsules gCaps{};        // onde estão as duas cápsulas na janela da barra
 int gLiquidX = -1, gLiquidStatusX = -1;   // x com que cada vidro foi construído
+nigor_liquid::Backdrop gDockScene, gStatusScene;
+bool gDockSceneStarted = false;
 bool gLiquidStale = true;              // papel de parede, tamanho ou tema mudaram
 double gPointerX = -1e9, gPointerY = -1e9;   // brilho do rebordo junto ao ponteiro
 // Spotlight: a gota de vidro sob a janela ativa (desliza com mola) e o feixe do ponteiro.
@@ -1734,14 +1736,22 @@ void drawBar() {
 
     // ---- 4. fundo de cada cápsula ----
     if (gSurf.liquid) {
-        // Cada cápsula refrata o papel de parede que tem por trás (refeita só quando muda de
-        // sítio, de tamanho ou de papel de parede). A superfície do componente Spotlight.
+        // Cada cápsula amostra apenas a sua região e exclui a janela da barra.
+        if (!gDockSceneStarted) {
+            gDockScene.start(dpy, scr, barWin, false);
+            gStatusScene.start(dpy, scr, barWin, false);
+            gDockSceneStarted = true;
+        }
         const int wy = barY + (barPos == "top" ? 0 : screenH - barH);
         const int wx = barX + (barPos == "right" ? screenW - barH : 0);
-        auto glass = [&](nigor_liquid::Glass& g, int& builtX, int pos, int length) {
+        auto glass = [&](nigor_liquid::Backdrop& scene, nigor_liquid::Glass& g, int& builtX, int pos, int length) {
             const int w = vertical ? barH : length, h = vertical ? length : barH;
+            const int x = vertical ? wx : barX + pos, y = vertical ? barY + pos : wy;
+            scene.move(x, y, w, h);
             if (w <= 0 || h <= 0) { g = {}; return; }
-            if (!gLiquidStale && g.w == w && g.h == h && builtX == pos) return;
+            const auto& theme = nigor_appearance::tokens(nigor_appearance::light());
+            auto back = scene.sample(theme, 1);
+            if (back.px.empty() && !gLiquidStale && g.w == w && g.h == h && builtX == pos) return;
             auto lp = nigor_liquid::preset(traditionalBar ? nigor_liquid::Material::Thick :
                                                             nigor_liquid::Material::Spotlight);
             lp.inset = traditionalBar && dockShadow ? 1 : m;
@@ -1762,8 +1772,7 @@ void drawBar() {
                 lp.alphaFloor = dockOpacity < 0 ? .66 : dockOpacity / 100.0;
                 lp.saturation = 1 + .5 * dockGlassIntensity;
             }
-            auto back = nigor_liquid::wallpaper(dpy, scr, vertical ? wx : barX + pos,
-                                                vertical ? barY + pos : wy, w, h);
+            if (back.px.empty()) back = nigor_liquid::wallpaper(dpy, scr, x, y, w, h);
             if (back.px.empty()) back = {w, h, std::vector<uint32_t>((size_t)w * h, pixelToRgb(cBg))};
             auto tokens = nigor_appearance::tokens(nigor_appearance::light());
             if (!lp.tintOverride.empty()) tokens.bg = lp.tintOverride.c_str();
@@ -1774,11 +1783,13 @@ void drawBar() {
             builtX = pos;
         };
         if (traditionalBar) {
-            glass(gLiquid, gLiquidX, 0, axisLen);
+            glass(gDockScene, gLiquid, gLiquidX, 0, axisLen);
+            if (gLiquidStatus.ready()) gStatusScene.pause();
+            gStatusScene.move(0, 0, 0, 0);
             gLiquidStatus = {};
         } else {
-            glass(gLiquid, gLiquidX, gCaps.appsX, gCaps.appsW);
-            glass(gLiquidStatus, gLiquidStatusX, gCaps.statusX, gCaps.statusW);
+            glass(gDockScene, gLiquid, gLiquidX, gCaps.appsX, gCaps.appsW);
+            glass(gStatusScene, gLiquidStatus, gLiquidStatusX, gCaps.statusX, gCaps.statusW);
         }
         gLiquidStale = false;
         if (gLiquid.ready()) cMuted = hexColor(gLiquid.dim.c_str(), cText);
@@ -3540,7 +3551,9 @@ int main(int argc, char** argv) {
         while (XPending(dpy)) {
             XEvent ev;
             XNextEvent(dpy, &ev);
-            if (dockDrop.event(ev) || groupListEvent(ev)) continue;
+            const bool dockDamage = gDockScene.event(ev);
+            const bool statusDamage = gStatusScene.event(ev);
+            if (dockDamage || statusDamage || dockDrop.event(ev) || groupListEvent(ev)) continue;
             if (tipEvent(ev)) continue;
             if (nigor_appearance::changed(dpy,ev)) reloadFlag = 1;
             if (ev.type == PropertyNotify && ev.xproperty.window == RootWindow(dpy, scr) &&
@@ -3823,6 +3836,9 @@ int main(int argc, char** argv) {
         // XRender transport has the same budget as the CPU rendering, even while the pointer floods X.
         const auto frameDue = lastDraw + std::chrono::milliseconds(dropMoving || dockPower > 0 ? 33 : 16);
         const auto frameNow = std::chrono::steady_clock::now();
+        const int dockWait = gSurf.liquid && !barHidden() ? gDockScene.wait() : -1;
+        const int statusWait = gSurf.liquid && !barHidden() && !traditionalBar ? gStatusScene.wait() : -1;
+        if (dockWait == 0 || statusWait == 0) dirty = true;
         if (dirty && frameNow >= frameDue) {
             dirty = false;
             lastDraw = frameNow;
@@ -3837,11 +3853,13 @@ int main(int argc, char** argv) {
         // Acordar só o necessário: escondida, espreita a borda a cada 100 ms; visível,
         // o rato a sair da barra (LeaveNotify) acorda o ciclo e o temporizador de 150 ms
         // corre a 50 ms; parada, 500 ms chegam para o relógio e as leituras.
-        const int wakeMs = dirty ? std::max(1, (int)std::chrono::ceil<std::chrono::milliseconds>(
+        int wakeMs = dirty ? std::max(1, (int)std::chrono::ceil<std::chrono::milliseconds>(
                             frameDue - std::chrono::steady_clock::now()).count())
                          : dropMoving ? 16
                          : tipActive() || (autoHide && autoHideAwayTiming) || !launching.empty() ? 50
                          : autoHide && barHidden() ? 100 : 500;
+        if (!dirty && dockWait > 0) wakeMs = std::min(wakeMs, dockWait);
+        if (!dirty && statusWait > 0) wakeMs = std::min(wakeMs, statusWait);
         audio.wait(fd, wakeMs);
         if (std::chrono::steady_clock::now() > deadline) {
             blitFree();

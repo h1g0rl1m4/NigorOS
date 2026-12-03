@@ -10,8 +10,8 @@ Atualizado a 3/12/2026; o estado pormenorizado está em [docs/PROJECT-STATUS.md]
 | Prio. | Item | Estado | Validado em | Falta |
 |---|---|---|---|---|
 | P0 | Documentação e GitHub a refletir o estado real | NECESSITA DE VALIDAÇÃO | Guias do repositório | confirmar sincronização |
-| P0 | Vidro dinâmico | EM DESENVOLVIMENTO | Menu no Xephyr com XRender | alargar a outros componentes e validar a sessão física |
-| P1 | Dois estilos da barra | NECESSITA DE VALIDAÇÃO | Xephyr, alternância em tempo real e persistência | instalação e teste físico |
+| P0 | Vidro dinâmico | EM DESENVOLVIMENTO | Menu e painéis em XRender, Dock no ecrã físico com GLX | validar as restantes superfícies em GLX e dois monitores |
+| P1 | Dois estilos da barra | NECESSITA DE VALIDAÇÃO | Xephyr, alternância em tempo real e persistência, Dock instalada | ensaiar o modo tradicional e a troca de estilo também no ecrã físico |
 | P1 | Som: estabilidade (reprodução longa, dispositivos) | NECESSITA DE VALIDAÇÃO | reconstrução igual ao binário; Xephyr (demo) | ensaio prolongado na sessão real |
 | P1 | Rede e Wi-Fi | NECESSITA DE VALIDAÇÃO | Xephyr (painel) | ligar/desligar/esquecer com hardware real |
 | P1 | Definições reorganizadas; barra de título própria | PENDENTE | — | categorias pedidas; cada opção com efeito real |
@@ -34,9 +34,9 @@ Atualizado a 3/12/2026; o estado pormenorizado está em [docs/PROJECT-STATUS.md]
 | Index em tempo real (inotify, exclusões) | CONCLUÍDO | autotestes; teste real na pasta pessoal |
 | Liquid Glass em lente (toda a interface) | CONCLUÍDO (Xephyr) / NECESSITA DE VALIDAÇÃO (bandeja, Super+V e barras de título: no próximo login) | autotestes; Xephyr; sessão real (barra, notificações) |
 | Spotlight (gota e luz da barra), fiel ao original | CONCLUÍDO | autotestes; Xephyr |
-| Ficheiros: menu de contexto, F2, extrair/comprimir, Ctrl+Z, arrastar, progresso | CONCLUÍDO | autotestes; Xephyr com rato |
-| Aplicações Windows sem o disco Z: | CONCLUÍDO (EXE) / NECESSITA DE VALIDAÇÃO (MSI) | Bloco de Notas do Wine |
+| Ficheiros: menu de contexto, F2, extrair/comprimir, Ctrl+Z, arrastar, progresso | CONCLUÍDO | autotestes, RAR real no Xephyr e Super+E na sessão física |
+| Aplicações Windows sem o disco Z: e inspeção CyberSafe | CONCLUÍDO (EXE/MSI pelo launcher) | Wine real e CyberSafe 0.2.4-5 instalados |
 | Captura de ecrã (zona inclinada/transparente corrigida) | CONCLUÍDO | autotestes; Xephyr; sessão real |
-| Arranque gráfico (Plymouth) | NECESSITA DE VALIDAÇÃO | edições verificadas em cópias; falta arrancar |
+| Arranque gráfico (Plymouth) | NECESSITA DE VALIDAÇÃO | serviços de arranque e fecho concluídos; falta observar a animação |
 | Ecrã de bloqueio | NECESSITA DE VALIDAÇÃO | autotestes; falta PAM com palavra-passe real |
 | Calculadora | BLOQUEADO | código-fonte perdido; só o binário |

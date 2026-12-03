@@ -18,7 +18,7 @@
 
 #include "appearance.h"
 #include "ember.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include "text.h"
 #include "mixer_anchor.h"
 #undef Status
@@ -141,15 +141,7 @@ Summary summarize(const std::optional<cs::AsyncPoller::Snapshot>& snap) {
 
 // Desenha (paint) ou só mede; devolve a altura usada. Uma só função para as duas
 // coisas, para a janela ter sempre o tamanho do que desenha.
-// O vidro do menu Iniciar sobre o papel de parede (o painel muda de altura com o estado).
-nigor_liquid::Panel glass;
-int glassW = 0, glassH = 0;
-void ensureGlass() {
-    if (W == glassW && H == glassH) return;
-    glassW = W; glassH = H;
-    glass.open(dpy, DefaultScreen(dpy), winX, winY, W, H, nigor_appearance::r2, true);
-    cDim = ember::color(dpy, glass.on ? glass.g.dim.c_str() : nigor_appearance::tokens(nigor_appearance::light()).textDim);
-}
+nigor_liquid::LiveWindowGlass glass{"security"};
 
 int render(Drawable d, const std::optional<cs::AsyncPoller::Snapshot>& snap, bool paint) {
     using namespace nigor_appearance;
@@ -169,7 +161,7 @@ int render(Drawable d, const std::optional<cs::AsyncPoller::Snapshot>& snap, boo
         XDrawLine(dpy, d, gc, x1, y1, x2, y2);
     };
 
-    if (!paint || !glass.paint(dpy, d, gc)) fill(0, 0, W, 4096, r0, cBg);
+    if (!paint || !glass.paint(dpy, d, gc, W, H)) fill(0, 0, W, 4096, r0, cBg);
     // A fita no topo: corpo no acento, fio especular por cima.
     fill(0, 0, W, 3, r0, cAccentFill);
     line(0, 0, W - 1, 0, cAccent);
@@ -358,7 +350,8 @@ void draw() {
         XMoveResizeWindow(dpy, win, winX, winY, static_cast<unsigned>(W), static_cast<unsigned>(H));
         reshape();
     }
-    ensureGlass();
+    if (glass.due(dpy, win, nigor_appearance::r2))
+        cDim = ember::color(dpy, glass.dim(nigor_appearance::tokens(nigor_appearance::light()).textDim));
     const Pixmap buf = XCreatePixmap(dpy, win, static_cast<unsigned>(W), static_cast<unsigned>(H),
                                      static_cast<unsigned>(DefaultDepth(dpy, DefaultScreen(dpy))));
     render(buf, snap, true);
@@ -384,6 +377,7 @@ int hit(int x, int y) {
 }
 
 void handle(XEvent& e) {
+    glass.event(e);
     switch (e.type) {
         case Expose: if (e.xexpose.count == 0) dirty = true; break;
         case ButtonPress:
@@ -531,9 +525,13 @@ int run(int argc, char** argv) {
     while (running) {
         while (running && XPending(dpy)) { XNextEvent(dpy, &e); handle(e); }
         if (!running) break;
+        if (glass.due(dpy, win, nigor_appearance::r2)) {
+            cDim = ember::color(dpy, glass.dim(nigor_appearance::tokens(nigor_appearance::light()).textDim));
+            dirty = true;
+        }
         if (dirty) draw();
         pollfd fds[2] = {{ConnectionNumber(dpy), POLLIN, 0}, {wakePipe[0], POLLIN, 0}};
-        poll(fds, wakePipe[0] >= 0 ? 2 : 1, 250);
+        poll(fds, wakePipe[0] >= 0 ? 2 : 1, glass.wait() < 0 ? 250 : std::min(250, glass.wait()));
         if (wakePipe[0] >= 0 && (fds[1].revents & POLLIN)) {
             char b[64];
             while (read(wakePipe[0], b, sizeof b) > 0) {}
@@ -571,6 +569,13 @@ int selftest() {
     const cs::Status& st = *r.value;
     check(cs::engineText(st.engines.clamav) == "Não instalado" && cs::engineText(st.engines.native) == "Ativo",
           "motores pelo engineText do adaptador");
+    check(!st.clamavDatabaseVersion && !st.clamavPublishedAt, "versões antigas mantêm a data das assinaturas desconhecida");
+    const auto novo = cs::parseStatus(
+        R"({"version":1,"engines":{"clamav":"degraded"},"engineReasons":{"clamav":"definitions-stale"},)"
+        R"("definitions":{"clamav":{"databaseVersion":"28182","publishedAt":"2026-11-13T00:00:00Z"}}})");
+    check(novo.ok() && cs::engineText(novo.value->engines.clamav) == "Assinaturas desatualizadas" &&
+          novo.value->clamavDatabaseVersion == "28182" && novo.value->clamavPublishedAt == "2026-11-13T00:00:00Z",
+          "aviso e metadados da base ClamAV no contrato atualizado");
     check(sec::headline(st) == "Monitorização desligada" && sec::tone(r) == Tone::Bad, "monitorização desligada é má");
     check(sec::scanCounts(*st.latestScan) == "4 analisados · 0 falhas · 4 inconclusivos · 0 ameaças", "contagens");
     check(!st.latestScan->clean() && sec::scanTone(*st.latestScan) == Tone::Warn, "inconclusivo não é limpo");

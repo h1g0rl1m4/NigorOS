@@ -13,7 +13,7 @@
 #include <X11/extensions/Xrender.h>
 #include <X11/extensions/shape.h>
 #include "ember.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include "text.h"
 
 #include <algorithm>
@@ -228,15 +228,10 @@ void drawIcon(Picture dst, const Item& it, int x, int y, int size, Drawable d, G
     XFreePixmap(dpy, pm);
 }
 
-// O vidro do menu Iniciar (lido antes de mapear a janela).
-nigor_liquid::Panel gGlass;
-void openGlass(int x, int y) {
-    gGlass.open(dpy, scr, x, y, lay.width, lay.height, nigor_appearance::r2);
-    if (gGlass.on) cMuted = ember::color(dpy, gGlass.g.dim.c_str());
-}
+nigor_liquid::LiveWindowGlass gGlass{"switcher"};
 // Painel de laca: contorno, superfície e o fio de luz no topo (ou o vidro líquido).
 void panel(Drawable d, GC gc) {
-    if (gGlass.paint(dpy, d, gc)) return;
+    if (gGlass.paint(dpy, d, gc, lay.width, lay.height)) return;
     XSetForeground(dpy, gc, cOutline);
     XFillRectangle(dpy, d, gc, 0, 0, lay.width, lay.height);
     ember::rounded(dpy, d, gc, 1, 1, lay.width - 2, lay.height - 2, nigor_appearance::r2 - 1, cPanel);
@@ -465,7 +460,6 @@ int workspaces() {
     sa.override_redirect = True;
     sa.background_pixel = cPanel;
     sa.event_mask = KeyPressMask | ButtonPressMask | ExposureMask;
-    openGlass(mon.x + (mon.w - lay.width) / 2, mon.y + (mon.h - lay.height) / 2);
     Window win = XCreateWindow(dpy, root, mon.x + (mon.w - lay.width) / 2, mon.y + (mon.h - lay.height) / 2,
                                lay.width, lay.height, 0, CopyFromParent, InputOutput, CopyFromParent,
                                CWOverrideRedirect | CWBackPixel | CWEventMask, &sa);
@@ -558,14 +552,23 @@ int workspaces() {
     GC gc = XCreateGC(dpy, win, 0, nullptr);
     bool dirty = true;
     for (;;) {
+        if (gGlass.due(dpy, win, nigor_appearance::r2)) {
+            cMuted = ember::color(dpy, gGlass.dim(nigor_appearance::tokens(nigor_appearance::light()).textDim));
+            dirty = true;
+        }
         if (dirty && !XPending(dpy)) {
             paint(buf);
             XCopyArea(dpy, buf, win, gc, 0, 0, lay.width, lay.height, 0, 0);
             XFlush(dpy);
             dirty = false;
         }
+        if (gGlass.wait() >= 0 && !XPending(dpy)) {
+            pollfd fd{ConnectionNumber(dpy), POLLIN, 0};
+            if (poll(&fd, 1, gGlass.wait()) <= 0) continue;
+        }
         XEvent ev;
         XNextEvent(dpy, &ev);
+        gGlass.event(ev);
         if (ev.type == Expose) dirty = true;
         else if (ev.type == KeyPress) {
             const KeySym ks = XLookupKeysym(&ev.xkey, 0);
@@ -649,7 +652,6 @@ int main(int argc, char** argv) {
     sa.override_redirect = True;
     sa.background_pixel = cPanel;
     sa.event_mask = KeyPressMask | KeyReleaseMask | ButtonPressMask | ExposureMask;
-    openGlass(sideways ? mon.x + (mon.w - lay.width) / 2 : mon.x + 12, mon.y + (mon.h - lay.height) / 2);
     Window win = XCreateWindow(dpy, root, sideways ? mon.x + (mon.w - lay.width) / 2 : mon.x + 12,
                                mon.y + (mon.h - lay.height) / 2, lay.width, lay.height, 0,
                                CopyFromParent, InputOutput, CopyFromParent,
@@ -684,6 +686,10 @@ int main(int argc, char** argv) {
     double pos = sel;          // posição mostrada no álbum; desliza até `sel`
     Time lastWheel = 0;
     for (;;) {
+        if (gGlass.due(dpy, win, nigor_appearance::r2)) {
+            cMuted = ember::color(dpy, gGlass.dim(nigor_appearance::tokens(nigor_appearance::light()).textDim));
+            dirty = true;
+        }
         if (dirty && !XPending(dpy)) {
             drawAlbum(buf, pos);
             XCopyArea(dpy, buf, win, gc, 0, 0, lay.width, lay.height, 0, 0);
@@ -693,15 +699,20 @@ int main(int argc, char** argv) {
         // A deslizar: um quadro a cada ~16 ms sem ficar preso à espera de eventos.
         if (pos != sel && !XPending(dpy)) {
             pollfd fd{ConnectionNumber(dpy), POLLIN, 0};
-            if (poll(&fd, 1, 16) == 0) {
+            if (poll(&fd, 1, gGlass.wait() < 0 ? 16 : std::min(16, gGlass.wait())) == 0) {
                 pos += (sel - pos) * 0.3;
                 if (std::fabs(sel - pos) < 0.02) pos = sel;
                 dirty = true;
                 continue;
             }
         }
+        if (gGlass.wait() >= 0 && !XPending(dpy)) {
+            pollfd fd{ConnectionNumber(dpy), POLLIN, 0};
+            if (poll(&fd, 1, gGlass.wait()) <= 0) continue;
+        }
         XEvent ev;
         XNextEvent(dpy, &ev);
+        gGlass.event(ev);
         if (ev.type == Expose) {
             dirty = true;
         } else if (ev.type == KeyPress) {

@@ -16,7 +16,7 @@
 
 #include "appearance.h"
 #include "ember.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include "mixer_anchor.h"
 #include "text.h"
 
@@ -256,11 +256,10 @@ int panel(const mixer_anchor::Anchor& anchor) {
     XFreePixmap(dpy, mask);
 
     const GC gc = XCreateGC(dpy, win, 0, nullptr);
-    nigor_liquid::Panel glass;   // o vidro do menu Iniciar (lido antes de mapear)
-    glass.open(dpy, DefaultScreen(dpy), x, y, w, h, r2);
-    const char* dim = glass.on ? glass.g.dim.c_str() : t.textDim;
+    nigor_liquid::LiveWindowGlass glass{"power"};
     auto paint = [&] {
-        if (!glass.paint(dpy, win, gc)) {
+        const char* dim = glass.dim(t.textDim);
+        if (!glass.paint(dpy, win, gc, w, h)) {
             ember::rounded(dpy, win, gc, 0, 0, w, h, r2, ember::color(dpy, t.outline));
             ember::rounded(dpy, win, gc, 1, 1, w - 2, h - 2, r2 - 1, ember::color(dpy, t.surface));
         }
@@ -298,8 +297,14 @@ int panel(const mixer_anchor::Anchor& anchor) {
                                            None, None, CurrentTime) != GrabSuccess; ++i) usleep(20000);
     XGrabKeyboard(dpy, win, True, GrabModeAsync, GrabModeAsync, CurrentTime);
     for (;;) {
+        if (glass.due(dpy, win, r2)) paint();
+        if (glass.wait() >= 0 && !XPending(dpy)) {
+            pollfd fd{ConnectionNumber(dpy), POLLIN, 0};
+            if (poll(&fd, 1, glass.wait()) <= 0) continue;
+        }
         XEvent e;
         XNextEvent(dpy, &e);
+        glass.event(e);
         if (e.type == Expose && e.xexpose.count == 0) paint();
         else if (e.type == KeyPress && XLookupKeysym(&e.xkey, 0) == XK_Escape) break;
         else if (e.type == ButtonPress &&

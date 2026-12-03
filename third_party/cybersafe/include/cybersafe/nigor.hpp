@@ -182,7 +182,11 @@ class JsonParser {
 
 // ───────────────────────────── Tipos ─────────────────────────────
 enum class EngineState { Active, Degraded, Unavailable, Error, Unknown };
-enum class EngineReason { None, NotInstalled, NoDefinitions, ExecFailed, Starting };
+enum class EngineReason {
+  None, NotInstalled, NoDefinitions, ExecFailed, Starting, DefinitionsUnreadable,
+  DefinitionsIncomplete, DefinitionsAgeUnknown, DefinitionsStale, LoadFailed,
+  Timeout, TerminationUnconfirmed
+};
 enum class ProtectionStatus { Safe, Attention, Critical, Degraded, Unknown };
 enum class ScanStatus { Completed, Cancelled, Failed, Unknown };
 
@@ -211,6 +215,7 @@ struct Status {
   std::optional<bool> preventionConfirmed;
   std::optional<int64_t> queueDepth, monitoredRootCount;
   Engines engines;
+  std::optional<std::string> clamavDatabaseVersion, clamavPublishedAt;
   std::optional<ScanSummary> latestScan;
   std::vector<ScanSummary> history;
   std::vector<Alert> alerts;
@@ -258,6 +263,13 @@ inline EngineReason engineReason(const Json* j) {
   if (*s == "no-definitions") return EngineReason::NoDefinitions;
   if (*s == "exec-failed") return EngineReason::ExecFailed;
   if (*s == "starting") return EngineReason::Starting;
+  if (*s == "definitions-unreadable") return EngineReason::DefinitionsUnreadable;
+  if (*s == "definitions-incomplete") return EngineReason::DefinitionsIncomplete;
+  if (*s == "definitions-age-unknown") return EngineReason::DefinitionsAgeUnknown;
+  if (*s == "definitions-stale") return EngineReason::DefinitionsStale;
+  if (*s == "load-failed") return EngineReason::LoadFailed;
+  if (*s == "timeout") return EngineReason::Timeout;
+  if (*s == "termination-unconfirmed") return EngineReason::TerminationUnconfirmed;
   return EngineReason::None;
 }
 inline std::optional<int64_t> count(const Json* j) {
@@ -313,6 +325,12 @@ inline Result<Status> parseStatus(std::string_view text) {
     e.reason = detail::engineReason(reasons ? reasons->get(key) : nullptr);
   };
   fill(s.engines.clamav, "clamav"); fill(s.engines.yara, "yara"); fill(s.engines.hashDb, "hashDb"); fill(s.engines.native, "native");
+  if (auto* definitions = json->get("definitions")) {
+    if (auto* clamav = definitions->get("clamav")) {
+      s.clamavDatabaseVersion = detail::str(clamav->get("databaseVersion"));
+      s.clamavPublishedAt = detail::str(clamav->get("publishedAt"));
+    }
+  }
   if (auto* ls = json->get("latestScan"); ls && !ls->is_null()) s.latestScan = detail::scan(*ls);
   if (auto* h = json->get("history"); h && h->arr()) for (auto& e : *h->arr()) s.history.push_back(detail::scan(e));
   if (auto* a = json->get("alerts"); a && a->arr()) {
@@ -581,6 +599,13 @@ inline const char* toText(EngineReason r) {
     case EngineReason::NoDefinitions: return "Sem bases de assinaturas";
     case EngineReason::ExecFailed: return "Erro ao executar";
     case EngineReason::Starting: return "A verificar";
+    case EngineReason::DefinitionsUnreadable: return "Sem acesso às assinaturas";
+    case EngineReason::DefinitionsIncomplete: return "Base de assinaturas incompleta";
+    case EngineReason::DefinitionsAgeUnknown: return "Idade das assinaturas desconhecida";
+    case EngineReason::DefinitionsStale: return "Assinaturas desatualizadas";
+    case EngineReason::LoadFailed: return "Falha ao carregar as assinaturas";
+    case EngineReason::Timeout: return "Tempo limite excedido";
+    case EngineReason::TerminationUnconfirmed: return "Encerramento do motor por confirmar";
     default: return "";
   }
 }

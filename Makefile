@@ -14,7 +14,7 @@ XFT_C    := $(shell pkg-config --cflags xft)
 XFT_L    := $(shell pkg-config --libs xft)
 UI       := $(wildcard src/ui/*.h)
 NET      := src/network/net_client.cpp src/network/nm_adapter.cpp
-# CyberSafe: adaptador oficial (third_party/cybersafe, cópia do pacote 0.2.4-2).
+# CyberSafe: adaptador oficial e proveniência em third_party/cybersafe.
 CYBERSAFE := -Ithird_party/cybersafe/include -pthread
 SEC_DEPS  := src/security/security_common.h third_party/cybersafe/include/cybersafe/nigor.hpp
 BINS     := $(addprefix $(OUT)/nigor-,wm desktop login switcher bar settings wobbly network security security-center menu toast tray display osd notify lock clip teclado widgets power capture files appcenter mixer index-watch)
@@ -28,40 +28,40 @@ $(OUT)/nigor-desktop: src/desktop/desktop.cpp $(UI)
 $(OUT)/nigor-login: src/login/main.cpp src/ui/appearance.h
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ -lX11 -lpam
 $(OUT)/nigor-switcher: src/switcher/switcher.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXrender $(XFT_L)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXrender $(XFT_L) -lXcomposite -lXdamage
 $(OUT)/nigor-settings: src/settings/settings.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lXrender -lXcomposite -lXdamage
 $(OUT)/nigor-wobbly: src/wobbly/wobbly.cpp src/ui/appearance.h
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ -lX11 -lXext -lXcomposite -lGL
 $(OUT)/nigor-bar: src/bar/taskbar.cpp src/bar/dock.h $(NET) $(UI) $(wildcard src/network/*.h) $(SEC_DEPS)
 	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(CYBERSAFE) $(XFT_C) $$(pkg-config --cflags libnm libpulse gio-2.0) \
-	    src/bar/taskbar.cpp $(NET) -o $@ $$(pkg-config --libs libnm libpulse gio-2.0 zlib libsystemd libturbojpeg) $(X11) -lXrender $(XFT_L)
+	    src/bar/taskbar.cpp $(NET) -o $@ $$(pkg-config --libs libnm libpulse gio-2.0 zlib libsystemd libturbojpeg) $(X11) -lXrender $(XFT_L) -lXcomposite -lXdamage
 # Painel de rede: o fonte reproduz o binário de 30/10 em texto e comportamento
 # (não byte a byte: as opções de compilação originais não são conhecidas).
 $(OUT)/nigor-network: src/network/network_panel.cpp $(NET) $(UI) $(wildcard src/network/*.h)
 	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/network $(XFT_C) $$(pkg-config --cflags libnm) \
-	    src/network/network_panel.cpp $(NET) -o $@ $$(pkg-config --libs libnm zlib) $(X11) $(XFT_L)
+	    src/network/network_panel.cpp $(NET) -o $@ $$(pkg-config --libs libnm zlib) $(X11) $(XFT_L) -lXcomposite -lXdamage -lXrender
 # Painel CyberSafe da barra (cybersafe::AsyncPoller sobre cybersafe-nigor-status).
 $(OUT)/nigor-security: src/security/security_panel.cpp $(SEC_DEPS) $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(CYBERSAFE) $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(CYBERSAFE) $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lXcomposite -lXdamage -lXrender
 # Centro de Segurança (adaptado de third_party/cybersafe/reference/security_center.cpp).
 $(OUT)/nigor-security-center: src/security/security_center.cpp $(SEC_DEPS) $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(CYBERSAFE) $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lz
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(CYBERSAFE) $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lz -lXcomposite -lXdamage -lXrender
 # Aviso curto (usado pelo Ctrl+C do terminal).
 $(OUT)/nigor-toast: src/toast/toast.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lXcomposite -lXdamage -lXrender
 # Indicador de volume/brilho das teclas do teclado.
 $(OUT)/nigor-osd: src/osd/osd.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lXcomposite -lXdamage -lXrender
 # Servidor de notificações (org.freedesktop.Notifications, sd-bus).
 $(OUT)/nigor-notify: src/notify/notify.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) $$(pkg-config --libs libsystemd)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) $$(pkg-config --libs libsystemd) -lXcomposite -lXdamage -lXrender
 # Ecrã de bloqueio (PAM).
 $(OUT)/nigor-lock: src/lock/lock.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lpam -lXrender -lz
 # Histórico da área de transferência (Super+V).
 $(OUT)/nigor-clip: src/clip/clip.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXfixes $(XFT_L)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXfixes $(XFT_L) -lXcomposite -lXdamage -lXrender
 # Teclado no ecrã (acessibilidade, XTest).
 $(OUT)/nigor-teclado: src/teclado/teclado.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXtst $(XFT_L)
@@ -70,10 +70,10 @@ $(OUT)/nigor-widgets: src/widgets/widgets.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 # Bandeja de sistema (programas em segundo plano, protocolo XEmbed).
 $(OUT)/nigor-tray: src/tray/tray.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lXcomposite -lXdamage -lXrender
 # Baterias: portátil e dispositivos sem fios (painel da barra e avisos).
 $(OUT)/nigor-power: src/power/power.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lXcomposite -lXdamage -lXrender
 # Menu Iniciar (pesquisa, fixados, todas as aplicações; ícones de src/ui/icon_image.h).
 $(OUT)/nigor-menu: src/menu/menu.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lz -lXrender -lXcomposite -lXdamage
@@ -92,7 +92,7 @@ $(OUT)/nigor-appcenter: src/appcenter/appcenter.cpp $(UI)
 # Painel de som (Mixer Flow). Reconstruído a partir de src/mixer/frontend.cpp: o resultado é
 # igual píxel a píxel ao binário de 30/10 (ensaio --demo no Xephyr, 2/12).
 $(OUT)/nigor-mixer: src/mixer/frontend.cpp $(wildcard src/mixer/*.h) $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/mixer $(XFT_C) $$(pkg-config --cflags libpulse) $< -o $@ $(XFT_L) $$(pkg-config --libs libpulse) -lX11 -lXext -lXrandr
+	$(CXX) $(CXXFLAGS) -Isrc/ui -Isrc/mixer $(XFT_C) $$(pkg-config --cflags libpulse) $< -o $@ $(XFT_L) $$(pkg-config --libs libpulse) -lX11 -lXext -lXrandr -lXcomposite -lXdamage -lXrender
 # Index em tempo real: inotify sobre a pasta pessoal, refaz o índice 2 s depois de mudar.
 $(OUT)/nigor-index-watch: src/index/watch.cpp
 	$(CXX) $(CXXFLAGS) $< -o $@

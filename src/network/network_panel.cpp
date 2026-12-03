@@ -41,7 +41,7 @@
 #include <vector>
 
 #include "../ui/ember.h"
-#include "../ui/liquid.h"
+#include "../ui/dynamic_glass.h"
 #include "ui_client.h"
 #include "ui_instance.h"
 #include "ui_live_client.h"
@@ -163,14 +163,13 @@ private:
 
     unsigned long ink(Color role) const { return colors_[role].pixel; }
     // O vidro do menu Iniciar sobre o papel de parede (a janela pode ser movida pelo WM).
-    nigor_liquid::Panel glass_;
-    int glassX_ = -1, glassY_ = -1;
+    nigor_liquid::LiveWindowGlass glass_{"network", true};
 
     // ---------------- primitivas de desenho ----------------
     void paint(Rect r, int radius, Color role) {
         // Com vidro, cartões, cursor e sombra são vidro tingido (translúcido); o resto é sólido.
-        if (glass_.on && glass_.g.w == width_ && glass_.g.h == height_ && nigor_liquid::cardAlpha(role) > 0) {
-            nigor_liquid::card(display_, pixmap_, gc_, glass_.g, r.x, r.y, r.w, r.h, radius,
+        if (glass_.panel.on && glass_.panel.g.w == width_ && glass_.panel.g.h == height_ && nigor_liquid::cardAlpha(role) > 0) {
+            nigor_liquid::card(display_, pixmap_, gc_, glass_.panel.g, r.x, r.y, r.w, r.h, radius,
                                nigor_glass::rgb(nigor_appearance::panel(nigor_appearance::light())[static_cast<std::size_t>(role)]),
                                nigor_liquid::cardAlpha(role));
             return;
@@ -534,16 +533,7 @@ private:
     void draw() {
         plan_.scrollOffset = clampScroll(plan_);
         controls_ = controlsFor(plan_, model_);
-        {
-            int rx = 0, ry = 0;
-            Window child = None;
-            XTranslateCoordinates(display_, window_, RootWindow(display_, screen_), 0, 0, &rx, &ry, &child);
-            if (rx != glassX_ || ry != glassY_ || glass_.w != width_ || glass_.h != height_) {
-                glass_.open(display_, screen_, rx, ry, width_, height_, nigor_appearance::r2, true);
-                glassX_ = rx; glassY_ = ry;
-            }
-        }
-        if (!glass_.paint(display_, pixmap_, gc_)) paint({0, 0, width_, height_}, 0, Color::Background);
+        if (!glass_.paint(display_, pixmap_, gc_, width_, height_)) paint({0, 0, width_, height_}, 0, Color::Background);
         drawHeader();
         drawStatus();
         drawBanner();
@@ -1012,17 +1002,19 @@ private:
         while (running_) {
             source_->tick();          // drena o eventfd do backend; sem isto o live nunca actualiza
             if (source_->takeChanged()) refresh();
+            if (glass_.due(display_, window_, nigor_appearance::r2)) dirty_ = true;
             if (dirty_) draw();
             const int xFd = ConnectionNumber(display_);
             const int serviceFd = source_->waitFd();
-            if (serviceFd >= 0 && !XPending(display_)) {
+            if (!XPending(display_)) {
                 std::array<pollfd, 2> descriptors {{pollfd {xFd, POLLIN, 0},
                                                  pollfd {serviceFd, POLLIN, 0}}};
-                ::poll(descriptors.data(), static_cast<nfds_t>(descriptors.size()), -1);
+                ::poll(descriptors.data(), static_cast<nfds_t>(descriptors.size()), glass_.wait());
                 continue;
             }
             XEvent event {};
             XNextEvent(display_, &event);
+            glass_.event(event);
             if(nigor_appearance::changed(display_,event)){reloadTheme();continue;}       // bloqueia: sem polling nem timers
             if (event.type == MotionNotify)
                 while (XPending(display_)) {
@@ -1044,9 +1036,11 @@ private:
                     }
                     break;
                 case ConfigureNotify:
-                    if (event.xconfigure.window == window_ &&
-                        (event.xconfigure.width != width_ || event.xconfigure.height != height_))
-                        resize(event.xconfigure.width, event.xconfigure.height);
+                    if (event.xconfigure.window == window_) {
+                        glass_.moved();
+                        if (event.xconfigure.width != width_ || event.xconfigure.height != height_)
+                            resize(event.xconfigure.width, event.xconfigure.height);
+                    }
                     break;
                 case ButtonPress: press(event.xbutton); break;
                 case MotionNotify: hover(event.xmotion.x, event.xmotion.y); break;

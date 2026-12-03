@@ -16,7 +16,7 @@
 
 #include "appearance.h"
 #include "ember.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include "mixer_anchor.h"
 #include "text.h"
 
@@ -75,19 +75,20 @@ void publishCount() {
     XFlush(dpy);
 }
 
-nigor_liquid::Panel glass;   // o vidro do menu Iniciar, lido em show() antes de mapear
+nigor_liquid::LiveWindowGlass glass{"tray"};
 void paint() {
     const Grid g = gridFor(static_cast<int>(icons.size()));
     if (!g.width) return;
     const auto& t = nigor_appearance::tokens(nigor_appearance::light());
     const GC gc = XCreateGC(dpy, panel, 0, nullptr);
-    if (!glass.paint(dpy, panel, gc)) {
+    if (!glass.paint(dpy, panel, gc, g.width, g.height)) {
+        XClearWindow(dpy, panel);
         XSetForeground(dpy, gc, ember::color(dpy, t.sheen));
         XDrawLine(dpy, panel, gc, nigor_appearance::r2, 0, g.width - nigor_appearance::r2 - 1, 0);
     }
     if (icons.empty()) {
         static nigor_text::Font font = nigor_text::open(dpy, 13);
-        XSetForeground(dpy, gc, ember::color(dpy, glass.on ? glass.g.dim.c_str() : t.textDim));
+        XSetForeground(dpy, gc, ember::color(dpy, glass.dim(t.textDim)));
         const int tw = nigor_text::width(dpy, font, kEmpty);
         nigor_text::draw(dpy, panel, gc, font, (g.width - tw) / 2, nigor_text::baseline(0, g.height, font), kEmpty);
     }
@@ -98,6 +99,7 @@ void layout() {
     const Grid g = gridFor(static_cast<int>(icons.size()));
     if (!g.width) return;
     XResizeWindow(dpy, panel, static_cast<unsigned>(g.width), static_cast<unsigned>(g.height));
+    glass.moved();
     for (size_t i = 0; i < icons.size(); ++i) {
         const int c = static_cast<int>(i) % kMaxColumns, r = static_cast<int>(i) / kMaxColumns;
         const int off = (kCell - kIcon) / 2 + nigor_appearance::s2;
@@ -116,6 +118,7 @@ void layout() {
 
 void hide() {
     if (!shown) return;
+    glass.close();
     XUnmapWindow(dpy, panel);
     shown = false;
     entered = false;
@@ -132,7 +135,6 @@ void show(const mixer_anchor::Anchor& anchor) {
         y = placed->y;
     }
     XMoveWindow(dpy, panel, x, y);
-    glass.open(dpy, DefaultScreen(dpy), x, y, g.width, g.height, nigor_appearance::r2);
     XMapRaised(dpy, panel);
     shown = true;
     entered = false;
@@ -206,8 +208,14 @@ int daemon() {
     publishCount();
 
     for (;;) {
+        if (shown && glass.due(dpy, panel, nigor_appearance::r2)) paint();
+        if (shown && glass.wait() >= 0 && !XPending(dpy)) {
+            pollfd fd{ConnectionNumber(dpy), POLLIN, 0};
+            if (poll(&fd, 1, glass.wait()) <= 0) continue;
+        }
         XEvent e;
         XNextEvent(dpy, &e);
+        if (shown) glass.event(e);
         switch (e.type) {
             case ClientMessage:
                 if (e.xclient.message_type == aOpcode && e.xclient.data.l[1] == 0)

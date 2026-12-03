@@ -6,7 +6,7 @@
 #include <memory>
 #include <chrono>
 #include "../ui/fluent.h"
-#include "../ui/liquid.h"
+#include "../ui/dynamic_glass.h"
 #include <poll.h>
 #include <X11/Xft/Xft.h>
 #include <X11/Xatom.h>
@@ -46,7 +46,7 @@ class Frontend {
     int viewportHeight=760,viewportOffset=0;
     std::optional<mixer_anchor::Anchor> origin;
     bool demo=false;
-    nigor_liquid::WindowGlass glass;   // o vidro do menu Iniciar sobre o papel de parede
+    nigor_liquid::LiveWindowGlass glass{"mixer", true};
     std::unique_ptr<mixer_live::AudioPort> audioPort;
     std::unique_ptr<mixer_live::Presenter> presenter;
     static int64_t nowMs(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
@@ -361,7 +361,8 @@ public:
                 audioPort->wait(ConnectionNumber(d),ms);continue;
             }
             if(glass.wait()>=0&&!XPending(d)){pollfd pf{ConnectionNumber(d),POLLIN,0};poll(&pf,1,glass.wait());continue;}
-            XEvent e{};XNextEvent(d,&e); // Blocking wait: zero polling/timer/idle redraw.
+            XEvent e{};XNextEvent(d,&e);
+            glass.event(e);
             if(e.type==MotionNotify) while(XPending(d)){
                 XEvent next{};XPeekEvent(d,&next);
                 if(next.type!=MotionNotify || next.xmotion.window!=w)break;
@@ -370,7 +371,7 @@ public:
             if(nigor_appearance::changed(d,e)){applyTheme();continue;}
             switch(e.type){
                 case Expose:dirty=true;break;
-                case ConfigureNotify:glass.moved();if(e.xconfigure.width!=width||e.xconfigure.height!=viewportHeight)resize(e.xconfigure.width,e.xconfigure.height);break;
+                case ConfigureNotify:if(e.xconfigure.window==w){glass.moved();if(e.xconfigure.width!=width||e.xconfigure.height!=viewportHeight)resize(e.xconfigure.width,e.xconfigure.height);}break;
                 case ButtonPress:press(e.xbutton);break;
                 case MotionNotify:
                     if(grabbed){if(!(e.xmotion.state&Button1Mask))cancel();else {if(drag.motion(state,e.xmotion.x)&&presenter)presenter->volume(drag.id,state.find(drag.id)->volume);if(drag.id.empty())cancel();dirty=true;}}
@@ -387,7 +388,7 @@ public:
                         if(actualFocus!=w)cancel();
                     }
                     break;
-                case UnmapNotify:cancel();break;
+                case UnmapNotify:if(e.xunmap.window==w)cancel();break;
                 case ClientMessage:
                     {mixer_anchor::Anchor requested;
                     if(instance.activation(e,&requested)){

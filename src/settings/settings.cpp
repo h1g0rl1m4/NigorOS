@@ -279,7 +279,11 @@ void buildPages() {
         p.rows.push_back({"Cor das partículas", "", "particles", "color", "",
                           {"glow", "crimson", "red"}, 0, 0, 1, CHOICE});
         for (const auto& [label, key] : {std::pair{"Menu Iniciar", "menu"}, std::pair{"Ficheiros", "files"},
-                                        std::pair{"Definições", "settings"}, std::pair{"Centro de Aplicações", "appcenter"}})
+                                        std::pair{"Definições", "settings"}, std::pair{"Centro de Aplicações", "appcenter"},
+                                        std::pair{"Som", "mixer"}, std::pair{"Rede", "network"},
+                                        std::pair{"Alternador de janelas", "switcher"}, std::pair{"Notificações", "notifications"},
+                                        std::pair{"Centro de controlo", "notification-center"}, std::pair{"Bandeja", "tray"},
+                                        std::pair{"Área de transferência", "clipboard"}})
             p.rows.push_back({std::string("Vidro · ") + label, "", "materials", key, "",
                               {"auto", "clear", "regular", "thick"}, 0, 0, 1, CHOICE});
         p.rows.push_back({"Barra de tarefas", "Estilo, animação e vidro", "page", "Barra de tarefas",

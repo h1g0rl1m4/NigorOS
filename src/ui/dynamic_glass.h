@@ -21,7 +21,7 @@ class Backdrop {
     struct Layer {
         Window window;
         Pixmap pixmap;
-        int x, y, w, h;
+        int x, y, w, h, border;
         XRenderPictFormat* format;
     };
     int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
@@ -46,7 +46,10 @@ class Backdrop {
         if (!composite_) return;
         Window serverRoot, parent, *children = nullptr;
         unsigned count = 0;
-        if (!XQueryTree(display_, root_, &serverRoot, &parent, &children, &count)) return;
+        if (!XQueryTree(display_, root_, &serverRoot, &parent, &children, &count)) {
+            layers_ = std::move(previous);
+            return;
+        }
         std::map<Window, Damage> found;
         for (unsigned i = 0; i < count; ++i) {
             const Window window = children[i];
@@ -75,11 +78,11 @@ class Backdrop {
                     source = None;
             }
             if (!source) continue;
-            layers_.push_back({window, source, a.x, a.y, layerW, layerH, format});
+            layers_.push_back({window, source, a.x, a.y, layerW, layerH, border, format});
             if (auto match = damage_.find(window); match != damage_.end()) {
                 found.emplace(window, match->second);
                 damage_.erase(match);
-            } else found.emplace(window, XDamageCreate(display_, window, XDamageReportNonEmpty));
+            } else found.emplace(window, XDamageCreate(display_, window, XDamageReportBoundingBox));
         }
         if (children) XFree(children);
         for (const auto& layer : previous)
@@ -89,11 +92,11 @@ class Backdrop {
     }
 
     void paste(Picture dest, Drawable src, const XRenderPictFormat* format,
-               int srcX, int srcY, int left, int top, int width, int height, int operation) const {
+               int srcX, int srcY, int left, int top, int width, int height, int operation, int scale) const {
         if (width <= 0 || height <= 0) return;
         Picture picture = XRenderCreatePicture(display_, src, format, 0, nullptr);
-        XTransform transform{{{XDoubleToFixed(divisor), 0, XDoubleToFixed(x_ - srcX)},
-                              {0, XDoubleToFixed(divisor), XDoubleToFixed(y_ - srcY)},
+        XTransform transform{{{XDoubleToFixed(scale), 0, XDoubleToFixed(x_ - srcX)},
+                              {0, XDoubleToFixed(scale), XDoubleToFixed(y_ - srcY)},
                               {0, 0, XDoubleToFixed(1)}}};
         XRenderSetPictureTransform(display_, picture, &transform);
         XRenderSetPictureFilter(display_, picture, FilterBilinear, nullptr, 0);
@@ -123,6 +126,11 @@ public:
     }
 
     void pause() {
+        if (layers_.empty() && damage_.empty()) {
+            pending_ = stackDirty_ = true;
+            return;
+        }
+        SceneRequests requests(display_);
         for (const auto& layer : layers_)
             if (layer.pixmap) XFreePixmap(display_, layer.pixmap);
         for (const auto& entry : damage_) XDamageDestroy(display_, entry.second);
@@ -144,7 +152,14 @@ public:
             const auto& damage = reinterpret_cast<const XDamageNotifyEvent&>(event);
             if (const auto it = damage_.find(damage.drawable); it != damage_.end() && it->second == damage.damage) {
                 XDamageSubtract(display_, it->second, None, None);
-                pending_ = true;
+                const auto layer = std::find_if(layers_.begin(), layers_.end(),
+                    [&](const Layer& item) { return item.window == damage.drawable; });
+                if (layer != layers_.end()) {
+                    const int x = layer->x + layer->border + damage.area.x;
+                    const int y = layer->y + layer->border + damage.area.y;
+                    if (x + damage.area.width > x_ && y + damage.area.height > y_ &&
+                        x < x_ + w_ && y < y_ + h_) pending_ = true;
+                }
             }
             return true;
         }
@@ -170,19 +185,19 @@ public:
     }
 
     int wait() const {
-        if (!display_ || !pending_) return -1;
+        if (!display_ || !pending_ || w_ <= 0 || h_ <= 0) return -1;
         return std::max(0, (int)std::chrono::ceil<std::chrono::milliseconds>(next_ - Clock::now()).count());
     }
 
-    bool due(Glass& glass, Params params, const nigor_appearance::Tokens& tokens, bool argb) {
-        if (wait() != 0 || w_ <= 0 || h_ <= 0) return false;
+    Image sample(const nigor_appearance::Tokens& tokens, int scale = divisor) {
+        if (wait() != 0 || w_ <= 0 || h_ <= 0) return {};
         SceneRequests requests(display_);
         pending_ = false;
         next_ = Clock::now() + std::chrono::milliseconds(42);
         if (stackDirty_) refreshLayers();
-        const int sw = (w_ + divisor - 1) / divisor, sh = (h_ + divisor - 1) / divisor;
+        const int sw = (w_ + scale - 1) / scale, sh = (h_ + scale - 1) / scale;
         auto* rgb = XRenderFindVisualFormat(display_, DefaultVisual(display_, screen_));
-        if (!rgb) return false;
+        if (!rgb) return {};
         const Pixmap pix = XCreatePixmap(display_, root_, sw, sh, DefaultDepth(display_, screen_));
         const Picture canvas = XRenderCreatePicture(display_, pix, rgb, 0, nullptr);
         const auto tint = nigor_glass::rgb(tokens.bg);
@@ -197,25 +212,30 @@ public:
         if (XGetWindowProperty(display_, root_, wallpaper_, 0, 1, False, XA_PIXMAP,
             &type, &format, &n, &remaining, &data) == Success && type == XA_PIXMAP && n == 1) {
             const auto backgroundPixmap = *reinterpret_cast<Pixmap*>(data);
-            paste(canvas, backgroundPixmap, rgb, 0, 0, 0, 0, sw, sh, PictOpOver);
+            paste(canvas, backgroundPixmap, rgb, 0, 0, 0, 0, sw, sh, PictOpOver, scale);
         }
         if (data) XFree(data);
         for (const auto& layer : layers_) {
-            const int left = std::clamp((layer.x - x_) / divisor, 0, sw);
-            const int top = std::clamp((layer.y - y_) / divisor, 0, sh);
-            const int right = std::clamp((layer.x + layer.w - x_ + divisor - 1) / divisor, 0, sw);
-            const int bottom = std::clamp((layer.y + layer.h - y_ + divisor - 1) / divisor, 0, sh);
+            const int left = std::clamp((layer.x - x_) / scale, 0, sw);
+            const int top = std::clamp((layer.y - y_) / scale, 0, sh);
+            const int right = std::clamp((layer.x + layer.w - x_ + scale - 1) / scale, 0, sw);
+            const int bottom = std::clamp((layer.y + layer.h - y_ + scale - 1) / scale, 0, sh);
             paste(canvas, layer.pixmap, layer.format, layer.x, layer.y, left, top,
-                  right - left, bottom - top, PictOpOver);
+                  right - left, bottom - top, PictOpOver, scale);
         }
         auto image = grab(display_, pix, 0, 0, sw, sh, DefaultVisual(display_, screen_));
         XRenderFreePicture(display_, canvas);
         XFreePixmap(display_, pix);
+        return image;
+    }
+
+    bool due(Glass& glass, Params params, const nigor_appearance::Tokens& tokens, bool argb, int scale = divisor) {
+        auto image = sample(tokens, scale);
         if (image.px.empty()) return false;
-        params.radius /= divisor; params.bezel /= divisor;
-        params.bevelMin /= divisor; params.bevelMax /= divisor;
-        params.blur /= divisor; params.preBlur /= divisor;
-        params.surfaceAlpha = argb ? .94 : 1.0;
+        params.radius /= scale; params.bezel /= scale;
+        params.bevelMin /= scale; params.bevelMax /= scale;
+        params.blur /= scale; params.preBlur /= scale;
+        if (argb) params.surfaceAlpha = .94;
         build(glass, std::move(image), params, tokens, argb);
         return true;
     }
@@ -242,7 +262,6 @@ public:
 // As janelas geridas amostram só a região do cliente, excluindo o respetivo frame inteiro.
 class LiveWindowGlass {
     Backdrop backdrop_;
-    Glass glass_;
     nigor_glass::Surface surface_;
     Window frame_ = None;
     const char* component_;
@@ -251,10 +270,19 @@ class LiveWindowGlass {
     Display* display_ = nullptr;
     Window client_ = None;
     Material material_ = Material::Regular;
+    const bool cards_;
 
 public:
-    explicit LiveWindowGlass(const char* component) : component_(component) {}
+    Panel panel;
+    explicit LiveWindowGlass(const char* component, bool cards = false) : component_(component), cards_(cards) {}
     void moved() { geometryDirty_ = true; }
+    void close() {
+        if (started_) backdrop_.pause();
+        frame_ = client_ = None;
+        visible_ = false;
+        reparented_ = geometryDirty_ = materialDirty_ = true;
+        panel = {};
+    }
     void event(const XEvent& event) {
         if (frame_ && ((event.type == ConfigureNotify && event.xconfigure.window == frame_) ||
                        (event.type == MapNotify && event.xmap.window == frame_) ||
@@ -272,7 +300,7 @@ public:
         backdrop_.event(event);
     }
     int wait() const { return geometryDirty_ ? 0 : enabled_ && visible_ ? backdrop_.wait() : -1; }
-    const char* dim(const char* fallback) const { return glass_.ready() ? glass_.dim.c_str() : fallback; }
+    const char* dim(const char* fallback) const { return panel.on ? panel.g.dim.c_str() : fallback; }
     bool due(Display* display, Window win, double radius = 0) {
         display_ = display;
         client_ = win;
@@ -285,8 +313,8 @@ public:
         if (geometryDirty_) {
             geometryDirty_ = false;
             if (!enabled_) {
-                const bool changed = glass_.ready();
-                glass_ = {};
+                const bool changed = panel.on;
+                panel = {};
                 return changed;
             }
             XWindowAttributes attr{};
@@ -321,11 +349,15 @@ public:
         if (!enabled_ || !started_ || !visible_) return false;
         Params params = preset(material_);
         params.radius = radius;
-        return backdrop_.due(glass_, params, nigor_appearance::tokens(nigor_appearance::light()), false);
+        if (!backdrop_.due(panel.g, params, nigor_appearance::tokens(nigor_appearance::light()), false, cards_ ? 1 : 2))
+            return false;
+        panel.on = panel.g.ready();
+        return true;
     }
-    bool paint(Display*, Drawable target, GC gc, int w, int h) const {
-        if (!glass_.ready() || (w + 1) / 2 != glass_.w || (h + 1) / 2 != glass_.h) return false;
-        backdrop_.paint(target, gc, glass_, surface_);
+    bool paint(Display* d, Drawable target, GC gc, int w, int h) {
+        if (cards_) return panel.g.w == w && panel.g.h == h && panel.paint(d, target, gc);
+        if (!panel.on || (w + 1) / 2 != panel.g.w || (h + 1) / 2 != panel.g.h) return false;
+        backdrop_.paint(target, gc, panel.g, surface_);
         return true;
     }
 };

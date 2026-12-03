@@ -20,7 +20,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include "text.h"
 
 #include <algorithm>
@@ -103,10 +103,7 @@ struct Note {
     Clock::time_point shown{}, until{};
     Window win = None;
     int w = 0, h = 0, y = 0;
-    // Vidro do menu Iniciar sobre o papel de parede (as notificações sobem e descem na pilha:
-    // ler o ecrã apanharia as outras). Refeito quando muda de sítio ou de tamanho.
-    nigor_liquid::Panel glass;
-    int glassX = -1, glassY = -1;
+
 };
 
 constexpr int kDefaultTimeoutMs = 6000;
@@ -257,7 +254,17 @@ struct Server {
                            "NotificationClosed", "uu", id, reason);
     }
 
-    void destroy(Note& n) { if (n.win) XDestroyWindow(dpy, n.win); n.win = None; }
+    std::map<Window, nigor_liquid::LiveWindowGlass> noteGlass;
+
+    void destroy(Note& n) {
+        if (!n.win) return;
+        if (auto it = noteGlass.find(n.win); it != noteGlass.end()) {
+            it->second.close();
+            noteGlass.erase(it);
+        }
+        XDestroyWindow(dpy, n.win);
+        n.win = None;
+    }
 
     void close(uint32_t id, uint32_t reason) {
         auto it = std::find_if(notes.begin(), notes.end(), [&](const Note& n) { return n.id == id; });
@@ -292,12 +299,9 @@ struct Server {
             n.y = bottom - n.h;
             bottom = n.y - s2;
             const int x = a.x + a.w - n.w - s3;
-            if (n.glassX != x || n.glassY != n.y || n.glass.w != n.w || n.glass.h != n.h) {
-                n.glass.open(dpy, DefaultScreen(dpy), x, n.y, n.w, n.h, r2, true);
-                n.glassX = x; n.glassY = n.y;
-            }
             if (!n.win) create(n, x);
             else { XMoveResizeWindow(dpy, n.win, x, n.y, n.w, n.h); XMapRaised(dpy, n.win); }
+            noteGlass.try_emplace(n.win, "notifications").first->second.moved();
             paint(n);
         }
         XFlush(dpy);
@@ -330,13 +334,14 @@ struct Server {
         using namespace nigor_appearance;
         if (!n.win) return;
         const Pixmap buf = XCreatePixmap(dpy, n.win, n.w, n.h, DefaultDepth(dpy, DefaultScreen(dpy)));
-        if (!const_cast<Note&>(n).glass.paint(dpy, buf, gc)) {
+        auto& glass = noteGlass.at(n.win);
+        if (!glass.paint(dpy, buf, gc, n.w, n.h)) {
             ember::rounded(dpy, buf, gc, 0, 0, n.w, n.h, r2, ember::color(dpy, t->outline));
             ember::rounded(dpy, buf, gc, 1, 1, n.w - 2, n.h - 2, r2 - 1, ember::color(dpy, t->raised));
             XSetForeground(dpy, gc, ember::color(dpy, t->sheen));
             XDrawLine(dpy, buf, gc, r2, 1, n.w - r2 - 1, 1);
         }
-        const char* dim = n.glass.on ? n.glass.g.dim.c_str() : t->textDim;
+        const char* dim = glass.dim(t->textDim);
         // A fita: carmesim normal, vermelho de erro nos críticos.
         XSetForeground(dpy, gc, ember::color(dpy, n.urgency >= 2 ? t->error : t->accent));
         XFillRectangle(dpy, buf, gc, 1, r2, 3, n.h - 2 * r2);
@@ -426,8 +431,6 @@ struct Server {
         XStoreName(dpy, panel, "NigorOS - painel");
         XClassHint hint{const_cast<char*>("nigor-notify"), const_cast<char*>("NigorPanel")};
         XSetClassHint(dpy, panel, &hint);
-        panelGlass.open(dpy, DefaultScreen(dpy), a.x + a.w - pw - nigor_appearance::s3, a.y + nigor_appearance::s3, pw, ph,
-                        nigor_appearance::r2);
         XMapRaised(dpy, panel);
         // Clicar fora fecha (como no Windows): o painel fica com o rato e o teclado.
         XGrabPointer(dpy, panel, False, ButtonPressMask, GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
@@ -438,11 +441,12 @@ struct Server {
         if (!panel) return;
         XUngrabPointer(dpy, CurrentTime);
         XUngrabKeyboard(dpy, CurrentTime);
+        panelGlass.close();
         XDestroyWindow(dpy, panel);
         panel = None;
         XFlush(dpy);
     }
-    nigor_liquid::Panel panelGlass;   // o vidro do menu Iniciar no painel do relógio
+    nigor_liquid::LiveWindowGlass panelGlass{"notification-center"};
     void paintPanel() {
         using namespace nigor_appearance;
         if (!panel) return;
@@ -453,11 +457,11 @@ struct Server {
             XSetForeground(dpy, gc, ember::color(dpy, c));
             nigor_text::draw(dpy, buf, gc, f, x, top + f.ascent, nigor_text::fit(dpy, f, v, maxW));
         };
-        if (!panelGlass.paint(dpy, buf, gc)) {
+        if (!panelGlass.paint(dpy, buf, gc, pw, ph)) {
             fill(0, 0, pw, ph, t->outline);
             fill(1, 1, pw - 2, ph - 2, t->surface);
         }
-        const char* dim = panelGlass.on ? panelGlass.g.dim.c_str() : t->textDim;
+        const char* dim = panelGlass.dim(t->textDim);
         const int x0 = s4, cw = pw - 2 * s4;
         int y = s4;
         // Controlos rápidos
@@ -770,6 +774,8 @@ int main(int argc, char** argv) {
         while (XPending(s.dpy)) {
             XEvent e;
             XNextEvent(s.dpy, &e);
+            if (s.panel) s.panelGlass.event(e);
+            for (auto& [win, glass] : s.noteGlass) glass.event(e);
             if (e.type == Expose && e.xexpose.count == 0) {
                 if (e.xexpose.window == s.panel) s.paintPanel();
                 for (const auto& n : s.notes) if (n.win == e.xexpose.window) s.paint(n);
@@ -791,6 +797,16 @@ int main(int argc, char** argv) {
         XFlush(s.dpy);
         pollfd p[2] = {{ConnectionNumber(s.dpy), POLLIN, 0}, {sd_bus_get_fd(s.bus), (short)sd_bus_get_events(s.bus), 0}};
         int timeout = s.nextTimeoutMs();
+        auto glassTimeout = [&](nigor_liquid::LiveWindowGlass& glass, Window win, auto redraw) {
+            if (glass.due(s.dpy, win, nigor_appearance::r2)) redraw();
+            const int due = glass.wait();
+            if (due >= 0) timeout = timeout < 0 ? due : std::min(timeout, due);
+        };
+        if (s.panel) glassTimeout(s.panelGlass, s.panel, [&] { s.paintPanel(); });
+        for (const auto& n : s.notes)
+            if (auto it = s.noteGlass.find(n.win); it != s.noteGlass.end())
+                glassTimeout(it->second, n.win, [&] { s.paint(n); });
+        XFlush(s.dpy);
         uint64_t busUsec = 0;
         if (sd_bus_get_timeout(s.bus, &busUsec) >= 0 && busUsec != UINT64_MAX) {
             timespec ts{};
