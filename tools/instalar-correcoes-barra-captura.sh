@@ -21,12 +21,13 @@ U=${SUDO_USER:-}
 UID_N=$(id -u "$U"); RUN=/run/user/$UID_N
 as_user() { sudo -u "$U" env DISPLAY=:0 XAUTHORITY="/home/$U/.Xauthority" XDG_RUNTIME_DIR="$RUN" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=$RUN/bus" HOME="/home/$U" "$@"; }
-pkill -u "$U" -x nigor-bar || true
-pkill -u "$U" -f nigor-bar-corrigida || true
-pkill -u "$U" -x nigor-notify || true
-sleep 0.5
-as_user setsid -f sh -c 'exec /nigor/bin/nigor-notify >>/tmp/nigor-notify.log 2>&1'
-as_user setsid -f sh -c 'exec /nigor/bin/nigor-bar >>/tmp/nigor-bar.log 2>&1'
-sleep 1
+# Terminar as instâncias antigas e esperar que saiam de facto: enquanto existem, guardam a seleção X
+# da barra e o nome no D-Bus, e as novas saem logo por já haver outra a correr.
+for nome in nigor-bar nigor-bar-corri nigor-notify; do pkill -u "$U" -x "$nome" || true; done
+i=0
+while pgrep -u "$U" -x 'nigor-bar|nigor-bar-corri|nigor-notify' >/dev/null && [ $i -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
+as_user setsid -f sh -c 'exec /nigor/bin/nigor-notify </dev/null >>/tmp/nigor-notify.log 2>&1'
+as_user setsid -f sh -c 'exec /nigor/bin/nigor-bar </dev/null >>/tmp/nigor-bar.log 2>&1'
+sleep 2
 pgrep -u "$U" -x nigor-bar >/dev/null && echo "barra: a correr" || echo "barra: NÃO arrancou (ver /tmp/nigor-bar.log)"
 pgrep -u "$U" -x nigor-notify >/dev/null && echo "notificações: a correr" || echo "notificações: NÃO arrancou"

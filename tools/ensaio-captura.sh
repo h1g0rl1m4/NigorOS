@@ -9,6 +9,8 @@ CFG=$(mktemp -d); PIC=$(mktemp -d); mkdir -p "$CFG/nigor" "$OUT"
 printf '[appearance]\ntheme=dark\nmaterial=liquid\n' > "$CFG/nigor/settings.conf"
 printf '[Default Applications]\nimage/png=feh.desktop\n' > "$CFG/mimeapps.list"
 Xephyr :4 -screen 1280x800 -ac -nolisten tcp >/dev/null 2>&1 & XP=$!; sleep 1.2
+# Um Xephyr :4 deixado por um ensaio interrompido faria este correr no ecrã errado.
+kill -0 $XP 2>/dev/null || { echo "FAIL o ecrã :4 está ocupado (ensaio anterior por terminar?)"; exit 1; }
 export DISPLAY=:4 XDG_CONFIG_HOME=$CFG XDG_PICTURES_DIR=$PIC XDG_CACHE_HOME=$CFG/cache NIGOR_LOCAL=$R; unset NIGOR_USER_CONF
 [ -x "$B/raiz" ] || cc -O2 -o "$B/raiz" "$R/tools/raiz.c" -lX11
 [ -x "$B/clique" ] || cc -O2 -o "$B/clique" "$R/tools/clique.c" -lX11 -lXtst
@@ -68,7 +70,10 @@ segundo=$(sed -n 2p "$OUT/caminhos.txt")
 xwininfo -root -tree | grep -F "$(basename "$segundo")" | grep -qi feh \
     && ok "clicar na notificação da 2.ª captura abre a 2.ª captura" || falha "visualizador: $(xwininfo -root -tree | grep -i feh)"
 scrot -o "$OUT/aberta.png"
-kill $XP 2>/dev/null; wait 2>/dev/null
+# Quem lê o caminho por um pipe não pode ficar preso ao processo que guarda a área de transferência.
+if timeout 8 sh -c "\"$B/nigor-capture\" full 2>/dev/null | tail -1" >/dev/null; then ok "ler o caminho por um pipe termina logo"
+else falha "ler o caminho por um pipe ficou preso"; fi
+kill $(jobs -p) 2>/dev/null; wait 2>/dev/null
 rm -rf "$CFG" "$PIC"
 echo "SUMMARY falhas=$falhas (capturas de ecrã em $OUT)"
 [ "$falhas" -eq 0 ]

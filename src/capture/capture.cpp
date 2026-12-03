@@ -502,6 +502,11 @@ void handOff(const std::string& path, const Image* shot, bool announce) {
     setsid();
     // Sem isto o servidor X manteria viva a ligação do pai (sobreposição, capturas do rato).
     if (dpy) close(ConnectionNumber(dpy));
+    // Nem os pipes de quem lançou a captura: quem lê o caminho do stdout não fica à espera dele.
+    if (const int null = open("/dev/null", O_RDWR); null >= 0) {
+        dup2(null, 0); dup2(null, 1); dup2(null, 2);
+        if (null > 2) close(null);
+    }
     keeper(path, thumb, png, announce);
     _exit(0);
 }
