@@ -12,7 +12,7 @@
 #include "ember.h"
 #include "text.h"
 #include "glass.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include <poll.h>
 
 #include <cstdio>
@@ -133,6 +133,13 @@ std::string get(const std::string& sec, const std::string& key,
         if (key == "glass" || key == "shadow" || key == "traditional_magnify" ||
             key == "magnify" || key == "magnify_neighbours" || key == "tooltip" || key == "previews")
             return "true";
+    }
+    if (sec == "materials") return "auto";
+    if (sec == "particles") {
+        if (key == "enabled") return "true";
+        if (key == "profile") return "normal";
+        if (key == "color") return "glow";
+        return "100";
     }
     if (sec == "appearance" && key == "motion") return "normal";
     return def;
@@ -258,9 +265,23 @@ void buildPages() {
         p.rows.push_back({"Tamanho da letra", "em píxeis", "appearance",
                           "font_size", "", {}, 10, 20, 2, STEPPER});
         p.rows.push_back({"Material", "vidro da barra e dos painéis", "appearance", "material",
-                          "", {"liquid", "frosted", "clear", "adaptive", "solid"}, 0, 0, 1, CHOICE});
+                          "", {"liquid", "liquid_clear", "liquid_thick", "frosted", "clear", "adaptive", "solid"}, 0, 0, 1, CHOICE});
         p.rows.push_back({"Perfil gráfico", "desempenho: sem vidro nem animações", "appearance", "graphics",
                           "", {"premium", "equilibrado", "desempenho"}, 0, 0, 1, CHOICE});
+        p.rows.push_back({"Partículas Red Ember", "Pontos de luz no ambiente de trabalho e no bloqueio", "particles",
+                          "enabled", "", {}, 0, 0, 1, TOGGLE});
+        p.rows.push_back({"Intensidade das partículas", "", "particles", "profile", "",
+                          {"subtle", "normal", "strong"}, 0, 0, 1, CHOICE});
+        for (const auto& [label, key] : {std::pair{"Densidade", "density"}, std::pair{"Velocidade", "speed"},
+                                        std::pair{"Tamanho", "size"}, std::pair{"Brilho", "glow"}})
+            p.rows.push_back({std::string(label) + " das partículas", "", "particles", key,
+                              "%", {}, 25, 175, 10, STEPPER});
+        p.rows.push_back({"Cor das partículas", "", "particles", "color", "",
+                          {"glow", "crimson", "red"}, 0, 0, 1, CHOICE});
+        for (const auto& [label, key] : {std::pair{"Menu Iniciar", "menu"}, std::pair{"Ficheiros", "files"},
+                                        std::pair{"Definições", "settings"}, std::pair{"Centro de Aplicações", "appcenter"}})
+            p.rows.push_back({std::string("Vidro · ") + label, "", "materials", key, "",
+                              {"auto", "clear", "regular", "thick"}, 0, 0, 1, CHOICE});
         p.rows.push_back({"Barra de tarefas", "Estilo, animação e vidro", "page", "Barra de tarefas",
                           "", {}, 0, 0, 1, ACTION});
         pages.push_back(p);
@@ -554,14 +575,22 @@ std::string valueLabel(const Row& r) {
     std::string v = get(r.sec, r.key);
     if (r.type == TOGGLE) return v == "true" ? "ON" : "OFF";
     if (r.type == STEPPER) return v + " " + r.unit;
-    if (r.sec == "dock" || (r.sec == "appearance" && r.key == "motion")) {
+    if (r.sec == "materials" || (r.sec == "appearance" && r.key == "material")) {
+        static const std::map<std::string, std::string> labels{
+            {"auto", "Global"}, {"regular", "Regular"}, {"clear", "Clear"}, {"thick", "Thick"},
+            {"liquid", "Liquid Regular"}, {"liquid_clear", "Liquid Clear"}, {"liquid_thick", "Liquid Thick"},
+            {"frosted", "Vidro escuro"}, {"adaptive", "Adaptativo"}, {"solid", "Sólido"}};
+        if (const auto it = labels.find(v); it != labels.end()) return it->second;
+    }
+    if (r.sec == "particles" && r.key == "profile" && v == "normal") return "Equilibrado";
+    if (r.sec == "dock" || r.sec == "particles" || (r.sec == "appearance" && r.key == "motion")) {
         static const std::map<std::string, std::string> labels{
             {"bottom", "Inferior"}, {"top", "Superior"}, {"left", "Esquerda"}, {"right", "Direita"},
             {"center", "Centro"}, {"start", "Início"}, {"end", "Fim"}, {"minimize", "Minimizar"},
             {"none", "Sem ação"}, {"cycle", "Alternar janelas"},
             {"normal", "Normal"}, {"reduced", "Reduzido"}, {"off", "Desligado"},
             {"capsule", "Dock em cápsula"}, {"traditional", "Barra tradicional"},
-            {"compact", "Compacto"}, {"wide", "Espaçado"}, {"subtle", "Discreta"}, {"strong", "Intensa"}};
+            {"glow", "Red Glow"}, {"crimson", "Carmesim"}, {"red", "Nigor Red"}, {"compact", "Compacto"}, {"wide", "Espaçado"}, {"subtle", "Discreta"}, {"strong", "Intensa"}};
         if (const auto it = labels.find(v); it != labels.end()) return it->second;
         if (r.key == "magnify_scale" || r.key == "traditional_magnify_scale") {
             std::replace(v.begin(), v.end(), '.', ',');
@@ -577,7 +606,7 @@ bool saveAndApply(const std::string& sec, const std::string& key,
                   const std::string& oldValue);
 bool toastApplyError = false;
 
-nigor_liquid::WindowGlass gGlass;   // o vidro do menu Iniciar sobre o papel de parede
+nigor_liquid::LiveWindowGlass gGlass{"settings"};   // o vidro do menu Iniciar sobre o papel de parede
 void drawAll() {
     Pixmap buf = XCreatePixmap(dpy, win, W, H, DefaultDepth(dpy, scr));
     if (!gGlass.paint(dpy, buf, gc, W, H)) {
@@ -606,9 +635,6 @@ void drawAll() {
                 (int)i == curPage ? cText : cMuted);
         ny += ROWH;
     }
-    ember::mark(dpy,buf,gc,18,H-65,cRibbonHi);
-    drawStr(buf,42,H-51,"NigorOS",cText);
-    drawStr(buf,18,H-27,"Vinho. Brasa. Flow.",cMuted);
     // header página
     Page& pg = pages[curPage];
     drawStr(buf, NAVW + 24, 34, pg.name, cText, titleFont);
@@ -1120,6 +1146,7 @@ int main(int argc, char** argv) {
         }
         XEvent ev;
         XNextEvent(dpy, &ev);
+        gGlass.event(ev);
         if(ev.type==ConfigureNotify && ev.xconfigure.window==win) {
             gGlass.moved();
             W=std::max(1,ev.xconfigure.width);H=std::max(1,ev.xconfigure.height);scrollRows=0;drawAll();

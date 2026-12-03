@@ -5,6 +5,7 @@
 // Todas as cadeias são UTF-8. A cor é o foreground atual do GC, por isso
 // substitui XDrawString sem mudar a ordem das chamadas.
 #pragma once
+#include "appearance.h"
 
 #include <X11/Xlib.h>
 #include <X11/Xft/Xft.h>
@@ -37,7 +38,7 @@ inline Font open(Display* d, int px, bool bold = false) {
     const char* mode = std::getenv("NIGOR_TEXT");
     if (!(mode && !std::strcmp(mode, "bitmap"))) {
         char pattern[64];
-        std::snprintf(pattern, sizeof pattern, "sans:pixelsize=%d%s", px, bold ? ":bold" : "");
+        std::snprintf(pattern, sizeof pattern, "%s:pixelsize=%d%s", nigor_appearance::interfaceFamily, px, bold ? ":bold" : "");
         f.xft = XftFontOpenName(d, DefaultScreen(d), pattern);
     }
     if (f.xft) {

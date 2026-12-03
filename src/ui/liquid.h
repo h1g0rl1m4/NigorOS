@@ -92,6 +92,14 @@ enum class Material {
     Dock,          // barra de tarefas: receita do «GlassDock» (ondas largas, véu branco)
     Spotlight,     // barra de tarefas: a superfície do componente Spotlight (ver Params::spot)
 };
+inline Material configuredMaterial(const char* component = "") {
+    auto pick = *component ? nigor_appearance::setting("materials", component) : "";
+    if (pick.empty() || pick == "auto") pick = nigor_appearance::setting("appearance", "material");
+    if (pick == "clear" || pick == "liquid_clear") return Material::Clear;
+    if (pick == "thick" || pick == "liquid_thick") return Material::Thick;
+    return Material::Regular;
+}
+
 // A receita é a do botão (scale 70); onde há muito texto a distorção é menor.
 inline Params preset(Material m) {
     Params p;
@@ -766,7 +774,7 @@ struct Panel {
         on = false;
         this->w = w; this->h = h;
         if (w <= 0 || h <= 0 || !wanted()) return;
-        Params p = preset(Material::Regular);   // o mesmo material do menu Iniciar
+        Params p = preset(configuredMaterial());
         p.radius = radius;
         Image back = wallpaperOnly ? wallpaper(d, scr, x, y, w, h) : screen(d, scr, x, y, w, h);
         if (back.px.empty()) return;

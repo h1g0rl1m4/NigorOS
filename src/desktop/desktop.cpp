@@ -13,6 +13,8 @@
 #include <X11/Xutil.h>
 #include "ember.h"
 #include "liquid.h"
+#include "red_ember.h"
+#include "red_velvet_icons.h"
 #include "text.h"
 
 #include <algorithm>
@@ -553,20 +555,24 @@ void drawIconAt(const Icon& i) {
         XDrawLine(dpy, win, gc, i.x + nigor_appearance::r2, i.y + gridStep - 3,
                   i.x + gridStep - 7 - nigor_appearance::r2, i.y + gridStep - 3);
     }
-    // Azulejo de laca atrás do glifo: uma só camada, com o fio de luz no topo.
-    ember::rounded(dpy,win,gc,cx-27,i.y+kTileTop,kTileSize,kTileSize,nigor_appearance::r2,cTile);
-    XSetForeground(dpy, gc, cSheen);
-    XDrawLine(dpy, win, gc, cx-27+nigor_appearance::r2, i.y+kTileTop,
-              cx-27+kTileSize-nigor_appearance::r2-1, i.y+kTileTop);
-    switch (i.kind) {
-        case 1: drawFolderGlyph(cx - 19, i.y + 6, false); break;
-        case 2: drawImageGlyph(cx - 17, i.y + 6); break;
-        case 3: drawArchiveGlyph(cx - 17, i.y + 6); break;
-        case 4: drawScriptGlyph(cx - 17, i.y + 6); break;
-        case 5: drawWindowsGlyph(cx - 17, i.y + 6); break;
-        case 6: drawFolderGlyph(cx - 19, i.y + 6, true); break;
-        case 7: drawTrashGlyph(cx - 17, i.y + 6, false); break;
-        default: drawFileGlyph(cx - 17, i.y + 6); break;
+    const char* native = i.kind == 1 || i.kind == 6 ? "nigor-folder" :
+                         i.kind == 7 ? "nigor-trash" : i.kind == 0 ? "nigor-document" : nullptr;
+    if (!native || !nigor_icon::paintRedVelvetIcon(dpy, win, native, 48, cx - 24, i.y + 3)) {
+        // Azulejo de laca atrás do glifo: uma só camada, com o fio de luz no topo.
+        ember::rounded(dpy,win,gc,cx-27,i.y+kTileTop,kTileSize,kTileSize,nigor_appearance::r2,cTile);
+        XSetForeground(dpy, gc, cSheen);
+        XDrawLine(dpy, win, gc, cx-27+nigor_appearance::r2, i.y+kTileTop,
+                  cx-27+kTileSize-nigor_appearance::r2-1, i.y+kTileTop);
+        switch (i.kind) {
+            case 1: drawFolderGlyph(cx - 19, i.y + 6, false); break;
+            case 2: drawImageGlyph(cx - 17, i.y + 6); break;
+            case 3: drawArchiveGlyph(cx - 17, i.y + 6); break;
+            case 4: drawScriptGlyph(cx - 17, i.y + 6); break;
+            case 5: drawWindowsGlyph(cx - 17, i.y + 6); break;
+            case 6: drawFolderGlyph(cx - 19, i.y + 6, true); break;
+            case 7: drawTrashGlyph(cx - 17, i.y + 6, false); break;
+            default: drawFileGlyph(cx - 17, i.y + 6); break;
+        }
     }
     std::string t = i.name;
     t = nigor_text::fit(dpy, font, t, gridStep - 8);
@@ -582,7 +588,11 @@ void drawStr(int x, int y, const std::string& s, unsigned long col) {
     nigor_text::draw(dpy, win, gc, font, x, y, s);
 }
 
+nigor_red_ember::Field desktopEmbers;
+bool desktopVisible = true;
+
 void repaint() {
+    desktopEmbers.cleared();
     XClearWindow(dpy, win);
     if (showGrid) {
         const IconGrid grid = iconGrid();
@@ -857,7 +867,7 @@ int main(int argc, char** argv) {
     XSetWindowAttributes swa{};
     swa.background_pixel = cBg;
     swa.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask |
-                     Button1MotionMask | StructureNotifyMask;
+                     Button1MotionMask | StructureNotifyMask | VisibilityChangeMask;
     win = XCreateWindow(dpy, root, 0, 0, screenW, screenH, 0,
                         DefaultDepth(dpy, scr), InputOutput,
                         DefaultVisual(dpy, scr),
@@ -877,6 +887,7 @@ int main(int argc, char** argv) {
     signal(SIGHUP, onConfigHup);
     XMapWindow(dpy, win);
     XLowerWindow(dpy, win);
+    desktopEmbers.configure(dpy, screenW, screenH);
     repaint();
     if (probe) {
         printf("probe: %zu ícones desenhados em %dx%d\n", icons.size(),
@@ -896,15 +907,29 @@ int main(int argc, char** argv) {
             clampIconAll();
             updateWallpaperBackground();
             scanDesktop();
+            desktopEmbers.configure(dpy, screenW, screenH);
             repaint();
+        }
+        if (desktopVisible && !showGrid && drag.index < 0 && !probe) {
+            desktopEmbers.tick(dpy, win, gc, 0, 0,
+                [&](int x, int y, int size) { XClearArea(dpy, win, x, y, size, size, False); },
+                [&](int x, int y) {
+                    return !showIcons || std::none_of(icons.begin(), icons.end(), [&](const Icon& icon) {
+                        return x + 7 >= icon.x && x - 7 < icon.x + gridStep &&
+                               y + 7 >= icon.y && y - 7 < icon.y + gridStep;
+                    });
+                });
         }
         if (!XPending(dpy)) {
             pollfd input{ConnectionNumber(dpy), POLLIN, 0};
-            poll(&input, 1, 200);
+            const int delay = desktopVisible && !showGrid && drag.index < 0 ? desktopEmbers.wait() : -1;
+            poll(&input, 1, delay < 0 ? 200 : delay);
             continue;
         }
         XEvent ev;
         XNextEvent(dpy, &ev);
+        if (ev.type == VisibilityNotify && ev.xvisibility.window == win)
+            desktopVisible = ev.xvisibility.state != VisibilityFullyObscured;
         if(nigor_appearance::changed(dpy,ev)){reloadFlag=1;continue;}
         if (nigor_display::changed(dpy,ev,randrBase)) {
             activeMonitors=nigor_display::monitors(dpy);
@@ -912,6 +937,7 @@ int main(int argc, char** argv) {
             const auto bounds=nigor_display::rootRect(dpy);
             screenW=bounds.w; screenH=bounds.h;
             XMoveResizeWindow(dpy, win, 0, 0, screenW, screenH);
+            desktopEmbers.configure(dpy, screenW, screenH);
             clampIconAll();
             saveDesktopState();
             repaint();

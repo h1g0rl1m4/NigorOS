@@ -147,13 +147,10 @@ inline void icon(Display* d, Drawable dst, GC gc, int kind, int x, int y,
     }
     XSetLineAttributes(d, gc, 0, LineSolid, CapButt, JoinMiter);
 }
-inline void mark(Display* d, Drawable dst, GC gc, int x, int y,
-                 unsigned long foreground) {
-    XSetForeground(d,gc,foreground);
-    XSetLineAttributes(d,gc,3,LineSolid,CapRound,JoinRound);
-    XDrawLine(d,dst,gc,x,y+16,x,y);
-    XDrawLine(d,dst,gc,x,y,x+12,y+16);
-    XDrawLine(d,dst,gc,x+12,y+16,x+12,y);
-    XSetLineAttributes(d,gc,0,LineSolid,CapButt,JoinMiter);
+inline void userGlyph(Display* d, Drawable dst, GC gc, int x, int y, int size, unsigned long ink) {
+    const int head = std::max(3, size / 4);
+    XSetForeground(d, gc, ink);
+    XFillArc(d, dst, gc, x + (size - head) / 2, y + size / 5, head, head, 0, 360 * 64);
+    rounded(d, dst, gc, x + size / 4, y + size / 2, size / 2, std::max(3, size / 4), size / 7, ink);
 }
 } // namespace ember

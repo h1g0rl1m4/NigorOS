@@ -16,7 +16,7 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include "text.h"
 
 #include <algorithm>
@@ -255,7 +255,7 @@ int run(std::string query) {
     std::vector<Hit> hits;
     auto rows = [&] { return std::max(1, (H - listY - pad) / rowH); };
 
-    nigor_liquid::WindowGlass glass;   // o vidro do menu Iniciar sobre o papel de parede
+    nigor_liquid::LiveWindowGlass glass{"appcenter"};   // o vidro do menu Iniciar sobre o papel de parede
     auto paint = [&] {
         std::lock_guard<std::mutex> l(mu);
         hits.clear();
@@ -358,9 +358,10 @@ int run(std::string query) {
         }
         XEvent ev;
         XNextEvent(d, &ev);
+        glass.event(ev);
         if (nigor_appearance::changed(d, ev)) { paint(); continue; }
         if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == del) break;
-        if (ev.type == ConfigureNotify) {
+        if (ev.type == ConfigureNotify && ev.xconfigure.window == win) {
             glass.moved();
             if (ev.xconfigure.width != W || ev.xconfigure.height != H) { W = ev.xconfigure.width; H = ev.xconfigure.height; paint(); }
             continue;

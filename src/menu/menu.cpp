@@ -18,7 +18,7 @@
 #include "ember.h"
 #include "text.h"
 #include "glass.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include "icon_image.h"
 #include "screenshot_shortcuts.h"
 
@@ -32,6 +32,7 @@
 #include <iterator>
 #include <linux/magic.h>
 #include <pwd.h>
+#include <poll.h>
 #include <set>
 #include <sstream>
 #include <string>
@@ -375,6 +376,7 @@ std::vector<App> loadApps(int pinnedCount) {
         a.name = it.label;
         a.exec = it.cmd;
         a.glyph = it.icon;
+        a.icon = nigor_icon::redVelvetIcon(execBase(a.exec));
         a.foldName = fold(a.name);
         a.foldExtra = fold(std::string(it.cmd).substr(std::string(it.cmd).rfind('/') + 1));
         apps.push_back(a);
@@ -561,6 +563,8 @@ nigor_text::Font fBody, fSmall, fTitle;
 struct Pal { unsigned long bg, surface, raised, sunken, outline, text, dim, accentFill, accent, error, sheen; } c{};
 const nigor_appearance::Tokens* tk = nullptr;
 nigor_glass::Surface surf;   // vidro quando o material e o compositor o permitem
+nigor_liquid::Backdrop backdrop;
+nigor_liquid::Params lens;
 nigor_liquid::Glass liquid;  // Liquid Glass: o fundo refratado (só com surf.liquid)
 double lensStrength = 1.0, pointerX = -1e9, pointerY = -1e9;   // animação e brilho do ponteiro
 std::string accentHex;
@@ -628,13 +632,19 @@ void text(Drawable d, int x, int top, const std::string& s, unsigned long ink, c
     nigor_text::draw(dpy, d, gc, f, x, top + f.ascent, nigor_text::fit(dpy, f, s, maxW));
 }
 
+bool updateBackdrop() {
+    if (!surf.liquid || !backdrop.due(liquid, lens, *tk, surf.argb)) return false;
+    c.dim = surf.argb ? surf.pixel(dpy, liquid.dim.c_str()) : ember::color(dpy, liquid.dim.c_str());
+    return true;
+}
+
 void draw() {
     using namespace nigor_appearance;
     hits.clear();
     const Pixmap buf = XCreatePixmap(dpy, win, (unsigned)mw, (unsigned)mh, (unsigned)surf.depth);
     if (liquid.ready()) {   // Liquid Glass: o fundo refratado, com a luz e o brilho do ponteiro
-        nigor_liquid::light(liquid, lensStrength, pointerX, pointerY);
-        nigor_liquid::put(dpy, buf, gc, liquid, surf.visual, surf.depth);
+        nigor_liquid::light(liquid, lensStrength, pointerX / 2, pointerY / 2);
+        backdrop.paint(buf, gc, liquid, surf);
     } else {
         ember::rounded(dpy, buf, gc, 0, 0, mw, mh, 0, c.outline);
         ember::rounded(dpy, buf, gc, 1, 1, mw - 2, mh - 2, r2 - 1, c.surface);
@@ -658,10 +668,7 @@ void draw() {
         user = user.substr(0, user.find(','));
         const int av = fBody.height() + s2, ay = footY + (footH - av) / 2;
         ember::rounded(dpy, buf, gc, pad, ay, av, av, av / 2, c.accentFill);
-        const std::string initial = user.substr(0, nigor_text::step(user, 0));
-        XSetForeground(dpy, gc, c.text);
-        nigor_text::draw(dpy, buf, gc, fBody, pad + (av - nigor_text::width(dpy, fBody, initial)) / 2,
-                         ay + (av - fBody.height()) / 2 + fBody.ascent, initial);
+        ember::userGlyph(dpy, buf, gc, pad, ay, av, c.text);
         text(buf, pad + av + s2, footY + (footH - fBody.height()) / 2, user, c.text, fBody, inner / 2);
         // Energia: um só botão, como no Windows; abre a lista de opções.
         {
@@ -811,6 +818,7 @@ Atom aMenuSel = None, aMenuToggle = None, aMenuState = None;
 Window selWin = None;
 int winX = 0, winY = 0;   // posição final do menu (para a animação de fecho)
 void setMenuState(MenuState st) {
+    if (aMenuState == None) return;
     if (st == kClosed) XDeleteProperty(dpy, root, aMenuState);
     else {
         const unsigned long v = st;
@@ -885,7 +893,10 @@ int closeMenu() {
             if (t >= 1) break;
             const double e = nigor_appearance::easeInCubic(t);
             lensStrength = 1 - 0.6 * e;
-            XMoveWindow(dpy, win, winX, winY + (int)std::lround(24 * e));
+            const int y = winY + (int)std::lround(24 * e);
+            XMoveWindow(dpy, win, winX, y);
+            backdrop.move(winX, y, mw, mh);
+            updateBackdrop();
             draw();
             XSync(dpy, False);
             const double used = std::chrono::duration<double, std::milli>(clock::now() - f0).count();
@@ -1081,8 +1092,8 @@ int main(int argc, char** argv) {
     const std::string fs = cfg("font_size");
     const int px = std::clamp(fs.empty() ? 13 : std::atoi(fs.c_str()), 10, 20);
     fBody = nigor_text::open(dpy, px);
-    fSmall = nigor_text::open(dpy, std::max(10, px - 2));
-    fTitle = nigor_text::open(dpy, px + 4, true);
+    fSmall = nigor_text::open(dpy, nigor_appearance::secondaryTextSize(px));
+    fTitle = nigor_text::open(dpy, nigor_appearance::headingTextSize(px), true);
     if (!fBody || !fSmall || !fTitle) { std::fprintf(stderr, "nigor-menu: sem fonte\n"); return 1; }
     tk = &nigor_appearance::tokens(nigor_appearance::light());
     accentHex = cfg("accent_color");
@@ -1119,21 +1130,14 @@ int main(int argc, char** argv) {
     int x = 0, y = 0;
     place(x, y);
     winX = x; winY = y;
-    // Liquid Glass: lê o ecrã por trás do menu antes de o abrir e refrata-o.
-    nigor_liquid::Params lens = nigor_liquid::preset(nigor_liquid::Material::Regular);
+    lens = nigor_liquid::preset(nigor_liquid::configuredMaterial("menu"));
     double buildMs = 0;
-    if (surf.liquid) {
-        const auto t0 = std::chrono::steady_clock::now();
-        nigor_liquid::build(liquid, nigor_liquid::screen(dpy, scr, x, y, mw, mh), lens, *tk, surf.argb);
-        buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if (liquid.ready()) c.dim = col(liquid.dim.c_str());   // texto secundário legível neste fundo
-    }
     const int randrBase = nigor_display::subscribe(dpy);
     XWindowAttributes rootAttrs{};
     XGetWindowAttributes(dpy, root, &rootAttrs);
     XSelectInput(dpy, root, rootAttrs.your_event_mask | StructureNotifyMask);
     XSetWindowAttributes swa{};
-    swa.background_pixel = liquid.ready() && surf.argb ? 0 : c.surface;
+    swa.background_pixel = surf.liquid && surf.argb ? 0 : c.surface;
     swa.override_redirect = True;
     swa.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask;
     win = nigor_glass::create(dpy, root, x, y, mw, mh, surf, swa, CWBackPixel | CWOverrideRedirect | CWEventMask);
@@ -1142,6 +1146,14 @@ int main(int argc, char** argv) {
     XSetClassHint(dpy, win, &ch);
     XStoreName(dpy, win, "NigorOS Menu");
     gc = XCreateGC(dpy, win, 0, nullptr);
+    XSetGraphicsExposures(dpy, gc, False);
+    if (surf.liquid) {
+        const auto started = std::chrono::steady_clock::now();
+        backdrop.start(dpy, scr, win);
+        backdrop.move(x, y, mw, mh);
+        updateBackdrop();
+        buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    }
     auto reshape = [&] {   // cantos dos painéis (r2); o vidro líquido em ARGB já traz os cantos no alfa
         if (liquid.ready() && surf.argb) return;
         const Pixmap mask = XCreatePixmap(dpy, win, (unsigned)mw, (unsigned)mh, 1);
@@ -1164,6 +1176,7 @@ int main(int argc, char** argv) {
     if (animateOpen) {
         XMoveWindow(dpy, win, x, y + 24);
         draw();   // aquece: ícones lidos do disco antes do 1.º frame, não durante a animação
+        XSync(dpy, False);
     }
     XMapRaised(dpy, win);
     // Enquanto o menu existir a barra não se esconde (a barra valida e limpa a reserva).
@@ -1187,7 +1200,10 @@ int main(int argc, char** argv) {
             if (t >= 1) break;
             const double e = nigor_appearance::easeOutCubic(t);
             lensStrength = reducedMotion ? 1.0 : nigor_appearance::springSettle(t);
-            XMoveWindow(dpy, win, x, y + (int)std::lround(24 * (1 - e)));
+            const int frameY = y + (int)std::lround(24 * (1 - e));
+            XMoveWindow(dpy, win, x, frameY);
+            backdrop.move(x, frameY, mw, mh);
+            updateBackdrop();
             draw();
             XSync(dpy, False);
             const double ms = std::chrono::duration<double, std::milli>(clock::now() - f0).count();
@@ -1197,6 +1213,8 @@ int main(int argc, char** argv) {
         }
         lensStrength = 1;
         XMoveWindow(dpy, win, x, y);
+        backdrop.move(x, y, mw, mh);
+        updateBackdrop();
     }
     setMenuState(kOpen);
     const auto d0 = std::chrono::steady_clock::now();
@@ -1230,17 +1248,29 @@ int main(int argc, char** argv) {
     };
     int pressedTarget = -1, pressX = 0, pressY = 0;
     std::string pressedId;
+    bool movingPanel = false;
+    int dragX = 0, dragY = 0;
     for (;;) {
+        if (updateBackdrop()) draw();
+        if (!XPending(dpy) && backdrop.wait() >= 0) {
+            pollfd ready{ConnectionNumber(dpy), POLLIN, 0};
+            poll(&ready, 1, backdrop.wait());
+            if (!XPending(dpy)) continue;
+        }
         XEvent ev;
         XNextEvent(dpy, &ev);
+        if (backdrop.event(ev)) continue;
+        if (ev.type == ConfigureNotify && ev.xconfigure.window == win) {
+            winX = ev.xconfigure.x;
+            winY = ev.xconfigure.y;
+        }
         if (ev.type == ClientMessage && ev.xclient.message_type == aMenuToggle) return closeMenu();
         if (ev.type == SelectionClear && ev.xselectionclear.selection == aMenuSel) return 0;
         if (nigor_display::changed(dpy, ev, randrBase)) {
-            // shortcut: o vidro líquido foi medido para a posição antiga; com outro ecrã o menu
-            // passa a sólido até reabrir (reler o fundo exigiria esconder a janela).
-            liquid = {};
             place(x, y);
             XMoveResizeWindow(dpy, win, x, y, (unsigned)mw, (unsigned)mh);
+            backdrop.move(x, y, mw, mh);
+            updateBackdrop();
             reshape();
             draw();
         }
@@ -1300,6 +1330,14 @@ int main(int argc, char** argv) {
                 if (query.size() < 120) setQuery(query + nigor_text::utf8(std::string(buf, (size_t)n)));
             } else continue;
             draw();
+        } else if (ev.type == MotionNotify && movingPanel) {
+            const auto monitor = nigor_display::containing(dpy, {ev.xmotion.x_root, ev.xmotion.y_root, 1, 1});
+            winX = std::clamp(ev.xmotion.x_root - dragX, monitor.x, std::max(monitor.x, monitor.x + monitor.w - mw));
+            winY = std::clamp(ev.xmotion.y_root - dragY, monitor.y, std::max(monitor.y, monitor.y + monitor.h - mh));
+            XMoveWindow(dpy, win, winX, winY);
+            backdrop.move(winX, winY, mw, mh);
+        } else if (ev.type == ButtonRelease && ev.xbutton.button == Button1 && movingPanel) {
+            movingPanel = false;
         } else if (ev.type == MotionNotify && !confirmKind) {
             int lx = 0, ly = 0;
             local(ev.xmotion.x_root, ev.xmotion.y_root, lx, ly);
@@ -1349,6 +1387,12 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (lx < 0 || ly < 0 || lx >= mw || ly >= mh) return closeMenu();   // clique fora fecha
+            if (ev.xbutton.button == Button1 && !confirmKind && ly < nigor_appearance::s4) {
+                movingPanel = true;
+                dragX = lx;
+                dragY = ly;
+                continue;
+            }
             const Hit* h = hitAt(lx, ly);
             if (!h) continue;
             if (h->target >= 0 && !confirmKind && ev.xbutton.button == Button1) {

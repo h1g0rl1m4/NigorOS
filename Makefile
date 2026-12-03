@@ -24,13 +24,13 @@ all: $(BINS)
 $(OUT)/nigor-wm: src/wm/wm.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXfixes $(XFT_L)
 $(OUT)/nigor-desktop: src/desktop/desktop.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lXrender -lz
 $(OUT)/nigor-login: src/login/main.cpp src/ui/appearance.h
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ -lX11 -lpam
 $(OUT)/nigor-switcher: src/switcher/switcher.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXrender $(XFT_L)
 $(OUT)/nigor-settings: src/settings/settings.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lXrender -lXcomposite -lXdamage
 $(OUT)/nigor-wobbly: src/wobbly/wobbly.cpp src/ui/appearance.h
 	$(CXX) $(CXXFLAGS) -Isrc/ui $< -o $@ -lX11 -lXext -lXcomposite -lGL
 $(OUT)/nigor-bar: src/bar/taskbar.cpp src/bar/dock.h $(NET) $(UI) $(wildcard src/network/*.h) $(SEC_DEPS)
@@ -58,7 +58,7 @@ $(OUT)/nigor-notify: src/notify/notify.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) $$(pkg-config --libs libsystemd)
 # Ecrã de bloqueio (PAM).
 $(OUT)/nigor-lock: src/lock/lock.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lpam
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lpam -lXrender -lz
 # Histórico da área de transferência (Super+V).
 $(OUT)/nigor-clip: src/clip/clip.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) -lXfixes $(XFT_L)
@@ -76,7 +76,7 @@ $(OUT)/nigor-power: src/power/power.cpp $(UI)
 	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
 # Menu Iniciar (pesquisa, fixados, todas as aplicações; ícones de src/ui/icon_image.h).
 $(OUT)/nigor-menu: src/menu/menu.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lz
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lz -lXrender -lXcomposite -lXdamage
 # nigor-hotkeys continua fora: o binário instalado (16/10) tem o despachante de
 # capturas (_NIGOR_SCREENSHOT_*) que o fonte não tem; reconstruí-lo seria perder isso.
 # Captura de ecrã (sobreposição, seleção ajustável, editor; PNG escrito pelo
@@ -85,10 +85,10 @@ $(OUT)/nigor-capture: src/capture/capture.cpp
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@ $(X11) -lz
 # Explorador de ficheiros (separadores, lixo via gio, copiar/colar com cp/mv sem shell).
 $(OUT)/nigor-files: src/files/files.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+	$(CXX) $(CXXFLAGS) -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lXrender -lXcomposite -lXdamage -lz
 # Centro de Aplicações (pacman via pkexec + Flatpak do utilizador; pesquisa em fios).
 $(OUT)/nigor-appcenter: src/appcenter/appcenter.cpp $(UI)
-	$(CXX) $(CXXFLAGS) -pthread -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L)
+	$(CXX) $(CXXFLAGS) -pthread -Isrc/ui $(XFT_C) $< -o $@ $(X11) $(XFT_L) -lXrender -lXcomposite -lXdamage
 # Painel de som (Mixer Flow). Reconstruído a partir de src/mixer/frontend.cpp: o resultado é
 # igual píxel a píxel ao binário de 30/10 (ensaio --demo no Xephyr, 2/12).
 $(OUT)/nigor-mixer: src/mixer/frontend.cpp $(wildcard src/mixer/*.h) $(UI)

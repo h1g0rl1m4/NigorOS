@@ -26,6 +26,8 @@
 #include "ember.h"
 #include "text.h"
 #include "liquid.h"
+#include "red_ember.h"
+#include "red_velvet_icons.h"
 
 #include <algorithm>
 #include <chrono>
@@ -235,7 +237,8 @@ int main(int argc, char** argv) {
 
     nigor_text::Font font = nigor_text::open(dpy, 16), small = nigor_text::open(dpy, 14), big;
     // O relógio é maior do que o teto de nigor_text::open (feito para janelas normais).
-    big.xft = XftFontOpenName(dpy, DefaultScreen(dpy), "sans:pixelsize=80:weight=200");
+    const std::string clockFont = std::string(monoFamily) + ":pixelsize=80:weight=200";
+    big.xft = XftFontOpenName(dpy, DefaultScreen(dpy), clockFont.c_str());
     if (big.xft) { big.ascent = big.xft->ascent; big.descent = big.xft->descent; }
     else big = nigor_text::open(dpy, 20, true);
     const GC gc = XCreateGC(dpy, win, 0, nullptr);
@@ -292,20 +295,19 @@ int main(int argc, char** argv) {
                                       "setembro", "outubro", "novembro", "dezembro"};
         std::snprintf(date, sizeof date, "%s, %d de %s", dias[lt.tm_wday], lt.tm_mday, meses[lt.tm_mon]);
         int y = cardY - big.height() - font.height() - s5 - 40;
+        const int logo = std::clamp(mon.h / 18, 24, 48);
+        nigor_icon::paintRedVelvetIcon(dpy, buf, "nigor-emblem", logo, (mon.w - logo) / 2, std::max(12, mon.h / 13 - logo / 2));
         centered(big, t.text, hm, y);
         y += big.height() + s2;
         centered(font, t.textDim, date, y);
         // Cartão: vidro espesso (ou laca, sem papel de parede).
         if (card.ready()) nigor_liquid::put(dpy, buf, gc, card, visual, depth, cardX, cardY);
         else ember::rounded(dpy, buf, gc, cardX, cardY, cardW, cardH, r2, ember::color(dpy, t.surface));
-        // Avatar: círculo na cor de destaque com a inicial.
+        // Avatar neutro para a conta.
         const int av = 64, ax = (mon.w - av) / 2, ay = cardY + s4;
         XSetForeground(dpy, gc, ember::color(dpy, t.accentFill));
         XFillArc(dpy, buf, gc, ax, ay, av, av, 0, 360 * 64);
-        const std::string initial = fullName.substr(0, nigor_text::step(fullName, 0));
-        XSetForeground(dpy, gc, ember::color(dpy, t.text));
-        nigor_text::draw(dpy, buf, gc, big.xft ? font : font, ax + (av - nigor_text::width(dpy, font, initial)) / 2,
-                         ay + (av - font.height()) / 2 + font.ascent, initial);
+        ember::userGlyph(dpy, buf, gc, ax, ay, av, ember::color(dpy,t.text));
         y = ay + av + s3;
         centered(font, t.text, fullName, y);
         y += font.height() + s3;
@@ -344,34 +346,8 @@ int main(int argc, char** argv) {
         XCopyArea(dpy, buf, win, gc, 0, 0, mon.w, mon.h, mon.x - all.x, mon.y - all.y);
         XFlush(dpy);
     };
-    // Partículas Red Velvet: pontos de luz lentos nas laterais (nunca sobre o texto).
-    // Movimento normal = ligadas; reduzido ou desligado = sem partículas.
-    struct Dot { double x, y, vy, phase, r; };
-    std::vector<Dot> dots;
-    const bool particles = motion() == Motion::Normal && !wall.px.empty();
-    std::mt19937 rng(static_cast<unsigned>(time(nullptr)));
-    auto spawn = [&](Dot& d, bool anywhere) {
-        std::uniform_real_distribution<double> ux(0, mon.w), uy(0, mon.h), uv(6, 18), up(0, 6.28), ur(1.2, 2.6);
-        do d.x = ux(rng); while (!outsideCenter((int)d.x, mon.w, cardW / 2 + 40));
-        d.y = anywhere ? uy(rng) : mon.h + 8;
-        d.vy = uv(rng); d.phase = up(rng); d.r = ur(rng);
-    };
-    if (particles) { dots.resize(22); for (Dot& d : dots) spawn(d, true); }
-    const unsigned long glowHi = ember::color(dpy, t.accent), glowLo = ember::color(dpy, t.accentFill);
-    auto tickParticles = [&](double dt) {
-        for (Dot& d : dots) {
-            const int ox = (int)d.x - 4, oy = (int)d.y - 4;
-            XCopyArea(dpy, frame, win, gc, ox, oy, 9, 9, ox + mon.x - all.x, oy + mon.y - all.y);   // apaga o ponto antigo
-            d.y -= d.vy * dt;
-            d.phase += dt * 1.3;
-            if (d.y < -8) spawn(d, false);
-            const double glow = 0.5 + 0.5 * std::sin(d.phase);
-            XSetForeground(dpy, gc, glow > 0.55 ? glowHi : glowLo);
-            const int r = (int)std::lround(d.r * (0.7 + 0.3 * glow));
-            XFillArc(dpy, win, gc, (int)d.x - r + mon.x - all.x, (int)d.y - r + mon.y - all.y, 2 * r, 2 * r, 0, 360 * 64);
-        }
-        XFlush(dpy);
-    };
+    nigor_red_ember::Field embers;
+    embers.configure(dpy, mon.w, mon.h);
     paint();
     auto lastRaise = std::chrono::steady_clock::now();
     int lastMinute = -1;
@@ -413,14 +389,12 @@ int main(int argc, char** argv) {
         std::tm lt{};
         localtime_r(&tt, &lt);
         if (lt.tm_min != lastMinute) { lastMinute = lt.tm_min; paint(); }
-        if (particles) {
-            static auto last = std::chrono::steady_clock::now();
-            const auto nowP = std::chrono::steady_clock::now();
-            const double dt = std::chrono::duration<double>(nowP - last).count();
-            if (dt >= 0.066) { last = nowP; tickParticles(dt); }
-        }
+        embers.tick(dpy, win, gc, mon.x - all.x, mon.y - all.y,
+            [&](int x, int y, int size) {
+                XCopyArea(dpy, frame, win, gc, x, y, size, size, x + mon.x - all.x, y + mon.y - all.y);
+            }, [&](int x, int) { return outsideCenter(x, mon.w, cardW / 2 + 46); });
         pollfd p{ConnectionNumber(dpy), POLLIN, 0};
-        poll(&p, 1, particles ? 66 : 250);
+        poll(&p, 1, embers.active() ? embers.wait() : 250);
         while (waitpid(-1, nullptr, WNOHANG) > 0) {}
     }
     wipe(pw);

@@ -488,6 +488,8 @@ bool readDesktopEntry(const std::string& path, DesktopEntry& entry) {
         else if (!strcmp(s, "StartupWMClass") && entry.wmClass.empty()) entry.wmClass = value;
     }
     fclose(f);
+    const auto icon = nigor_icon::redVelvetIcon(firstToken(entry.exec));
+    if (!nigor_icon::redVelvetIconFile(icon, 32).empty()) entry.icon = icon;
     entry.ok = !entry.icon.empty() || !entry.name.empty();
     return entry.ok;
 }
@@ -720,10 +722,17 @@ Image glyphForWindow(Window w, const ClassHint& hint, int box, std::string& appN
     entry.glyph = Image();
     entry.appName.clear();
     Image source;
+    AppInfo info;
+    lookupAppInfo(hint, info);
+    const auto custom = info.icon.starts_with("nigor-") ? nigor_icon::redVelvetIconFile(info.icon, box) : "";
+    if (!custom.empty() && loadImageFile(custom, source)) {
+        entry.glyph = fitToBox(source, box);
+        appName = entry.appName = info.name;
+        return entry.glyph;
+    }
     if (gVis.trueColor && readWmIcon(w, source)) {
         entry.glyph = fitToBox(source, box);
-        AppInfo info;
-        if (entry.glyph.ok() && lookupAppInfo(hint, info)) entry.appName = info.name;
+        if (entry.glyph.ok() && info.ok) entry.appName = info.name;
         appName = entry.appName;
         if (iconDebug) {
             fprintf(stderr, "ICONDBG win=0x%lx box=%d fonte=propriedade %dx%d\n", w, box,
@@ -733,8 +742,7 @@ Image glyphForWindow(Window w, const ClassHint& hint, int box, std::string& appN
         }
         return entry.glyph;
     }
-    AppInfo info;
-    if (!lookupAppInfo(hint, info)) return entry.glyph;
+    if (!info.ok) return entry.glyph;
     entry.appName = info.name;
     appName = entry.appName;
     const std::string path = iconFileForName(info.icon, box);
@@ -887,7 +895,7 @@ HitBox gClockBox{0, 0};   // relógio: abre o painel (notificações, controlos,
 
 // ---------- bateria ----------
 // Lida de /sys/class/power_supply (sem UPower). Sem bateria (desktop) nada aparece.
-struct Battery { bool present = false; int pct = 0; bool charging = false; };
+struct Battery { bool present = false; int pct = 0; bool charging = false; bool discharging = false; };
 // Pura (testada): "Discharging" é a única descarga; "Charging", "Full" e "Not charging"
 // (ligado à corrente com limite de carga) contam como ligado.
 Battery parseBattery(const std::string& capacity, const std::string& status) {
@@ -897,7 +905,8 @@ Battery parseBattery(const std::string& capacity, const std::string& status) {
     if (end == capacity.c_str()) return b;
     b.present = true;
     b.pct = (int)std::clamp(v, 0L, 100L);
-    b.charging = status.rfind("Discharging", 0) != 0;
+    b.charging = status == "Charging";
+    b.discharging = status == "Discharging";
     return b;
 }
 std::string readSmallFile(const std::string& path) {
@@ -949,7 +958,7 @@ Battery readBattery() {
 // Pura (testada): limiar a anunciar (10 ou 5) ou 0. Cada um uma vez por descarga; ligar
 // o carregador rearma. Abaixo de 5 sem aviso dos 10 anuncia só o 5.
 int batteryAlert(const Battery& b, int& announced) {
-    if (!b.present || b.charging) { announced = 100; return 0; }
+    if (!b.present || !b.discharging) { announced = 100; return 0; }
     for (const int t : {5, 10})
         if (b.pct <= t && announced > t) { announced = t; return t; }
     return 0;
@@ -1142,13 +1151,12 @@ int liquidInset() { return traditionalBar ? 0 : std::max(3, barH / 9); }
 void refreshBarLayout() {
     const ember::Metrics m = nigor_text::metrics(font);
     BarLayout l{};
-    const int markW = 12;  // ember::mark draws a 12px wide "N"
     l.pad = std::max(4, m.gap);
-    l.labelX = l.pad + markW + 2 + m.gap;
+    l.labelX = l.pad + m.gap;
     if (gStartLogo.ok())
         l.startW = std::max(24, barH - 2 * l.pad + 4);
     else
-        l.startW = std::max(m.textHeight * 3, l.labelX + textW("NigorOS") + l.pad);
+        l.startW = std::max(m.textHeight * 3, l.labelX + textW("Iniciar") + l.pad);
     l.cellInset = std::max(3, m.gap - 1);
     l.glyphGap = std::max(4, m.gap + 2);
     l.minHeight = m.textHeight + 2 * std::max(4, m.gap) + 2;
@@ -1543,6 +1551,35 @@ void applyCapsuleShape(int m) {
     XFreePixmap(dpy, mask);
 }
 
+bool batteryShimmer = false;
+
+void drawBattery(Drawable target, int x, int centerY, int size) {
+    const int width = size - 3, height = std::max(8, size * 11 / 20);
+    const int y = centerY - height / 2;
+    const auto fill = gBattery.charging ? cRibbonHi : gBattery.pct <= 10 ? cError :
+                      gBattery.pct <= 20 ? cWarn : gBattery.pct >= 99 ? cRibbonHi : cText;
+    const auto rim = gBattery.pct <= 10 && !gBattery.charging ? cError : cText;
+    ember::rounded(dpy, target, gc, x + width - 1, centerY - 2, 4, 4, 2, rim);
+    ember::rounded(dpy, target, gc, x, y, width, height, 3, rim);
+    ember::rounded(dpy, target, gc, x + 1, y + 1, width - 2, height - 2, 2, cRaised);
+    const int inner = width - 4, charge = std::max(gBattery.pct > 0 ? 1 : 0, inner * gBattery.pct / 100);
+    if (charge) {
+        ember::rounded(dpy, target, gc, x + 2, y + 2, charge, height - 4, std::min(2, charge / 2), fill);
+        if (batteryShimmer && charge > 4) {
+            XSetForeground(dpy, gc, cText);
+            XDrawLine(dpy, target, gc, x + 3, y + 2, x + charge - 1, y + 2);
+        }
+    }
+    if (gBattery.charging && height >= 8) {
+        const int center = x + width / 2;
+        XPoint bolt[] = {{short(center + 1), short(y + 1)}, {short(center - 3), short(centerY + 1)},
+                         {short(center), short(centerY + 1)}, {short(center - 1), short(y + height - 1)},
+                         {short(center + 3), short(centerY - 1)}, {short(center), short(centerY - 1)}};
+        XSetForeground(dpy, gc, cText);
+        XFillPolygon(dpy, target, gc, bolt, 6, Nonconvex, CoordModeOrigin);
+    }
+}
+
 void drawBar() {
     const int pad = gBar.pad;
     const bool vertical = verticalDock();
@@ -1791,9 +1828,9 @@ void drawBar() {
         const int offset = m + (d - box) / 2;
         blitIcon(target, fitted, offset + (vertical ? 0 : gCaps.appsX), offset + (vertical ? gCaps.appsX : 0), box, cBg);
     } else {
-        ember::mark(dpy,target,gc,vertical ? barH/2-8 : gCaps.appsX+pad+2,barH/2-8+(vertical ? gCaps.appsX : 0),cRibbonHi);
+        if (vertical) ember::icon(dpy, target, gc, 6, barH / 2 - 8, gCaps.appsX + pad + 2, cRibbonHi);
         XSetForeground(dpy,gc,cText);
-        if (!vertical) nigor_text::draw(dpy,target,gc,font,gCaps.appsX+gBar.labelX,nigor_text::baseline(0,barH,font),"NigorOS");
+        if (!vertical) nigor_text::draw(dpy,target,gc,font,gCaps.appsX+gBar.labelX,nigor_text::baseline(0,barH,font),"Iniciar");
     }
 
     // ---- 5. células das aplicações ----
@@ -1953,7 +1990,18 @@ void drawBar() {
         icon(gSpeakerBox, volumeGlyph(nigor_volume_icon::state(output != nullptr, output && output->muted,
                       output ? nigor_audio::level(output->volume) : 0.0), size), size);
         icon(gWifiBox, networkGlyph(network.icon(), size), size);
-        label(gBatteryBox, batteryText);
+        if (gBattery.present && row(gBatteryBox)) {
+            const int w = std::min(size, 20);
+            const int tw = textW(batteryText);
+            const bool showLevel = barH >= w + tw + 10;
+            const int x = (barH - w - (showLevel ? tw + 4 : 0)) / 2;
+            drawBattery(target, x, gBatteryBox.x + statusRow / 2, w);
+            if (showLevel) {
+                XSetForeground(dpy, gc, cText);
+                nigor_text::draw(dpy, target, gc, font, x + w + 4,
+                                 nigor_text::baseline(gBatteryBox.x, statusRow, font), batteryText);
+            }
+        }
         label(gClockBox, clock);
     } else {
     // direita: relógio, glifos e leituras, com recuos derivados da fonte
@@ -1975,26 +2023,8 @@ void drawBar() {
         XSetForeground(dpy, gc, gBattery.charging ? cText : gBattery.pct <= 10 ? cError : cMuted);
         nigor_text::draw(dpy, target, gc, font, rx - tw, base, batteryText);
         rx -= tw + 4;
-        const int bh = std::max(8, batteryW * 11 / 20), bw = batteryW - 3;
-        const int bx = rx - batteryW, by = (barH - bh) / 2;
-        const unsigned long fill = gBattery.charging ? cRibbonHi : gBattery.pct <= 10 ? cError
-                                 : gBattery.pct <= 20 ? cWarn : cText;
-        XSetForeground(dpy, gc, cText);
-        XSetLineAttributes(dpy, gc, 1, LineSolid, CapButt, JoinMiter);
-        XDrawRectangle(dpy, target, gc, bx, by, bw, bh);
-        XFillRectangle(dpy, target, gc, bx + bw + 1, by + bh / 3, 2, bh - 2 * (bh / 3));   // polo
-        const int inner = bw - 3, fw = std::max(gBattery.pct > 0 ? 1 : 0, inner * gBattery.pct / 100);
-        XSetForeground(dpy, gc, fill);
-        XFillRectangle(dpy, target, gc, bx + 2, by + 2, fw, bh - 3);
-        if (gBattery.charging) {
-            // Raio da altura da pilha, inclinado: ocupa ~40 % da largura para se ler em 10 px.
-            const int cx = bx + bw / 2, top = by + 1, bot = by + bh, mid = by + bh / 2, dx = std::max(3, bw / 5);
-            XPoint bolt[] = {{short(cx + dx / 2), short(top)}, {short(cx - dx), short(mid + 1)},
-                             {short(cx), short(mid + 1)}, {short(cx - dx / 2), short(bot)},
-                             {short(cx + dx), short(mid - 1)}, {short(cx), short(mid - 1)}};
-            XSetForeground(dpy, gc, cText);
-            XFillPolygon(dpy, target, gc, bolt, 6, Nonconvex, CoordModeOrigin);
-        }
+        const int bx = rx - batteryW;
+        drawBattery(target, bx, barH / 2, batteryW);
         gBatteryBox = {bx - 2, rx - bx + 4 + tw};
         rx -= batteryW + gBar.glyphGap;
     }
@@ -3099,8 +3129,10 @@ int runSelfTest() {
         const Battery none = parseBattery("", "Discharging");
         const Battery low = parseBattery("9\n", "Discharging"), plug = parseBattery("100", "Not charging");
         check(!none.present && low.present && low.pct == 9 && !low.charging, "bateria: leitura e descarga");
-        check(plug.charging && parseBattery("50", "Charging").charging && parseBattery("101", "Full").pct == 100,
-              "bateria: ligado à corrente e limite de 100 %");
+        const Battery full = parseBattery("101", "Full");
+        check(!plug.charging && !plug.discharging && parseBattery("50", "Charging").charging &&
+              full.pct == 100 && !full.charging && !full.discharging,
+              "bateria: carregamento, bateria cheia e pausa do carregador têm estados distintos");
         int announced = 100;
         check(batteryAlert(parseBattery("11", "Discharging"), announced) == 0, "bateria: 11 % sem aviso");
         check(batteryAlert(parseBattery("10", "Discharging"), announced) == 10, "bateria: aviso aos 10 %");
@@ -3460,7 +3492,7 @@ int main(int argc, char** argv) {
 
     if (!loadImageFile(NIGOR_START_LOGO_PATH, gStartLogo) || !gStartLogo.ok()) {
         gStartLogo = Image{};
-        fprintf(stderr, "nigor-bar: emblema oficial indisponível; uso mark N + texto\n");
+        fprintf(stderr, "nigor-bar: emblema oficial indisponível; uso a etiqueta Iniciar\n");
     }
     font = loadFont();
     if (!font) {
@@ -3775,6 +3807,10 @@ int main(int argc, char** argv) {
         }
         if (readSecurityTone()) dirty = true;
         if (batteryTick()) dirty = true;
+        const bool shimmer = gBattery.charging && dockMotion == nigor_appearance::Motion::Normal && !barHidden() &&
+                             std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch()).count() % 1600 < 550;
+        if (shimmer != batteryShimmer) { batteryShimmer = shimmer; dirty = true; }
         if (!launching.empty()) {
             static auto lastPulse = std::chrono::steady_clock::time_point{};
             const auto now = std::chrono::steady_clock::now();

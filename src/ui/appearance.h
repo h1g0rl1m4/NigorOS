@@ -80,13 +80,24 @@ struct Tokens {
     const char* warn;
     const char* sheen;       // fio de luz no topo das superfícies elevadas
 };
+namespace redVelvet {
+inline constexpr char obsidian[] = "#100B10", velvet[] = "#191116", elevated[] = "#26151E";
+inline constexpr char burgundy[] = "#57172E", red[] = "#A91F45", crimson[] = "#D52C55";
+inline constexpr char glow[] = "#FF5478", white[] = "#F5EDF0", rose[] = "#C3ADB6";
+}
+inline constexpr char interfaceFamily[] = "Noto Sans,sans";
+inline constexpr char monoFamily[] = "Noto Sans Mono,monospace";
+constexpr int secondaryTextSize(int body) { return std::max(10, body - 2); }
+constexpr int headingTextSize(int body) { return body + 4; }
+
 inline const Tokens& tokens(bool isLight) {
     // Preto e branco puros, com a fita num rosa vivo: contraste AA/AAA em todo o texto.
     static const Tokens contrast={"#000000","#0A0A0A","#262626","#000000","#FFFFFF","#FFFFFF","#E8E8E8",
                                   "#A3003C","#FF6B9A","#FF7A7A","#FFD166","#FFFFFF"};
     if(highContrast())return contrast;
-    static const Tokens dark={"#141014","#24171D","#39232E","#100C10","#3A2833","#F5F0F2","#A99AA1",
-                              "#9B284D","#C64A70","#E4737C","#E0A96A","#4A3340"};
+    static const Tokens dark{redVelvet::obsidian, redVelvet::velvet, redVelvet::elevated, "#0B080D",
+                             "#542E40", redVelvet::white, redVelvet::rose, redVelvet::red, redVelvet::glow,
+                             "#FF8095", "#E8AE72", "#61354B"};
     // No claro, o estado ativo é um rosa-pálido para o texto escuro continuar legível.
     static const Tokens day={"#F8F4F6","#FFFFFF","#EADFE5","#EDE4E9","#B5A1AC","#251B20","#5E4E57",
                              "#E6BDCC","#8F294C","#A51D35","#805500","#FFFFFF"};

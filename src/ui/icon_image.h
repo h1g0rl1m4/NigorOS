@@ -488,14 +488,40 @@ inline std::vector<std::pair<int, std::string>> sizeDirs(const std::string& root
     closedir(d);
     return out;
 }
+inline std::string redVelvetIcon(const std::string& executable) {
+    const auto name = executable.substr(executable.find_last_of('/') + 1);
+    if (name == "l3afpad") return "nigor-notes";
+    if (name == "nigor-files" || name == "nigor-appcenter" || name == "nigor-monitor" ||
+        name == "nigor-calculator" || name == "nigor-settings") return name;
+    return {};
+}
+
+inline std::string redVelvetIconFile(const std::string& name, int size) {
+    if (name.empty()) return {};
+    const char* local = getenv("NIGOR_LOCAL");
+    const std::string root = (local && *local ? local : "/nigor");
+    constexpr int sizes[] = {16, 20, 24, 32, 48, 64, 128, 256};
+    for (const int candidate : sizes) {
+        if (candidate < size && candidate != 256) continue;
+        const auto dimensions = std::to_string(candidate) + "x" + std::to_string(candidate);
+        const std::string path = root + "/share/icons/hicolor/" + dimensions + "/apps/" + name + ".png";
+        if (fileExists(path)) return path;
+    }
+    return {};
+}
+
 // Nome -> ficheiro. Procura primeiro o tamanho mais próximo do alvo (de
 // preferência não menor que ele) no contexto de aplicações de cada tema.
 inline std::string iconFileForName(const std::string& name, int targetPx) {
     if (name.empty()) return "";
-    const auto cached = iconFileCache.find(name);
+    const auto cacheKey = name + "@" + std::to_string(targetPx);
+    const auto cached = iconFileCache.find(cacheKey);
     if (cached != iconFileCache.end()) return cached->second;
     static const char* kExt[2] = {".png", ".xpm"};
     std::string found;
+    if (name.starts_with("nigor-") && name.find('/') == std::string::npos)
+        found = redVelvetIconFile(name, targetPx);
+    if (!found.empty()) { iconFileCache[cacheKey] = found; return found; }
     if (name.find('/') != std::string::npos) {
         for (const char* ext : kExt)
             if (fileExists(name + ext)) { found = name + ext; break; }
@@ -545,7 +571,7 @@ inline std::string iconFileForName(const std::string& name, int targetPx) {
             }
         }
     }
-    if (!found.empty()) iconFileCache[name] = found;
+    if (!found.empty()) iconFileCache[cacheKey] = found;
     return found;
 }
 

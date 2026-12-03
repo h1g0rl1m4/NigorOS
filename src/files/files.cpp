@@ -21,8 +21,9 @@
 #include "appearance.h"
 #include "display_geometry.h"
 #include "ember.h"
-#include "liquid.h"
+#include "dynamic_glass.h"
 #include "text.h"
+#include "red_velvet_icons.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -716,7 +717,7 @@ int run(const std::string& start) {
 
     pid_t busy = 0;
     std::string busyDone;
-    nigor_liquid::WindowGlass glass;   // o vidro do menu Iniciar sobre o papel de parede
+    nigor_liquid::LiveWindowGlass glass{"files"};   // o vidro do menu Iniciar sobre o papel de parede
     auto paint = [&] {
         Tab& tb = tabs[(size_t)cur];
         hits.clear();
@@ -802,7 +803,10 @@ int run(const std::string& start) {
                 XSetForeground(d, gc, col(t.accent));
                 XFillRectangle(d, buf, gc, s2, y + s2, 3, (unsigned)(rowH - 2 * s2));
             }
-            ember::icon(d, buf, gc, i == (int)places.size() - 1 ? 6 : 2, s3 + s1, y + (rowH - 16) / 2, col(here ? t.accent : t.textDim));
+            const bool trash = i == (int)places.size() - 1;
+            if (!nigor_icon::paintRedVelvetIcon(d, buf, trash ? "nigor-trash" : "nigor-folder", 16,
+                                                s3 + s1, y + (rowH - 16) / 2))
+                ember::icon(d, buf, gc, trash ? 6 : 2, s3 + s1, y + (rowH - 16) / 2, col(here ? t.accent : t.textDim));
             XSetForeground(d, gc, col(here ? t.text : t.textDim));
             nigor_text::draw(d, buf, gc, body, s3 + s1 + 16 + s2, nigor_text::baseline(y, rowH, body), places[(size_t)i].label);
             hits.push_back({0, y, sideW, rowH, 6, i});
@@ -841,7 +845,9 @@ int run(const std::string& start) {
                 XFillRectangle(d, buf, gc, lx + s1, y + s2, 3, (unsigned)(rowH - 2 * s2));
             }
             const bool cut = clipCut && std::find(clip.begin(), clip.end(), join(tb.path, e.name)) != clip.end();
-            ember::icon(d, buf, gc, e.dir ? 2 : 3, lx + s3, y + (rowH - 16) / 2, col(e.dir ? t.accent : t.textDim));
+            if (!nigor_icon::paintRedVelvetIcon(d, buf, e.dir ? "nigor-folder" : "nigor-document", 16,
+                                                lx + s3, y + (rowH - 16) / 2))
+                ember::icon(d, buf, gc, e.dir ? 2 : 3, lx + s3, y + (rowH - 16) / 2, col(e.dir ? t.accent : t.textDim));
             if (ren.on && e.name == ren.from) {   // mudar o nome: campo de texto no sítio do nome
                 ember::rounded(d, buf, gc, nameX - s1, y + 2, nameW, rowH - 4, r1, col(t.sunken));
                 XSetForeground(d, gc, col(t.accent));
@@ -1470,6 +1476,7 @@ int run(const std::string& start) {
         }
         XEvent ev;
         XNextEvent(d, &ev);
+        glass.event(ev);
         Tab& tb = tabs[(size_t)cur];
         if (nigor_appearance::changed(d, ev)) { paint(); continue; }
         if (ev.type == ClientMessage && ev.xclient.message_type == aStatus) {
@@ -1501,7 +1508,7 @@ int run(const std::string& start) {
             XSendEvent(d, rq.requestor, False, 0, (XEvent*)&ans);
             continue;
         }
-        if (ev.type == ConfigureNotify) {
+        if (ev.type == ConfigureNotify && ev.xconfigure.window == win) {
             glass.moved();
             if (ev.xconfigure.width != W || ev.xconfigure.height != H) { W = ev.xconfigure.width; H = ev.xconfigure.height; paint(); }
             continue;
